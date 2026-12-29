@@ -1,0 +1,755 @@
+defmodule WallyWest.Dispatcher do
+  @moduledoc """
+  Parte o grafo em jobs e ocupa no máximo uma vaga por scheduler.
+  """
+
+  use GenServer
+  require Logger
+
+  def start_link(_opts) do
+    GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
+  end
+
+  def trigger(pipeline_id, attrs), do: GenServer.call(__MODULE__, {:trigger, pipeline_id, attrs})
+
+  def fire_downstream(pipeline_id, parent) when is_map(parent),
+    do: GenServer.call(__MODULE__, {:fire_downstream, pipeline_id, parent})
+
+  def step_finished(pipeline_id, trigger_id),
+    do: GenServer.cast(__MODULE__, {:step_finished, pipeline_id, trigger_id})
+
+  def expire_gates(now \\ WallyWest.Clock.utc_now()),
+    do: GenServer.call(__MODULE__, {:expire_gates, now})
+
+  def expire_leases(now_ms \\ System.system_time(:millisecond)),
+    do: GenServer.call(__MODULE__, {:expire_leases, now_ms})
+
+  def nudge, do: GenServer.cast(__MODULE__, :nudge)
+
+  def fire_due(now \\ System.monotonic_time(:millisecond)),
+    do: GenServer.call(__MODULE__, {:fire_due, now})
+
+  @impl true
+  def init(:ok) do
+    expire_due_gates(WallyWest.Clock.utc_now())
+    schedule_tick()
+    {:ok, %{}}
+  end
+
+  @impl true
+  def handle_call({:trigger, pipeline_id, attrs}, _from, state) do
+    reply =
+      case WallyWest.Queue.get_pipeline(pipeline_id) do
+        nil ->
+          {:error, :not_found}
+
+        pipeline ->
+          case WallyWest.Contract.parse_trigger(attrs) do
+            {:error, reason} ->
+              {:error, reason}
+
+            {:ok, parsed} ->
+              live = WallyWest.Queue.get_pipeline(pipeline_id) || pipeline
+
+              case WallyWest.Contract.apply_pipeline_parameters(live, parsed) do
+                {:error, reason} ->
+                  {:error, reason}
+
+                {:ok, env} ->
+                  parsed =
+                    parsed
+                    |> Map.put(:env, env)
+                    |> attach_snapshot_steps(attrs)
+                    |> attach_triggered_by(attrs)
+                    |> attach_via_plugin(attrs)
+
+                  live = WallyWest.Queue.get_pipeline(pipeline_id) || live
+
+                  source_steps =
+                    case Map.get(parsed, :steps) do
+                      steps when is_list(steps) and steps != [] -> steps
+                      _ -> live.steps
+                    end
+
+                  case WallyWest.Templates.expand_steps(source_steps) do
+                    {:error, reason} ->
+                      {:error, reason}
+
+                    {:ok, expanded} ->
+                      parsed = Map.put(parsed, :steps, expanded)
+                      trigger = WallyWest.Queue.insert_trigger(pipeline_id, parsed)
+                      live = WallyWest.Queue.get_pipeline(pipeline_id) || live
+                      unless trigger.rule, do: admit_trigger(live, trigger)
+                      pump()
+
+                      {:ok, WallyWest.Queue.get_trigger(trigger.id) || trigger}
+                  end
+              end
+          end
+      end
+
+    {:reply, reply, state}
+  end
+
+  def handle_call({:fire_downstream, pipeline_id, parent}, _from, state) do
+    {:reply, start_downstream(pipeline_id, parent), state}
+  end
+
+  def handle_call({:fire_due, now}, _from, state) do
+    fire_rules(now)
+    expire_due_gates(WallyWest.Clock.utc_now())
+    expire_due_leases(System.system_time(:millisecond))
+
+    if Process.whereis(WallyWest.Runners) do
+      _ = WallyWest.Runners.prune_expired_ephemeral(System.system_time(:millisecond))
+    end
+
+    pump()
+    {:reply, :ok, state}
+  end
+
+  def handle_call({:expire_gates, now}, _from, state) do
+    expire_due_gates(now)
+    pump()
+    {:reply, :ok, state}
+  end
+
+  def handle_call({:expire_leases, now_ms}, _from, state) do
+    expired = expire_due_leases(now_ms)
+    pump()
+    {:reply, expired, state}
+  end
+
+  @impl true
+  def handle_cast({:step_finished, pipeline_id, trigger_id}, state) do
+    case {WallyWest.Queue.get_pipeline(pipeline_id), find_trigger(trigger_id)} do
+      {pipeline, trigger} when is_map(pipeline) and is_map(trigger) ->
+        unless Map.get(trigger, :concurrency_gate) in ["held", "superseded"] do
+          enqueue_ready(pipeline, trigger)
+        end
+
+      _ ->
+        :ok
+    end
+
+    release_concurrency_waits()
+    pump()
+    maybe_cleanup_finished_run(pipeline_id, trigger_id)
+    maybe_schedule_downstream(pipeline_id, trigger_id)
+    {:noreply, state}
+  end
+
+  def handle_cast(:nudge, state) do
+    pump()
+    {:noreply, state}
+  end
+
+  @impl true
+  def handle_info(:tick, state) do
+    fire_rules(System.monotonic_time(:millisecond))
+    expire_due_gates(WallyWest.Clock.utc_now())
+    expire_due_leases(System.system_time(:millisecond))
+
+    if Process.whereis(WallyWest.Runners) do
+      _ = WallyWest.Runners.prune_expired_ephemeral(System.system_time(:millisecond))
+    end
+
+    pump()
+    schedule_tick()
+    {:noreply, state}
+  end
+
+  defp expire_due_gates(now) do
+    WallyWest.Queue.expire_due_gates(now)
+    |> Enum.each(fn job ->
+      case {WallyWest.Queue.get_pipeline(job.pipeline_id), find_trigger(job.trigger_id)} do
+        {pipeline, trigger} when is_map(pipeline) and is_map(trigger) ->
+          unless Map.get(trigger, :concurrency_gate) in ["held", "superseded"] do
+            enqueue_ready(pipeline, trigger)
+          end
+
+          maybe_cleanup_finished_run(job.pipeline_id, job.trigger_id)
+
+        _ ->
+          maybe_cleanup_finished_run(job.pipeline_id, job.trigger_id)
+      end
+    end)
+
+    release_concurrency_waits()
+  end
+
+  defp expire_due_leases(now_ms) do
+    expired = WallyWest.Queue.expire_due_leases(now_ms)
+
+    Enum.each(expired, fn job ->
+      outcome = %{status: "failed", exit_code: nil, error: "RUNNER_LEASE_EXPIRED"}
+      retried? = WallyWest.Retry.maybe_retry(job.id, outcome)
+
+      if not retried? do
+        case {WallyWest.Queue.get_pipeline(job.pipeline_id), find_trigger(job.trigger_id)} do
+          {pipeline, trigger} when is_map(pipeline) and is_map(trigger) ->
+            unless Map.get(trigger, :concurrency_gate) in ["held", "superseded"] do
+              enqueue_ready(pipeline, trigger)
+            end
+
+            maybe_cleanup_finished_run(job.pipeline_id, job.trigger_id)
+            maybe_schedule_downstream(job.pipeline_id, job.trigger_id)
+
+          _ ->
+            maybe_cleanup_finished_run(job.pipeline_id, job.trigger_id)
+        end
+      end
+    end)
+
+    release_concurrency_waits()
+    expired
+  end
+
+  defp fire_rules(now) do
+    Enum.each(WallyWest.Queue.due_schedules(now), fn rule ->
+      pipeline = WallyWest.Queue.get_pipeline(rule.pipeline_id)
+
+      env =
+        if is_map(pipeline) do
+          case WallyWest.Contract.apply_pipeline_parameters(pipeline, %{
+                 env: %{},
+                 parameters: %{},
+                 branch: nil,
+                 revision: nil
+               }) do
+            {:ok, resolved} -> resolved
+            {:error, _} -> :invalid
+          end
+        else
+          %{}
+        end
+
+      if env != :invalid do
+        case expand_schedule_steps(pipeline) do
+          {:ok, expanded} ->
+            occurrence = WallyWest.Queue.spawn_occurrence(rule, env, expanded)
+
+            if is_map(occurrence) do
+              admit_trigger(%{pipeline | steps: expanded}, occurrence)
+            end
+
+          {:error, _} ->
+            :ok
+        end
+      end
+
+      WallyWest.Queue.bump_schedule(rule, now)
+    end)
+  end
+
+  @superseded_reason "SUPERSEDED_BY_NEWER_RUN"
+  @active_job_statuses ["queued", "running", "waiting_approval"]
+
+  defp admit_trigger(pipeline, trigger) do
+    case effective_concurrency_policy(pipeline, trigger) do
+      nil ->
+        enqueue_ready(pipeline, trigger)
+
+      {group, true} ->
+        group
+        |> runs_in_group()
+        |> Enum.reject(&(&1.id == trigger.id))
+        |> Enum.filter(fn run -> occupies?(run) or held?(run) end)
+        |> Enum.each(&supersede_run/1)
+
+        enqueue_ready(pipeline, trigger)
+
+      {group, false} ->
+        blocked? =
+          group
+          |> runs_in_group()
+          |> Enum.reject(&(&1.id == trigger.id))
+          |> Enum.any?(fn run -> occupies?(run) or held?(run) end)
+
+        if blocked? do
+          WallyWest.Queue.set_concurrency_gate(trigger.id, "held")
+        else
+          enqueue_ready(pipeline, trigger)
+        end
+    end
+  end
+
+  defp release_concurrency_waits do
+    pipelines_by_id = Map.new(WallyWest.Queue.list_pipelines(), &{&1.id, &1})
+
+    WallyWest.Queue.list_triggers()
+    |> Enum.reject(&(&1.rule == true))
+    |> Enum.filter(fn t -> held?(t) or occupies?(t) end)
+    |> Enum.map(fn t ->
+      case Map.get(pipelines_by_id, t.pipeline_id) do
+        pipeline when is_map(pipeline) -> effective_concurrency_group(pipeline, t)
+        _ -> nil
+      end
+    end)
+    |> Enum.reject(&is_nil/1)
+    |> Enum.uniq()
+    |> Enum.each(&release_group/1)
+  end
+
+  defp release_group(group) do
+    runs = runs_in_group(group)
+
+    if not Enum.any?(runs, &occupies?/1) do
+      case oldest_held(runs) do
+        nil ->
+          :ok
+
+        trigger ->
+          WallyWest.Queue.set_concurrency_gate(trigger.id, nil)
+          pipeline = WallyWest.Queue.get_pipeline(trigger.pipeline_id)
+          if is_map(pipeline), do: enqueue_ready(pipeline, trigger)
+      end
+    end
+  end
+
+  defp supersede_run(trigger) do
+    jobs = active_jobs(trigger.id)
+
+    if jobs == [] do
+      materialize_superseded(trigger)
+    else
+      Enum.each(jobs, fn job ->
+        _ = WallyWest.Queue.cancel(job.id, @superseded_reason)
+      end)
+    end
+
+    _ = WallyWest.Queue.set_concurrency_gate(trigger.id, "superseded")
+    _ = WallyWest.Scm.cleanup_run_objects(trigger.id)
+  end
+
+  defp materialize_superseded(trigger) do
+    case WallyWest.Queue.get_pipeline(trigger.pipeline_id) do
+      pipeline when is_map(pipeline) ->
+        case graph_steps(trigger, pipeline) do
+          [step | _] ->
+            case WallyWest.Queue.enqueue_dispatched(pipeline.id, trigger.id, step) do
+              {:ok, job} -> WallyWest.Queue.cancel(job.id, @superseded_reason)
+              _ -> :ok
+            end
+
+          _ ->
+            :ok
+        end
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp effective_concurrency_policy(pipeline, trigger) do
+    case Map.get(pipeline, :concurrency) do
+      %{group: group, cancel_in_progress: flag} when is_binary(group) and is_boolean(flag) ->
+        {resolve_group_name(group, trigger), flag}
+
+      _ ->
+        nil
+    end
+  end
+
+  defp effective_concurrency_group(pipeline, trigger) do
+    case effective_concurrency_policy(pipeline, trigger) do
+      {group, _flag} -> group
+      nil -> nil
+    end
+  end
+
+  defp resolve_group_name(template, trigger) when is_binary(template) do
+    if String.contains?(template, "${branch}") do
+      raw_branch =
+        (is_map(trigger) && (Map.get(trigger, :branch) || Map.get(trigger, :revision))) ||
+          "default"
+
+      String.replace(template, "${branch}", sanitize_group_branch(raw_branch))
+    else
+      template
+    end
+  end
+
+  defp sanitize_group_branch(value) when is_binary(value) do
+    cleaned =
+      value
+      |> String.trim()
+      |> String.replace_prefix("refs/heads/", "")
+      |> String.replace_prefix("refs/tags/", "")
+      |> String.replace(~r/[^A-Za-z0-9._\/-]/, "_")
+
+    if cleaned == "", do: "default", else: cleaned
+  end
+
+  defp sanitize_group_branch(_), do: "default"
+
+  defp runs_in_group(group) when is_binary(group) do
+    pipelines_by_id = Map.new(WallyWest.Queue.list_pipelines(), &{&1.id, &1})
+
+    WallyWest.Queue.list_triggers()
+    |> Enum.filter(fn trigger ->
+      if trigger.rule == true do
+        false
+      else
+        case Map.get(pipelines_by_id, trigger.pipeline_id) do
+          pipeline when is_map(pipeline) ->
+            effective_concurrency_group(pipeline, trigger) == group
+
+          _ ->
+            false
+        end
+      end
+    end)
+  end
+
+  defp occupies?(trigger) do
+    Map.get(trigger, :concurrency_gate) not in ["held", "superseded"] and
+      active_jobs(trigger.id) != []
+  end
+
+  defp held?(trigger), do: Map.get(trigger, :concurrency_gate) == "held"
+
+  defp oldest_held(runs) do
+    runs
+    |> Enum.filter(&held?/1)
+    |> Enum.sort_by(& &1.inserted_at, DateTime)
+    |> List.first()
+  end
+
+  defp active_jobs(trigger_id) do
+    WallyWest.Queue.list_jobs()
+    |> Enum.filter(fn job ->
+      job.trigger_id == trigger_id and not Map.get(job, :superseded, false) and
+        job.status in @active_job_statuses
+    end)
+  end
+
+  defp enqueue_ready(pipeline, trigger) do
+    steps = graph_steps(trigger, pipeline)
+
+    jobs =
+      WallyWest.Queue.list_jobs()
+      |> Enum.filter(&(&1.trigger_id == trigger.id and not Map.get(&1, :superseded, false)))
+
+    continued =
+      MapSet.new(
+        for job <- jobs, job.status == "failed" and continued?(steps, job), do: job.step_key
+      )
+
+    done =
+      jobs
+      |> Enum.filter(&(&1.status == "succeeded"))
+      |> MapSet.new(& &1.step_key)
+      |> MapSet.union(continued)
+
+    failed =
+      jobs
+      |> Enum.filter(&(&1.status == "failed" and &1.step_key not in continued))
+      |> MapSet.new(& &1.step_key)
+
+    existing =
+      jobs
+      |> Enum.reject(&Map.get(&1, :superseded, false))
+      |> MapSet.new(& &1.step_key)
+
+    Enum.each(steps, fn step ->
+      if step.key not in existing and step_ready?(step, done, failed) do
+        WallyWest.Queue.enqueue_dispatched(pipeline.id, trigger.id, step)
+      end
+    end)
+  end
+
+  defp attach_snapshot_steps(parsed, attrs) when is_map(parsed) and is_map(attrs) do
+    steps = Map.get(attrs, "snapshot_steps") || Map.get(attrs, :snapshot_steps)
+
+    if is_list(steps) and steps != [] do
+      Map.put(parsed, :steps, steps)
+    else
+      parsed
+    end
+  end
+
+  defp attach_snapshot_steps(parsed, _), do: parsed
+
+  defp expand_schedule_steps(pipeline) when is_map(pipeline) do
+    WallyWest.Templates.expand_steps(pipeline.steps || [])
+  end
+
+  defp expand_schedule_steps(_), do: {:error, :invalid_pipeline}
+
+  defp attach_triggered_by(parsed, attrs) when is_map(parsed) and is_map(attrs) do
+    case Map.get(attrs, "triggered_by") || Map.get(attrs, :triggered_by) do
+      nil -> parsed
+      triggered_by -> Map.put(parsed, :triggered_by, triggered_by)
+    end
+  end
+
+  defp attach_triggered_by(parsed, _), do: parsed
+
+  defp attach_via_plugin(parsed, attrs) when is_map(parsed) and is_map(attrs) do
+    case Map.get(attrs, "via_plugin") || Map.get(attrs, :via_plugin) do
+      id when is_binary(id) and id != "" -> Map.put(parsed, :via_plugin, id)
+      _ -> parsed
+    end
+  end
+
+  defp attach_via_plugin(parsed, _), do: parsed
+
+  defp maybe_cleanup_finished_run(pipeline_id, trigger_id)
+       when is_binary(trigger_id) and trigger_id != "" do
+    trigger = find_trigger(trigger_id)
+    pipeline = is_binary(pipeline_id) && WallyWest.Queue.get_pipeline(pipeline_id)
+
+    cond do
+      is_nil(trigger) ->
+        _ = WallyWest.Scm.cleanup_run_objects(trigger_id)
+
+      trigger.rule == true ->
+        :ok
+
+      active_jobs(trigger_id) != [] ->
+        :ok
+
+      Map.get(trigger, :concurrency_gate) == "held" ->
+        :ok
+
+      true ->
+        jobs =
+          WallyWest.Queue.list_jobs()
+          |> Enum.filter(&(&1.trigger_id == trigger_id and not Map.get(&1, :superseded, false)))
+
+        steps =
+          if is_map(pipeline) do
+            graph_steps(trigger, pipeline)
+          else
+            Map.get(trigger, :steps) || []
+          end
+
+        status = WallyWest.Run.derive(%{steps: steps}, jobs)
+
+        if jobs != [] and status in ["succeeded", "failed", "cancelled"] do
+          _ = WallyWest.Scm.cleanup_run_objects(trigger_id)
+        end
+    end
+
+    :ok
+  end
+
+  defp maybe_cleanup_finished_run(_, _), do: :ok
+
+  defp maybe_schedule_downstream(pipeline_id, trigger_id) do
+    trigger = find_trigger(trigger_id)
+    pipeline = WallyWest.Queue.get_pipeline(pipeline_id)
+
+    if is_map(trigger) and is_map(pipeline) and trigger.rule != true and
+         Map.get(trigger, :downstream_fired) != true do
+      jobs =
+        WallyWest.Queue.list_jobs()
+        |> Enum.filter(&(&1.trigger_id == trigger_id))
+
+      status = WallyWest.Run.derive(%{steps: graph_steps(trigger, pipeline)}, jobs)
+
+      if status == "succeeded" do
+        case WallyWest.Queue.mark_downstream_fired(trigger_id) do
+          {:ok, marked} ->
+            parent = marked || trigger
+
+            Task.start(fn ->
+              fire_consumers(pipeline, parent)
+            end)
+
+          _ ->
+            :ok
+        end
+      end
+    end
+
+    :ok
+  end
+
+  defp fire_consumers(pipeline, parent) do
+    pipeline
+    |> WallyWest.Upstream.consumers_of()
+    |> Enum.each(fn consumer ->
+      case fire_downstream(consumer.id, parent) do
+        {:ok, _child} ->
+          :ok
+
+        {:error, reason} ->
+          log_downstream_failure(parent, consumer, reason)
+
+        other ->
+          log_downstream_failure(parent, consumer, other)
+      end
+    end)
+  rescue
+    error ->
+      log_downstream_failure(parent, pipeline, Exception.message(error))
+  end
+
+  defp start_downstream(pipeline_id, parent) when is_map(parent) do
+    case WallyWest.Queue.get_pipeline(pipeline_id) do
+      nil ->
+        {:error, :not_found}
+
+      pipeline ->
+        parsed = %{
+          kind: "pipeline",
+          provider: Map.get(parent, :provider),
+          every_seconds: nil,
+          repo: Map.get(parent, :repo),
+          revision: Map.get(parent, :revision),
+          branch: Map.get(parent, :branch) || Map.get(parent, :revision),
+          triggered_by: Map.get(parent, :triggered_by),
+          env: %{"WALLY_EVENT" => "pipeline"},
+          parameters: %{},
+          event: "pipeline",
+          upstream_trigger_id: Map.get(parent, :id),
+          upstream_pipeline_id: Map.get(parent, :pipeline_id)
+        }
+
+        case WallyWest.Contract.apply_pipeline_parameters(pipeline, parsed) do
+          {:error, reason} ->
+            {:error, reason}
+
+          {:ok, env} ->
+            parsed = Map.put(parsed, :env, Map.merge(parsed.env, env))
+            live = WallyWest.Queue.get_pipeline(pipeline_id) || pipeline
+
+            case WallyWest.Templates.expand_steps(live.steps) do
+              {:error, reason} ->
+                {:error, reason}
+
+              {:ok, expanded} ->
+                parsed = Map.put(parsed, :steps, expanded)
+                trigger = WallyWest.Queue.insert_trigger(pipeline_id, parsed)
+                live = WallyWest.Queue.get_pipeline(pipeline_id) || live
+                unless trigger.rule, do: admit_trigger(live, trigger)
+                pump()
+                {:ok, WallyWest.Queue.get_trigger(trigger.id) || trigger}
+            end
+        end
+    end
+  end
+
+  defp start_downstream(_, _), do: {:error, :invalid_trigger}
+
+  defp log_downstream_failure(parent, consumer, reason) do
+    parent_id = Map.get(parent, :id)
+    consumer_name = consumer_label(consumer)
+    line = "[downstream] falha ao disparar #{consumer_name}: #{inspect(reason)}\n"
+
+    Logger.error("downstream pipeline trigger failed",
+      trigger_id: parent_id,
+      pipeline_id: Map.get(parent, :pipeline_id),
+      consumer: consumer_name,
+      reason: inspect(reason)
+    )
+
+    parent_id
+    |> parent_log_job()
+    |> case do
+      %{id: job_id} -> WallyWest.Queue.append_log(job_id, line)
+      _ -> :ok
+    end
+  end
+
+  defp consumer_label(%{name: name}) when is_binary(name), do: name
+  defp consumer_label(%{id: id}) when is_binary(id), do: id
+  defp consumer_label(_), do: "pipeline"
+
+  defp parent_log_job(trigger_id) when is_binary(trigger_id) do
+    WallyWest.Queue.list_jobs()
+    |> Enum.filter(&(&1.trigger_id == trigger_id and not Map.get(&1, :superseded, false)))
+    |> Enum.sort_by(
+      fn job ->
+        case Map.get(job, :finished_at) do
+          %DateTime{} = at -> DateTime.to_unix(at, :microsecond)
+          _ -> 0
+        end
+      end,
+      :desc
+    )
+    |> List.first()
+  end
+
+  defp parent_log_job(_), do: nil
+
+  defp graph_steps(trigger, pipeline) do
+    case Map.get(trigger, :steps) do
+      steps when is_list(steps) and steps != [] -> steps
+      _ -> pipeline.steps
+    end
+  end
+
+  defp continued?(steps, job) when is_list(steps) do
+    case Enum.find(steps, &(&1.key == job.step_key)) do
+      %{continue_on_error: true} -> true
+      _ -> false
+    end
+  end
+
+  defp step_ready?(step, done, failed) do
+    needs = Map.get(step, :needs, [])
+    finished = MapSet.union(done, failed)
+
+    case Map.get(step, :if, "success") do
+      "always" -> Enum.all?(needs, &MapSet.member?(finished, &1))
+      "failure" -> needs != [] and Enum.any?(needs, &MapSet.member?(failed, &1))
+      _ -> Enum.all?(needs, &MapSet.member?(done, &1))
+    end
+  end
+
+  defp pump do
+    with "all" <- WallyWest.role(),
+         %{state: "active", tags: local_tags} = local <- WallyWest.Runners.local_runner_spec(),
+         true <- Process.whereis(WallyWest.Capacity) != nil,
+         true <- Process.whereis(WallyWest.JobSupervisor) != nil,
+         true <- WallyWest.Queue.has_queued_for?(local_tags) do
+      case WallyWest.Capacity.acquire() do
+        :full ->
+          :ok
+
+        {:ok, slot} ->
+          case WallyWest.Queue.claim_next_local(local, slot) do
+            :empty ->
+              WallyWest.Capacity.release(slot)
+
+            {:ok, job} ->
+              case DynamicSupervisor.start_child(WallyWest.JobSupervisor, {WallyWest.Job, job}) do
+                {:ok, _pid} ->
+                  pump()
+
+                {:error, reason} ->
+                  outcome = %{
+                    status: "failed",
+                    exit_code: nil,
+                    log: inspect(reason)
+                  }
+
+                  Logger.error("failed to start job process",
+                    job_id: job.id,
+                    pipeline_id: job.pipeline_id,
+                    step: job.step_key,
+                    reason: inspect(reason)
+                  )
+
+                  WallyWest.Capacity.release(slot)
+                  WallyWest.Queue.finish(job.id, outcome)
+                  WallyWest.Proc.emit_finish(job, outcome, 0)
+              end
+          end
+      end
+    else
+      _ -> :ok
+    end
+  end
+
+  defp find_trigger(id) do
+    Enum.find(WallyWest.Queue.list_triggers(), &(&1.id == id))
+  end
+
+  defp schedule_tick do
+    Process.send_after(self(), :tick, Application.get_env(:wally_west, :tick_ms, 1_000))
+  end
+end

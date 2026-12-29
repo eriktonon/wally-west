@@ -1,0 +1,111 @@
+{
+  "container": "wally-west-verify",
+  "base_url": "http://127.0.0.1:8391",
+  "ui_http": 200,
+  "serve_ui": true,
+  "commands": [
+    "curl -s http://127.0.0.1:8391/health",
+    "curl -s -X POST http://127.0.0.1:8391/api/pipelines -H 'content-type: application/json' -d '{\"name\":\"echo-chain\",\"steps\":[{\"key\":\"echo\",\"name\":\"Echo\",\"commands\":[\"echo wally-a\"],\"needs\":[],\"timeout_seconds\":30},{\"key\":\"after\",\"name\":\"Depois\",\"commands\":[\"echo wally-b\"],\"needs\":[\"echo\"],\"timeout_seconds\":30}]}'",
+    "curl -s -X POST http://127.0.0.1:8391/api/pipelines/4e5495c674d0ca868a85721762fe71db/triggers -H 'content-type: application/json' -d '{\"kind\":\"manual\"}'",
+    "curl -s http://127.0.0.1:8391/api/jobs"
+  ],
+  "create_status": 201,
+  "trigger_status": 201,
+  "health": {
+    "status": "ok",
+    "service": "wally-west",
+    "queue": "ets",
+    "redis": false,
+    "serve_ui": true,
+    "connectors": {
+      "azuredevops": "open",
+      "github": "open",
+      "gitlab": "open"
+    }
+  },
+  "pipeline": {
+    "id": "4e5495c674d0ca868a85721762fe71db",
+    "inserted_at": "2026-12-17T04:24:31.584362Z",
+    "name": "echo-chain",
+    "steps": [
+      {
+        "commands": [
+          "echo wally-a"
+        ],
+        "image": "alpine:3.21",
+        "key": "echo",
+        "name": "Echo",
+        "needs": [],
+        "source": null,
+        "timeout_seconds": 30
+      },
+      {
+        "commands": [
+          "echo wally-b"
+        ],
+        "image": "alpine:3.21",
+        "key": "after",
+        "name": "Depois",
+        "needs": [
+          "echo"
+        ],
+        "source": null,
+        "timeout_seconds": 30
+      }
+    ]
+  },
+  "trigger": {
+    "every_seconds": null,
+    "id": "7c8bfdc0f2a0d626c2a646b21cdabc1e",
+    "inserted_at": "2026-12-17T04:24:31.584991Z",
+    "kind": "manual",
+    "next_fire_ms": null,
+    "pipeline_id": "4e5495c674d0ca868a85721762fe71db",
+    "provider": null,
+    "repo": null,
+    "revision": null,
+    "rule": false
+  },
+  "order_check": {
+    "pipeline_id": "4dbaa915770413f6f84febdea1515c9a",
+    "trigger_id": "2208e2d43826ced449943288e9d321b7",
+    "note": "O step after só apareceu depois do sleep 0.6 do echo. Durante a espera a lista tinha só echo running.",
+    "echo_finished_at": "2026-12-17T04:27:52.241722Z",
+    "after_started_at": "2026-12-17T04:27:52.241890Z",
+    "after_status": "succeeded"
+  },
+  "jobs": [
+    {
+      "attempt": 1,
+      "error": null,
+      "exit_code": 0,
+      "finished_at": "2026-12-17T04:24:31.587872Z",
+      "id": "899ef37868c4d1159ea3141a36449cf7",
+      "inserted_at": "2026-12-17T04:24:31.585015Z",
+      "log": "wally-a\n",
+      "pipeline_id": "4e5495c674d0ca868a85721762fe71db",
+      "scheduler_slot": 0,
+      "source_status": null,
+      "started_at": "2026-12-17T04:24:31.585026Z",
+      "status": "succeeded",
+      "step_key": "echo",
+      "trigger_id": "7c8bfdc0f2a0d626c2a646b21cdabc1e"
+    },
+    {
+      "attempt": 1,
+      "error": null,
+      "exit_code": 0,
+      "finished_at": "2026-12-17T04:24:31.587889Z",
+      "id": "050fc1d228893b6cd69c443e61df77ac",
+      "inserted_at": "2026-12-17T04:24:31.586848Z",
+      "log": "wally-b\n",
+      "pipeline_id": "4e5495c674d0ca868a85721762fe71db",
+      "scheduler_slot": 0,
+      "source_status": null,
+      "started_at": "2026-12-17T04:24:31.586859Z",
+      "status": "succeeded",
+      "step_key": "after",
+      "trigger_id": "7c8bfdc0f2a0d626c2a646b21cdabc1e"
+    }
+  ]
+}

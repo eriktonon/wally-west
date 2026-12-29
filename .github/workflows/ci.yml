@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ELIXIR_IMAGE: hexpm/elixir:1.18.4-erlang-27.3.4-alpine-3.21.3
+  NODE_IMAGE: node:22-alpine
+  HEX_HTTP_CONCURRENCY: "4"
+  HEX_HTTP_TIMEOUT: "120"
+
+jobs:
+  lint-and-test:
+    name: Lint (C, JS & Elixir) and ExUnit
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check CLI and deploy shell scripts syntax
+        run: |
+          bash -n bin/wally
+          bash -n scripts/deploy_production.sh
+          bash -n examples/plugins/cost-explorer/package.sh
+
+      - name: Check frontend JavaScript syntax
+        run: |
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/src:ro" \
+            -w /src \
+            "${NODE_IMAGE}" sh -ceu '
+              for f in frontend/app.js frontend/ui/*.js frontend/sdk/*.js examples/plugins/cost-explorer/frontend/index.js; do
+                node --check "$f"
+              done
+            '
+
+      - name: Check C helper and Elixir formatting, then run ExUnit
+        run: |
+          docker run --rm \
+            -e MIX_ENV=test \
+            -e HEX_HTTP_CONCURRENCY \
+            -e HEX_HTTP_TIMEOUT \
+            -v "${GITHUB_WORKSPACE}:/src:ro" \
+            -w /tmp/work \
+            "${ELIXIR_IMAGE}" sh -ceu '
+              apk add --no-cache build-base git su-exec nodejs bash curl jq
+              id -u wally-step >/dev/null 2>&1 || adduser -D -H -s /bin/sh wally-step
+              cp -a /src/. .
+              gcc -std=c11 -O2 -Wall -Wextra -Werror -fsyntax-only c_src/wally_step_helper.c
+              mix local.hex --force
+              mix local.rebar --force
+              mix deps.get --only test
+              mix hex.audit
+              mix format --check-formatted
+              mix sobelow --config
+              mix test --warnings-as-errors
+              elixir -e '\''
+                load_articles = fn manifest_path, root ->
+                  manifest = :json.decode(File.read!(manifest_path))
+                  articles = Map.fetch!(manifest, "articles")
+                  if length(articles) < 21, do: (IO.puts(:stderr, "DOCS_ARTICLES_COUNT_MISMATCH"); System.halt(1))
+                  Enum.map(articles, fn art ->
+                    p = Path.join(root, Map.fetch!(art, "file"))
+                    case File.lstat(p) do
+                      {:ok, %File.Stat{type: :regular, size: s}} when s > 0 -> p
+                      _ -> IO.puts(:stderr, "MISSING_DOC_FILE=" <> p); System.halt(1)
+                    end
+                  end)
+                end
+                md_files = load_articles.("docs/manifest.json", "docs")
+                en_files = load_articles.("docs/en/manifest.json", "docs/en")
+                (["README.md", "README.pt-BR.md"] ++ md_files ++ en_files)
+                |> Enum.each(fn md ->
+                  content = File.read!(md)
+                  Regex.scan(~r/(?:\/docs\/img\/|docs\/img\/)([a-z0-9._-]+\.(?:png|webp))/, content)
+                  |> Enum.each(fn [_, img] ->
+                    ip = Path.join("docs/img", img)
+                    case File.lstat(ip) do
+                      {:ok, %File.Stat{type: :regular, size: s}} when s > 0 -> :ok
+                      _ -> IO.puts(:stderr, "MISSING_DOC_IMAGE=" <> ip <> " referenced_in=" <> md); System.halt(1)
+                    end
+                  end)
+                end)
+                IO.puts("DOCS_AND_IMAGES_INTEGRITY_OK articles=#{length(md_files)} en=#{length(en_files)}")
+              '\''
+            '

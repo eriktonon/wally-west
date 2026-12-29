@@ -1,0 +1,21 @@
+# Wally West usa Plug.Router + Bandit puro (sem Phoenix.Endpoint).
+# Config.HTTPS verifica configuracao especifica de Phoenix.Endpoint em config/prod.exs;
+# todos os demais modulos (Traversal, CI, XSS, RCE, DOS, Crypto, Misc, Secrets) permanecem ativos.
+[
+  exit: :medium,
+  format: "txt",
+  ignore: ["Config.HTTPS"],
+  ignore_files: [],
+  include_mix_tasks: false,
+  include_scripts: false,
+  legacy_skips: false,
+  only: [],
+  out: nil,
+  private: true,
+  router: "lib/wally_west/router.ex",
+  skip: false,
+  strict: true,
+  summary: true,
+  threshold: :medium,
+  verbose: true
+]

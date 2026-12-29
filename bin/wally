@@ -1,0 +1,1799 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# wally — Official CLI for Wally West v0.9.0 (Elixir/OTP Zero-SQL CI/CD Engine)
+# Requires: bash, curl, jq, sha256sum (or shasum)
+# ==============================================================================
+set -euo pipefail
+
+WALLY_CLI_VERSION="0.9.0"
+WALLY_URL="${WALLY_URL:-http://127.0.0.1:8390}"
+WALLY_URL="${WALLY_URL%/}"
+
+WALLY_CLI_TMP="$(mktemp -d "${TMPDIR:-/tmp}/wally-cli.XXXXXX")"
+chmod 700 "${WALLY_CLI_TMP}"
+cleanup() {
+  rm -rf "${WALLY_CLI_TMP}" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+die() {
+  printf '[wally] erro: %s\n' "$*" >&2
+  exit 1
+}
+
+info() {
+  printf '[wally] %s\n' "$*" >&2
+}
+
+require_bins() {
+  local bin
+  for bin in curl jq; do
+    command -v "$bin" >/dev/null 2>&1 || die "dependencia obrigatoria ausente no PATH: ${bin}"
+  done
+}
+
+resolve_token() {
+  if [ -n "${WALLY_TOKEN:-}" ]; then
+    printf '%s' "${WALLY_TOKEN}"
+    return 0
+  fi
+  if [ -n "${WALLY_ADMIN_TOKEN:-}" ]; then
+    printf '%s' "${WALLY_ADMIN_TOKEN}"
+    return 0
+  fi
+  if [ -f "./.env" ] && [ -r "./.env" ]; then
+    local val
+    val="$(
+      awk '
+        /^[[:space:]]*#/ { next }
+        /^[[:space:]]*(export[[:space:]]+)?WALLY_ADMIN_TOKEN=/ {
+          line = $0
+          sub(/^[[:space:]]*(export[[:space:]]+)?WALLY_ADMIN_TOKEN=/, "", line)
+          sub(/\r$/, "", line)
+          if (line ~ /^".*"$/ || line ~ /^'\''.*'\''$/) {
+            line = substr(line, 2, length(line) - 2)
+          }
+          val = line
+        }
+        END { printf "%s", val }
+      ' "./.env"
+    )"
+    if [ -n "${val}" ]; then
+      printf '%s' "${val}"
+      return 0
+    fi
+  fi
+  printf '%s' ""
+}
+
+uri_encode() {
+  jq -rn --arg v "$1" '$v|@uri'
+}
+
+write_curl_auth_config() {
+  local token="$1"
+  local auth_cfg="${WALLY_CLI_TMP}/curl.auth"
+  local safe_token
+  safe_token="$(printf '%s' "${token}" | tr -d '\r\n' | sed 's/\\/\\\\/g; s/"/\\"/g')"
+  (
+    umask 077
+    printf 'header = "Authorization: Bearer %s"\n' "${safe_token}" > "${auth_cfg}"
+  )
+  chmod 600 "${auth_cfg}"
+}
+
+# Performs an HTTP request against WALLY_URL.
+# Sets global HTTP_CODE; writes body to ${WALLY_CLI_TMP}/resp.body and headers to ${WALLY_CLI_TMP}/resp.hdr.
+HTTP_CODE="000"
+api_call() {
+  local method="$1"
+  local path="$2"
+  local body_file="${3:-}"
+  local token
+  token="$(resolve_token)"
+
+  local -a curl_args=(
+    -sS
+    -X "${method}"
+    -D "${WALLY_CLI_TMP}/resp.hdr"
+    -o "${WALLY_CLI_TMP}/resp.body"
+    -w '%{http_code}'
+    -H "Accept: application/json"
+  )
+
+  if [ -n "${token}" ]; then
+    write_curl_auth_config "${token}"
+    curl_args+=(-K "${WALLY_CLI_TMP}/curl.auth")
+  fi
+
+  if [ -n "${body_file}" ]; then
+    curl_args+=(-H "Content-Type: application/json" --data-binary "@${body_file}")
+  fi
+
+  if ! HTTP_CODE="$(curl "${curl_args[@]}" -- "${WALLY_URL}${path}")"; then
+    die "falha de rede ao acessar ${method} ${WALLY_URL}${path}"
+  fi
+}
+
+sleep_poll() {
+  sleep 0.5 2>/dev/null || sleep 1
+}
+
+compute_sha256() {
+  local target="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "${target}" | awk '{print tolower($1)}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "${target}" | awk '{print tolower($1)}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "${target}" | awk '{print tolower($NF)}'
+  else
+    die "nenhum utilitario SHA-256 encontrado (sha256sum, shasum ou openssl)"
+  fi
+}
+
+usage() {
+  cat <<EOF
+wally v${WALLY_CLI_VERSION} — CLI oficial do Wally West
+
+Uso:
+  wally status
+  wally lint [arquivo=.wally.json] [--offline]
+  wally apply [-f] [arquivo=.wally.json]
+  wally run <id-ou-nome> [--rev <revisao>] [--env CHAVE=VALOR ...] [--wait]
+  wally logs <run-id-ou-job-id> [--follow]
+  wally plugins|actions list [--category <cat>] [--source all|builtin|custom]           # Step Actions
+  wally plugins|actions get <nome@versao | nome> [versao]                               # Step Actions
+  wally plugin-packages install <arquivo.tgz> --sha256 <hex> [--actor <nome>] [--force-downgrade]  # SDK v1
+  wally plugin-packages catalog
+  wally plugin-packages install-bundled <id> [--actor <nome>] [--force-downgrade]
+  wally plugin-packages list
+  wally plugin-packages show <id>
+  wally plugin-packages enable <id> [--grant p1,p2] [--pipeline-scope all|p1,p2] [--backend-ack host:port:ip1,ip2] [--pin-to-menu|--no-pin-to-menu] [--trusted --confirm-id <id> --consent-sha256 <hex>] [--actor <nome>]
+  wally plugin-packages disable <id> [--actor <nome>]
+  wally plugin-packages uninstall <id> [--actor <nome>]
+  wally plugin-packages rotate-key <id> [--actor <nome>]
+  wally plugin-packages rotate-webhook <id> [--actor <nome>]
+  wally plugin-packages sts-rotate [--revoke-previous] [--actor <nome>]
+  wally marketplace list [--lang pt-BR|en] [--category <cat>] [-q|--query <termo>]
+  wally marketplace show <slug> [--lang pt-BR|en]
+  wally marketplace init <slug> [-o <arquivo=.wally.json>] [--name <nome>] [--lang pt-BR|en] [--force] [--apply]
+  wally mcp [--url <url>]
+  wally backup [destino.tgz]
+  wally help | --help | --version
+
+Aliases ergonomicos (100% retrocompativeis):
+  actions | action          -> plugins (Step Actions)
+  plugin-package            -> plugin-packages (SDK v1)
+
+Variaveis de ambiente:
+  WALLY_URL          URL base do controlador (padrao: http://127.0.0.1:8390)
+  WALLY_TOKEN        Token Bearer (prioridade maxima)
+  WALLY_ADMIN_TOKEN  Token Bearer administrativo (lido automaticamente de ./.env se omitido)
+EOF
+}
+
+cmd_status() {
+  require_bins
+  api_call GET "/health"
+  local health_code="${HTTP_CODE}"
+  cp "${WALLY_CLI_TMP}/resp.body" "${WALLY_CLI_TMP}/health.body"
+
+  api_call GET "/ready"
+  local ready_code="${HTTP_CODE}"
+  cp "${WALLY_CLI_TMP}/resp.body" "${WALLY_CLI_TMP}/ready.body"
+
+  local health_json="{}"
+  local ready_json="{}"
+  if jq -e . "${WALLY_CLI_TMP}/health.body" >/dev/null 2>&1; then
+    health_json="$(cat "${WALLY_CLI_TMP}/health.body")"
+  fi
+  if jq -e . "${WALLY_CLI_TMP}/ready.body" >/dev/null 2>&1; then
+    ready_json="$(cat "${WALLY_CLI_TMP}/ready.body")"
+  fi
+
+  local out
+  out="$(
+    jq -n \
+      --arg url "${WALLY_URL}" \
+      --argjson hcode "${health_code}" \
+      --argjson rcode "${ready_code}" \
+      --argjson health "${health_json}" \
+      --argjson ready "${ready_json}" \
+      '{
+        ok: (
+          $hcode == 200 and
+          (($health.status // "") == "ok") and
+          $rcode == 200 and
+          (($ready.ready // true) != false) and
+          (($ready.dets_ok // true) != false)
+        ),
+        url: $url,
+        health_http: $hcode,
+        ready_http: $rcode,
+        health: $health,
+        ready: $ready
+      }'
+  )"
+
+  printf '%s\n' "${out}"
+  printf '%s\n' "${out}" | jq -e '.ok == true' >/dev/null 2>&1 || exit 1
+}
+
+strip_jsonc_to_file() {
+  local src="$1"
+  local dst="$2"
+  if command -v node >/dev/null 2>&1; then
+    node -e '
+      const fs = require("fs");
+      let s = fs.readFileSync(process.argv[1], "utf8").replace(/^\uFEFF/, "");
+      let out = "", i = 0, n = s.length, inStr = false, esc = false;
+      while (i < n) {
+        const ch = s[i], nx = s[i + 1];
+        if (inStr) {
+          out += ch;
+          if (esc) esc = false;
+          else if (ch === "\\") esc = true;
+          else if (ch === "\"") inStr = false;
+          i++;
+        } else if (ch === "\"") {
+          inStr = true; out += ch; i++;
+        } else if (ch === "/" && nx === "/") {
+          i += 2;
+          while (i < n && s[i] !== "\n") i++;
+        } else if (ch === "/" && nx === "*") {
+          i += 2;
+          while (i < n && !(s[i] === "*" && s[i + 1] === "/")) {
+            if (s[i] === "\n") out += "\n";
+            i++;
+          }
+          i += 2;
+        } else {
+          out += ch; i++;
+        }
+      }
+      out = out.replace(/,\s*([}\]])/g, "$1");
+      fs.writeFileSync(process.argv[2], out);
+    ' "${src}" "${dst}" 2>/dev/null || cp "${src}" "${dst}"
+  else
+    awk '
+      BEGIN { in_str = 0; esc = 0; in_blk = 0; buf = "" }
+      {
+        line = $0
+        sub(/\r$/, "", line)
+        n = length(line)
+        i = 1
+        while (i <= n) {
+          c = substr(line, i, 1)
+          nx = (i < n) ? substr(line, i + 1, 1) : ""
+          if (in_blk) {
+            if (c == "*" && nx == "/") { in_blk = 0; i += 2 }
+            else { i++ }
+          } else if (in_str) {
+            buf = buf c
+            if (esc) { esc = 0 }
+            else if (c == "\\") { esc = 1 }
+            else if (c == "\"") { in_str = 0 }
+            i++
+          } else if (c == "\"") {
+            in_str = 1
+            buf = buf c
+            i++
+          } else if (c == "/" && nx == "/") {
+            break
+          } else if (c == "/" && nx == "*") {
+            in_blk = 1
+            i += 2
+          } else {
+            buf = buf c
+            i++
+          }
+        }
+        buf = buf "\n"
+      }
+      END {
+        printf "%s", buf
+      }
+    ' "${src}" > "${dst}" 2>/dev/null || cp "${src}" "${dst}"
+  fi
+}
+
+offline_lint_file() {
+  local file="$1"
+  local clean_file="${WALLY_CLI_TMP}/offline_clean.json"
+  strip_jsonc_to_file "${file}" "${clean_file}"
+  if ! jq empty "${clean_file}" >/dev/null 2>&1; then
+    jq -n --arg file "${file}" '{
+      valid: false,
+      mode: "offline",
+      file: $file,
+      errors: [{code: "INVALID_JSON", message: "Arquivo nao contem JSON/JSONC sintaticamente valido."}]
+    }'
+    return 1
+  fi
+
+  local report
+  report="$(
+    jq --arg file "${file}" '
+      def trim: sub("^\\s+"; "") | sub("\\s+$"; "");
+      def err($code; $msg): {code: $code, message: $msg};
+      def known_pipe_key($k):
+        (["$schema","name","env","steps","branches","every_seconds","schedule","concurrency","on","parameters","keep_runs","keep_days","acl","runs_on","id","inserted_at","created_at","updated_at","schema_version","definition_hash","origin","provider","repo","file_path","last_run","next_fire_at","action"] | index($k) != null) or ($k | startswith("x_"));
+      def known_step_key($k):
+        (["key","name","commands","uses","with","approval","needs","timeout_seconds","max_log_bytes","image","network","services","if","continue_on_error","paths","cache","retry","reports","runs_on","env","source"] | index($k) != null) or ($k | startswith("x_"));
+      def step_hint($k):
+        if (["artifacts","artifact","artifact_paths","outputs"] | index($k) != null) then " Para arquivar artefatos entre steps, use \"paths\"."
+        elif (["script","run","cmd","command"] | index($k) != null) then " Para declarar comandos shell, use \"commands\"."
+        elif (["depends_on","requires","after","dependencies"] | index($k) != null) then " Para declarar dependencias na DAG, use \"needs\"."
+        elif (["timeout","timeout_minutes"] | index($k) != null) then " No step, use \"timeout_seconds\"."
+        elif (["variables","environment"] | index($k) != null) then " Para variaveis do step, use \"env\"."
+        else " Campos customizados de extensao devem iniciar com \"x_\"." end;
+
+      if type != "object" then
+        {valid: false, mode: "offline", file: $file, errors: [err("INVALID_PIPELINE"; "Raiz do pipeline deve ser um objeto JSON.")]}
+      else
+        . as $root
+        | (
+            reduce ($root | keys[]) as $pk ([];
+              if known_pipe_key($pk) then .
+              else . + [err("UNKNOWN_PIPELINE_FIELD"; "Campo desconhecido \"\($pk)\" na raiz da pipeline.")]
+              end
+            )
+          ) as $errs
+        | (
+            if (($root.name | type) != "string") or (($root.name | trim | length) == 0) or (($root.name | trim | length) > 80) then
+              $errs + [err("INVALID_PIPELINE"; "Campo \"name\" obrigatorio (1..80 caracteres).")]
+            else $errs end
+          ) as $errs
+        | (
+            if ($root.steps | type) != "array" then
+              $errs + [err("INVALID_PIPELINE"; "Campo \"steps\" deve ser um array.")]
+            elif ($root.steps | length) == 0 then
+              $errs + [err("DAG_EMPTY"; "Pipeline deve declarar ao menos 1 step.")]
+            elif ($root.steps | length) > 64 then
+              $errs + [err("DAG_TOO_MANY_STEPS"; "Pipeline excede o limite de 64 steps.")]
+            else $errs end
+          ) as $errs
+        | (if ($root.steps | type) == "array" then $root.steps else [] end) as $steps
+        | ($steps | map(select(type == "object" and (.key | type) == "string") | .key)) as $all_keys
+        | (
+            if ($all_keys | length) != ($all_keys | unique | length) then
+              $errs + [err("DUPLICATE_STEP_KEY"; "Existem chaves \"key\" duplicadas em steps.")]
+            else $errs end
+          ) as $errs
+        | (
+            reduce ($steps | to_entries[]) as $entry ($errs;
+              ($entry.value) as $s
+              | ("step[" + ($entry.key | tostring) + "]") as $loc
+              | if ($s | type) != "object" then
+                  . + [err("INVALID_STEP_KEY"; "\($loc): step deve ser um objeto.")]
+                else
+                  (reduce ($s | keys[]) as $sk (.;
+                    if known_step_key($sk) then .
+                    else . + [err("UNKNOWN_STEP_FIELD"; "\($loc): campo desconhecido \"\($sk)\"." + step_hint($sk))]
+                    end
+                  ))
+                  | (if (($s.key | type) != "string") or (($s.key | test("^[a-z0-9][a-z0-9_-]{0,63}$")) | not) then
+                    . + [err("INVALID_STEP_KEY"; "\($loc): \"key\" invalido (esperado ^[a-z0-9][a-z0-9_-]{0,63}$).")]
+                  else . end)
+                  | (if (($s.name | type) != "string") or (($s.name | trim | length) == 0) or (($s.name | trim | length) > 80) then
+                      . + [err("INVALID_PIPELINE"; "\($loc): \"name\" obrigatorio (1..80 caracteres).")]
+                    else . end)
+                  | (if ($s | has("uses")) and ($s.uses != null) and ((($s.uses | type) != "string") or (($s.uses | trim | test("^[a-z][a-z0-9-]{0,63}@[1-9][0-9]*$")) | not)) then
+                      . + [err("INVALID_USES"; "\($loc): \"uses\" deve seguir nome@versao.")]
+                    else . end)
+                  | (
+                      (($s.approval == true) or (($s.approval | type) == "object") or (($s.uses | type) == "string" and ($s.uses | trim | length) > 0)) as $exempt
+                      | if $exempt then .
+                        elif (($s.commands | type) != "array") or (($s.commands | map(select(type == "string" and (trim | length) > 0)) | length) == 0) then
+                          . + [err("EMPTY_COMMANDS"; "\($loc): \"commands\" deve conter ao menos 1 comando nao-vazio.")]
+                        else . end
+                    )
+                  | (if ($s | has("timeout_seconds")) and ($s.timeout_seconds != null) and ((($s.timeout_seconds | type) != "number") or (($s.timeout_seconds | floor) != $s.timeout_seconds) or ($s.timeout_seconds < 10) or ($s.timeout_seconds > 86400)) then
+                      . + [err("INVALID_TIMEOUT"; "\($loc): \"timeout_seconds\" deve ser inteiro entre 10 e 86400.")]
+                    else . end)
+                  | (if ($s | has("if")) and ($s.if != null) and (["success", "failure", "always"] | index($s.if) == null) then
+                      . + [err("INVALID_IF"; "\($loc): \"if\" deve ser success, failure ou always.")]
+                    else . end)
+                  | (if ($s | has("network")) and ($s.network != null) and (["none", "egress"] | index($s.network) == null) then
+                      . + [err("INVALID_NETWORK"; "\($loc): \"network\" deve ser none ou egress.")]
+                    elif ($s.network == "egress") and ((($s.image | type) != "string") or (($s.image | trim | length) == 0)) then
+                      . + [err("NETWORK_REQUIRES_IMAGE"; "\($loc): network=egress exige \"image\".")]
+                    else . end)
+                  | (if ($s | has("services")) and ($s.services != null) and (($s.services | type) == "array" and ($s.services | length) > 0) and ((($s.image | type) != "string") or (($s.image | trim | length) == 0)) then
+                      . + [err("SERVICES_REQUIRE_IMAGE"; "\($loc): \"services\" exige \"image\".")]
+                    else . end)
+                  | (if ($s | has("needs")) and ($s.needs != null) then
+                      if ($s.needs | type) != "array" or (($s.needs | all(type == "string")) | not) then
+                        . + [err("DAG_UNKNOWN_DEPENDENCY"; "\($loc): \"needs\" deve ser array de strings.")]
+                      else
+                        reduce $s.needs[] as $dep (.;
+                          if ($all_keys | index($dep)) == null then
+                            . + [err("DAG_UNKNOWN_DEPENDENCY"; "\($loc): dependencia desconhecida \"\($dep)\".")]
+                          else . end
+                        )
+                      end
+                    else . end)
+                end
+            )
+          ) as $errs
+        | if ($errs | length) > 0 then
+            {valid: false, mode: "offline", file: $file, errors: $errs}
+          else
+            # Topological BFS (Kahn) to verify acyclicity & max DAG depth <= 16
+            (
+              reduce $steps[] as $s ({}; . + {($s.key): (($s.needs // []) | unique)})
+            ) as $deps_map
+            | {
+                remaining: $deps_map,
+                resolved: {},
+                depth: 0,
+                stalled: false
+              }
+            | until((.remaining | length) == 0 or .stalled;
+                .resolved as $res
+                | [ .remaining | to_entries[] | select(.value | all($res[.] != null)) | .key ] as $ready
+                | if ($ready | length) == 0 then
+                    .stalled = true
+                  else
+                    (.depth + 1) as $next_depth
+                    | .depth = $next_depth
+                    | .resolved = (reduce $ready[] as $k (.resolved; . + {($k): $next_depth}))
+                    | .remaining = (reduce $ready[] as $k (.remaining; del(.[$k])))
+                  end
+              )
+            | if .stalled then
+                {valid: false, mode: "offline", file: $file, errors: [err("DAG_CYCLE_DETECTED"; "Ciclo detectado no grafo de dependencias \"needs\".")]}
+              elif .depth > 16 then
+                {valid: false, mode: "offline", file: $file, errors: [err("DAG_TOO_DEEP"; "Profundidade do DAG (\(.depth)) excede o limite de 16 camadas.")]}
+              else
+                {
+                  valid: true,
+                  mode: "offline",
+                  file: $file,
+                  name: ($root.name | trim),
+                  steps_count: ($steps | length),
+                  max_depth: .depth
+                }
+              end
+          end
+      end
+    ' "${clean_file}"
+  )"
+
+  printf '%s\n' "${report}"
+  printf '%s\n' "${report}" | jq -e '.valid == true' >/dev/null 2>&1 || return 1
+}
+
+online_lint_file() {
+  local file="$1"
+  jq -Rs '{content: .}' < "${file}" > "${WALLY_CLI_TMP}/lint_req.json"
+  api_call POST "/api/v1/pipelines/lint" "${WALLY_CLI_TMP}/lint_req.json"
+
+  if [ "${HTTP_CODE}" = "200" ] && jq -e 'if has("valid") then .valid == true elif has("ok") then .ok == true else true end' "${WALLY_CLI_TMP}/resp.body" >/dev/null 2>&1; then
+    return 0
+  fi
+  return 1
+}
+
+cmd_lint() {
+  require_bins
+  local file=".wally.json"
+  local offline=0
+  local file_set=0
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --offline)
+        offline=1
+        shift
+        ;;
+      -f|--file)
+        [ $# -ge 2 ] || die "flag $1 requer o caminho do arquivo"
+        file="$2"
+        file_set=1
+        shift 2
+        ;;
+      -h|--help)
+        usage
+        return 0
+        ;;
+      -*)
+        die "opcao desconhecida em lint: $1"
+        ;;
+      *)
+        if [ "${file_set}" -eq 1 ]; then
+          die "apenas um arquivo pode ser informado em lint"
+        fi
+        file="$1"
+        file_set=1
+        shift
+        ;;
+    esac
+  done
+
+  [ -f "${file}" ] || die "arquivo nao encontrado: ${file}"
+
+  if [ "${offline}" -eq 1 ]; then
+    offline_lint_file "${file}"
+    return $?
+  fi
+
+  if online_lint_file "${file}"; then
+    jq . "${WALLY_CLI_TMP}/resp.body"
+    return 0
+  else
+    if jq -e . "${WALLY_CLI_TMP}/resp.body" >/dev/null 2>&1; then
+      jq . "${WALLY_CLI_TMP}/resp.body" >&2
+    else
+      cat "${WALLY_CLI_TMP}/resp.body" >&2
+      printf '\n' >&2
+    fi
+    exit 1
+  fi
+}
+
+cmd_apply() {
+  require_bins
+  local file=".wally.json"
+  local file_set=0
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -f|--file)
+        [ $# -ge 2 ] || die "flag $1 requer o caminho do arquivo"
+        file="$2"
+        file_set=1
+        shift 2
+        ;;
+      -h|--help)
+        usage
+        return 0
+        ;;
+      -*)
+        die "opcao desconhecida em apply: $1"
+        ;;
+      *)
+        if [ "${file_set}" -eq 1 ]; then
+          die "apenas um arquivo pode ser informado em apply"
+        fi
+        file="$1"
+        file_set=1
+        shift
+        ;;
+    esac
+  done
+
+  [ -f "${file}" ] || die "arquivo nao encontrado: ${file}"
+
+  if ! online_lint_file "${file}"; then
+    info "falha na validacao /api/v1/pipelines/lint para ${file}:"
+    if jq -e . "${WALLY_CLI_TMP}/resp.body" >/dev/null 2>&1; then
+      jq . "${WALLY_CLI_TMP}/resp.body" >&2
+    else
+      cat "${WALLY_CLI_TMP}/resp.body" >&2
+    fi
+    exit 1
+  fi
+
+  local pipe_name
+  pipe_name="$(jq -er '.name // .pipeline.name | sub("^\\s+"; "") | sub("\\s+$"; "")' "${WALLY_CLI_TMP}/resp.body")" \
+    || die "campo \"name\" ausente em ${file}"
+
+  local apply_payload="${WALLY_CLI_TMP}/apply_pipeline.json"
+  if jq -e '.pipeline | type == "object"' "${WALLY_CLI_TMP}/resp.body" >/dev/null 2>&1; then
+    jq '.pipeline' "${WALLY_CLI_TMP}/resp.body" > "${apply_payload}"
+  else
+    strip_jsonc_to_file "${file}" "${apply_payload}"
+  fi
+
+  api_call GET "/api/v1/pipelines"
+  if [ "${HTTP_CODE}" != "200" ]; then
+    die "GET /api/v1/pipelines retornou HTTP ${HTTP_CODE}: $(cat "${WALLY_CLI_TMP}/resp.body")"
+  fi
+
+  local existing_id
+  existing_id="$(
+    jq -r --arg name "${pipe_name}" '
+      (.data // [])
+      | map(select(.name == $name))
+      | .[0].id // empty
+    ' "${WALLY_CLI_TMP}/resp.body"
+  )"
+
+  local action=""
+  if [ -n "${existing_id}" ]; then
+    local existing_id_uri
+    existing_id_uri="$(uri_encode "${existing_id}")"
+    action="updated"
+    api_call PUT "/api/v1/pipelines/${existing_id_uri}" "${apply_payload}"
+    if [ "${HTTP_CODE}" != "200" ]; then
+      die "PUT /api/v1/pipelines/${existing_id_uri} retornou HTTP ${HTTP_CODE}: $(cat "${WALLY_CLI_TMP}/resp.body")"
+    fi
+  else
+    action="created"
+    api_call POST "/api/v1/pipelines" "${apply_payload}"
+    if [ "${HTTP_CODE}" != "201" ] && [ "${HTTP_CODE}" != "200" ]; then
+      die "POST /api/v1/pipelines retornou HTTP ${HTTP_CODE}: $(cat "${WALLY_CLI_TMP}/resp.body")"
+    fi
+  fi
+
+  local pipe_id
+  pipe_id="$(jq -er '.id' "${WALLY_CLI_TMP}/resp.body")" \
+    || die "resposta da API nao retornou .id da pipeline"
+
+  info "pipeline '${pipe_name}' (${action}) -> ${pipe_id}"
+  printf '%s\n' "${pipe_id}"
+}
+
+resolve_pipeline_id() {
+  local target="$1"
+  api_call GET "/api/v1/pipelines"
+  if [ "${HTTP_CODE}" != "200" ]; then
+    die "GET /api/v1/pipelines retornou HTTP ${HTTP_CODE}: $(cat "${WALLY_CLI_TMP}/resp.body")"
+  fi
+
+  local resolved
+  resolved="$(
+    jq -r --arg t "${target}" '
+      (.data // []) as $list
+      | (($list | map(select(.id == $t)) | .[0].id)
+         // ($list | map(select(.name == $t)) | .[0].id)
+         // empty)
+    ' "${WALLY_CLI_TMP}/resp.body"
+  )"
+
+  if [ -n "${resolved}" ]; then
+    printf '%s' "${resolved}"
+    return 0
+  fi
+
+  local target_uri
+  target_uri="$(jq -rn --arg v "$target" '$v|@uri')"
+  api_call GET "/api/v1/pipelines/${target_uri}"
+  if [ "${HTTP_CODE}" = "200" ]; then
+    jq -r '.id // empty' "${WALLY_CLI_TMP}/resp.body"
+    return 0
+  fi
+
+  printf '%s' ""
+}
+
+cmd_run() {
+  require_bins
+  local target=""
+  local revision=""
+  local wait_flag=0
+  local env_json="{}"
+  local params_json="{}"
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --rev|--revision)
+        [ $# -ge 2 ] || die "flag $1 requer valor"
+        revision="$2"
+        shift 2
+        ;;
+      -e|--env)
+        [ $# -ge 2 ] || die "flag $1 requer CHAVE=VALOR"
+        case "$2" in
+          *=*)
+            local k="${2%%=*}"
+            local v="${2#*=}"
+            [ -n "${k}" ] || die "chave vazia em --env: $2"
+            env_json="$(jq -n --argjson base "${env_json}" --arg k "${k}" --arg v "${v}" '$base + {($k): $v}')"
+            ;;
+          *)
+            die "formato invalido em --env (esperado CHAVE=VALOR): $2"
+            ;;
+        esac
+        shift 2
+        ;;
+      --param|--parameter)
+        [ $# -ge 2 ] || die "flag $1 requer CHAVE=VALOR"
+        case "$2" in
+          *=*)
+            local pk="${2%%=*}"
+            local pv="${2#*=}"
+            [ -n "${pk}" ] || die "chave vazia em --param: $2"
+            params_json="$(jq -n --argjson base "${params_json}" --arg k "${pk}" --arg v "${pv}" '$base + {($k): $v}')"
+            ;;
+          *)
+            die "formato invalido em --param (esperado CHAVE=VALOR): $2"
+            ;;
+        esac
+        shift 2
+        ;;
+      -w|--wait)
+        wait_flag=1
+        shift
+        ;;
+      -h|--help)
+        usage
+        return 0
+        ;;
+      -*)
+        die "opcao desconhecida em run: $1"
+        ;;
+      *)
+        if [ -n "${target}" ]; then
+          die "apenas um <id-ou-nome> pode ser informado em run"
+        fi
+        target="$1"
+        shift
+        ;;
+    esac
+  done
+
+  [ -n "${target}" ] || die "uso: wally run <id-ou-nome> [--rev <rev>] [--env CHAVE=VALOR ...] [--wait]"
+
+  local pipe_id
+  pipe_id="$(resolve_pipeline_id "${target}")"
+  [ -n "${pipe_id}" ] || die "pipeline nao encontrada: ${target}"
+
+  jq -n \
+    --arg rev "${revision}" \
+    --argjson env "${env_json}" \
+    --argjson params "${params_json}" \
+    '{kind: "manual"}
+     | if ($rev | length) > 0 then . + {revision: $rev} else . end
+     | if ($env | length) > 0 then . + {env: $env} else . end
+     | if ($params | length) > 0 then . + {parameters: $params} else . end' \
+    > "${WALLY_CLI_TMP}/trigger_req.json"
+
+  local pipe_id_uri
+  pipe_id_uri="$(uri_encode "${pipe_id}")"
+  api_call POST "/api/v1/pipelines/${pipe_id_uri}/triggers" "${WALLY_CLI_TMP}/trigger_req.json"
+  if [ "${HTTP_CODE}" != "201" ] && [ "${HTTP_CODE}" != "200" ]; then
+    die "POST /api/v1/pipelines/${pipe_id_uri}/triggers retornou HTTP ${HTTP_CODE}: $(cat "${WALLY_CLI_TMP}/resp.body")"
+  fi
+
+  local run_id
+  run_id="$(jq -er '.id // .trigger_id' "${WALLY_CLI_TMP}/resp.body")" \
+    || die "resposta do trigger nao retornou .id"
+
+  if [ "${wait_flag}" -eq 0 ]; then
+    info "run disparada -> ${run_id} (pipeline=${pipe_id})"
+    printf '%s\n' "${run_id}"
+    return 0
+  fi
+
+  info "run ${run_id} iniciada (pipeline=${pipe_id}); aguardando conclusao..."
+  local run_status="queued"
+  local approval_notified=0
+  local run_id_uri
+  run_id_uri="$(uri_encode "${run_id}")"
+
+  while :; do
+    api_call GET "/api/v1/runs/${run_id_uri}"
+    if [ "${HTTP_CODE}" != "200" ]; then
+      die "GET /api/v1/runs/${run_id_uri} retornou HTTP ${HTTP_CODE}: $(cat "${WALLY_CLI_TMP}/resp.body")"
+    fi
+    cp "${WALLY_CLI_TMP}/resp.body" "${WALLY_CLI_TMP}/run_latest.json"
+    run_status="$(jq -r '.status // "unknown"' "${WALLY_CLI_TMP}/run_latest.json")"
+
+    case "${run_status}" in
+      succeeded|failed|cancelled)
+        break
+        ;;
+      waiting_approval)
+        if [ "${approval_notified}" -eq 0 ]; then
+          info "run ${run_id} aguardando aprovacao manual (waiting_approval)..."
+          approval_notified=1
+        fi
+        ;;
+    esac
+    sleep_poll
+  done
+
+  # Print each step's job logs in DAG declaration order
+  local step_rows
+  step_rows="$(
+    jq -r '
+      (.steps // [])[]
+      | select(.job_id != null and .job_id != "")
+      | [.key, .job_id, (.status // "unknown"), ((.exit_code // "") | tostring)]
+      | @tsv
+    ' "${WALLY_CLI_TMP}/run_latest.json"
+  )"
+
+  if [ -n "${step_rows}" ]; then
+    while IFS=$'\t' read -r step_key job_id step_status step_exit; do
+      [ -n "${job_id}" ] || continue
+      printf '=== [%s] job=%s status=%s%s ===\n' \
+        "${step_key}" \
+        "${job_id}" \
+        "${step_status}" \
+        "${step_exit:+ exit_code=${step_exit}}"
+      local job_id_uri
+      job_id_uri="$(uri_encode "${job_id}")"
+      api_call GET "/api/v1/jobs/${job_id_uri}/log?offset=0"
+      if [ "${HTTP_CODE}" = "200" ]; then
+        jq -j '.text // ""' "${WALLY_CLI_TMP}/resp.body"
+        if [ "$(jq -r '(.text // "") | endswith("\n")' "${WALLY_CLI_TMP}/resp.body")" != "true" ] && \
+           [ "$(jq -r '(.text // "") | length' "${WALLY_CLI_TMP}/resp.body")" != "0" ]; then
+          printf '\n'
+        fi
+      fi
+    done <<< "${step_rows}"
+  fi
+
+  info "run ${run_id} concluida com status=${run_status}"
+  if [ "${run_status}" = "succeeded" ]; then
+    return 0
+  fi
+  exit 1
+}
+
+stream_job_logs() {
+  local job_id="$1"
+  local follow="$2"
+  local offset=0
+  local job_id_uri
+  job_id_uri="$(uri_encode "${job_id}")"
+
+  while :; do
+    api_call GET "/api/v1/jobs/${job_id_uri}/log?offset=${offset}"
+    if [ "${HTTP_CODE}" != "200" ]; then
+      die "GET /api/v1/jobs/${job_id_uri}/log retornou HTTP ${HTTP_CODE}: $(cat "${WALLY_CLI_TMP}/resp.body")"
+    fi
+
+    jq -j '.text // ""' "${WALLY_CLI_TMP}/resp.body"
+    local next_offset
+    next_offset="$(jq -r '.next_offset // 0' "${WALLY_CLI_TMP}/resp.body")"
+    local status
+    status="$(jq -r '.status // ""' "${WALLY_CLI_TMP}/resp.body")"
+    offset="${next_offset}"
+
+    if [ "${follow}" -eq 0 ]; then
+      break
+    fi
+
+    case "${status}" in
+      succeeded|failed|cancelled|superseded)
+        # Final flush in case trailing bytes landed between status transition and read
+        api_call GET "/api/v1/jobs/${job_id_uri}/log?offset=${offset}"
+        if [ "${HTTP_CODE}" = "200" ]; then
+          jq -j '.text // ""' "${WALLY_CLI_TMP}/resp.body"
+        fi
+        break
+        ;;
+    esac
+    sleep_poll
+  done
+}
+
+stream_run_logs() {
+  local run_id="$1"
+  local follow="$2"
+  local offsets_dir="${WALLY_CLI_TMP}/offsets"
+  mkdir -p "${offsets_dir}"
+  local run_id_uri
+  run_id_uri="$(uri_encode "${run_id}")"
+
+  local final_pass=0
+  while :; do
+    api_call GET "/api/v1/runs/${run_id_uri}"
+    if [ "${HTTP_CODE}" != "200" ]; then
+      die "GET /api/v1/runs/${run_id_uri} retornou HTTP ${HTTP_CODE}: $(cat "${WALLY_CLI_TMP}/resp.body")"
+    fi
+    cp "${WALLY_CLI_TMP}/resp.body" "${WALLY_CLI_TMP}/run_logs.json"
+
+    local run_status
+    run_status="$(jq -r '.status // ""' "${WALLY_CLI_TMP}/run_logs.json")"
+
+    local step_rows
+    step_rows="$(
+      jq -r '
+        (.steps // [])[]
+        | select(.job_id != null and .job_id != "")
+        | [.key, .job_id]
+        | @tsv
+      ' "${WALLY_CLI_TMP}/run_logs.json"
+    )"
+
+    if [ -n "${step_rows}" ]; then
+      while IFS=$'\t' read -r step_key job_id; do
+        [ -n "${job_id}" ] || continue
+        local job_id_uri
+        job_id_uri="$(uri_encode "${job_id}")"
+        local off_file="${offsets_dir}/${job_id_uri}.off"
+        local hdr_file="${offsets_dir}/${job_id_uri}.hdr"
+        local cur_off=0
+        if [ -f "${off_file}" ]; then
+          cur_off="$(cat "${off_file}")"
+        fi
+
+        api_call GET "/api/v1/jobs/${job_id_uri}/log?offset=${cur_off}"
+        if [ "${HTTP_CODE}" = "200" ]; then
+          local chunk_len
+          chunk_len="$(jq -r '(.text // "") | length' "${WALLY_CLI_TMP}/resp.body")"
+          if [ ! -f "${hdr_file}" ] && { [ "${chunk_len}" != "0" ] || [ "${follow}" -eq 0 ] || [ "${final_pass}" -eq 1 ]; }; then
+            printf '=== [%s] (%s) ===\n' "${step_key}" "${job_id}"
+            touch "${hdr_file}"
+          fi
+          if [ "${chunk_len}" != "0" ]; then
+            jq -j '.text // ""' "${WALLY_CLI_TMP}/resp.body"
+            if { [ "${follow}" -eq 0 ] || [ "${final_pass}" -eq 1 ]; } && \
+               [ "$(jq -r '(.text // "") | endswith("\n")' "${WALLY_CLI_TMP}/resp.body")" != "true" ]; then
+              printf '\n'
+            fi
+          fi
+          jq -r '.next_offset // 0' "${WALLY_CLI_TMP}/resp.body" > "${off_file}"
+        fi
+      done <<< "${step_rows}"
+    fi
+
+    if [ "${follow}" -eq 0 ] || [ "${final_pass}" -eq 1 ]; then
+      break
+    fi
+
+    case "${run_status}" in
+      succeeded|failed|cancelled)
+        final_pass=1
+        ;;
+      *)
+        sleep_poll
+        ;;
+    esac
+  done
+}
+
+cmd_logs() {
+  require_bins
+  local target=""
+  local follow=0
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -f|--follow)
+        follow=1
+        shift
+        ;;
+      -h|--help)
+        usage
+        return 0
+        ;;
+      -*)
+        die "opcao desconhecida em logs: $1"
+        ;;
+      *)
+        if [ -n "${target}" ]; then
+          die "apenas um <run-id-ou-job-id> pode ser informado em logs"
+        fi
+        target="$1"
+        shift
+        ;;
+    esac
+  done
+
+  [ -n "${target}" ] || die "uso: wally logs <run-id-ou-job-id> [--follow]"
+
+  local target_uri
+  target_uri="$(jq -rn --arg v "$target" '$v|@uri')"
+
+  # Probe as job_id first; if 404, fallback to run_id
+  api_call GET "/api/v1/jobs/${target_uri}/log?offset=0"
+  if [ "${HTTP_CODE}" = "200" ]; then
+    stream_job_logs "${target}" "${follow}"
+    return 0
+  fi
+
+  if [ "${HTTP_CODE}" = "404" ]; then
+    api_call GET "/api/v1/runs/${target_uri}"
+    if [ "${HTTP_CODE}" = "200" ]; then
+      stream_run_logs "${target}" "${follow}"
+      return 0
+    fi
+    if [ "${HTTP_CODE}" = "404" ]; then
+      die "run ou job nao encontrado: ${target}"
+    fi
+  fi
+
+  die "falha ao consultar logs de '${target}' (HTTP ${HTTP_CODE}): $(cat "${WALLY_CLI_TMP}/resp.body")"
+}
+
+cmd_backup() {
+  require_bins
+  local dest=""
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -h|--help)
+        usage
+        return 0
+        ;;
+      -*)
+        die "opcao desconhecida em backup: $1"
+        ;;
+      *)
+        if [ -n "${dest}" ]; then
+          die "apenas um caminho de destino pode ser informado em backup"
+        fi
+        dest="$1"
+        shift
+        ;;
+    esac
+  done
+
+  if [ -z "${dest}" ]; then
+    dest="wally-west-backup-$(date -u +%Y%m%dT%H%M%SZ).tgz"
+  fi
+
+  local dest_dir
+  dest_dir="$(dirname "${dest}")"
+  mkdir -p "${dest_dir}"
+
+  local part_file="${dest}.part.$$"
+  local token
+  token="$(resolve_token)"
+
+  local -a curl_args=(
+    -sS
+    -X POST
+    -D "${WALLY_CLI_TMP}/backup.hdr"
+    -o "${part_file}"
+    -w '%{http_code}'
+  )
+  if [ -n "${token}" ]; then
+    write_curl_auth_config "${token}"
+    curl_args+=(-K "${WALLY_CLI_TMP}/curl.auth")
+  fi
+
+  local code
+  if ! code="$(umask 077 && curl "${curl_args[@]}" -- "${WALLY_URL}/api/v1/system/backup?download=true")"; then
+    rm -f "${part_file}" 2>/dev/null || true
+    die "falha de rede em POST ${WALLY_URL}/api/v1/system/backup?download=true"
+  fi
+
+  if [ "${code}" != "200" ]; then
+    local err_body=""
+    if [ -f "${part_file}" ]; then
+      err_body="$(head -c 512 "${part_file}" 2>/dev/null || true)"
+      rm -f "${part_file}" 2>/dev/null || true
+    fi
+    die "POST /api/v1/system/backup?download=true retornou HTTP ${code}: ${err_body}"
+  fi
+
+  chmod 600 "${part_file}"
+
+  local expected_sha
+  expected_sha="$(
+    awk '
+      tolower($1) == "x-wally-sha256:" {
+        val = $2
+        gsub(/\r/, "", val)
+        gsub(/[[:space:]]/, "", val)
+        print tolower(val)
+      }
+    ' "${WALLY_CLI_TMP}/backup.hdr" | tail -n 1
+  )"
+
+  if [ -z "${expected_sha}" ]; then
+    rm -f "${part_file}" 2>/dev/null || true
+    die "cabecalho obrigatorio x-wally-sha256 ausente na resposta do backup"
+  fi
+
+  local actual_sha
+  actual_sha="$(compute_sha256 "${part_file}")"
+
+  if [ "${actual_sha}" != "${expected_sha}" ]; then
+    rm -f "${part_file}" 2>/dev/null || true
+    die "integridade SHA-256 divergente (esperado=${expected_sha}, calculado=${actual_sha})"
+  fi
+
+  mv -f "${part_file}" "${dest}"
+  chmod 600 "${dest}"
+  info "backup integro salvo (mode=0600, sha256=${actual_sha}) -> ${dest}"
+  printf '%s\n' "${dest}"
+}
+
+cmd_plugins() {
+  require_bins
+  local action="${1:-list}"
+  if [ $# -gt 0 ]; then
+    shift
+  fi
+
+  case "${action}" in
+    list|ls)
+      local category=""
+      local source_filter=""
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          -c|--category)
+            [ $# -ge 2 ] || die "flag $1 requer valor"
+            category="$2"
+            shift 2
+            ;;
+          -s|--source)
+            [ $# -ge 2 ] || die "flag $1 requer valor (all|builtin|custom)"
+            source_filter="$2"
+            shift 2
+            ;;
+          -h|--help)
+            usage
+            return 0
+            ;;
+          *)
+            die "opcao desconhecida em 'wally plugins list': $1"
+            ;;
+        esac
+      done
+
+      local -a qparts=()
+      if [ -n "${category}" ]; then
+        qparts+=("category=$(uri_encode "${category}")")
+      fi
+      if [ -n "${source_filter}" ]; then
+        qparts+=("source=$(uri_encode "${source_filter}")")
+      fi
+
+      local path="/api/v1/plugins"
+      if [ "${#qparts[@]}" -gt 0 ]; then
+        local IFS='&'
+        path="${path}?${qparts[*]}"
+      fi
+
+      api_call GET "${path}"
+      if [ "${HTTP_CODE}" != "200" ]; then
+        die "GET ${path} retornou HTTP ${HTTP_CODE}: $(cat "${WALLY_CLI_TMP}/resp.body")"
+      fi
+      jq . "${WALLY_CLI_TMP}/resp.body"
+      ;;
+
+    get|show)
+      local ref=""
+      local ver=""
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          -h|--help)
+            usage
+            return 0
+            ;;
+          -*)
+            die "opcao desconhecida em 'wally plugins get': $1"
+            ;;
+          *)
+            if [ -z "${ref}" ]; then
+              ref="$1"
+            elif [ -z "${ver}" ]; then
+              ver="$1"
+            else
+              die "argumento extra inesperado em 'wally plugins get': $1"
+            fi
+            shift
+            ;;
+        esac
+      done
+
+      [ -n "${ref}" ] || die "uso: wally plugins get <nome@versao | nome> [versao]"
+
+      local pname="${ref}"
+      local pver="${ver}"
+      if [[ "${ref}" == *@* ]]; then
+        pname="${ref%%@*}"
+        if [ -z "${pver}" ]; then
+          pver="${ref#*@}"
+        fi
+      fi
+      if [ -z "${pver}" ]; then
+        pver="1"
+      fi
+
+      local name_uri ver_uri
+      name_uri="$(uri_encode "${pname}")"
+      ver_uri="$(uri_encode "${pver}")"
+      api_call GET "/api/v1/plugins/${name_uri}/${ver_uri}"
+      if [ "${HTTP_CODE}" != "200" ]; then
+        die "GET /api/v1/plugins/${name_uri}/${ver_uri} retornou HTTP ${HTTP_CODE}: $(cat "${WALLY_CLI_TMP}/resp.body")"
+      fi
+      jq . "${WALLY_CLI_TMP}/resp.body"
+      ;;
+
+    -h|--help|help)
+      usage
+      ;;
+    *)
+      die "subcomando desconhecido em plugins: '${action}' (esperado: list | get)"
+      ;;
+  esac
+}
+
+cmd_marketplace() {
+  require_bins
+  local action="${1:-list}"
+  if [ $# -gt 0 ]; then
+    shift
+  fi
+
+  case "${action}" in
+    list|ls)
+      local lang=""
+      local category=""
+      local query=""
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          -l|--lang)
+            [ $# -ge 2 ] || die "flag $1 requer valor (pt-BR|en)"
+            lang="$2"
+            shift 2
+            ;;
+          -c|--category)
+            [ $# -ge 2 ] || die "flag $1 requer valor"
+            category="$2"
+            shift 2
+            ;;
+          -q|--query|--search)
+            [ $# -ge 2 ] || die "flag $1 requer valor"
+            query="$2"
+            shift 2
+            ;;
+          -h|--help)
+            usage
+            return 0
+            ;;
+          *)
+            die "opcao desconhecida em 'wally marketplace list': $1"
+            ;;
+        esac
+      done
+
+      local -a qparts=()
+      if [ -n "${lang}" ]; then
+        qparts+=("lang=$(uri_encode "${lang}")")
+      fi
+      if [ -n "${category}" ]; then
+        qparts+=("category=$(uri_encode "${category}")")
+      fi
+      if [ -n "${query}" ]; then
+        qparts+=("q=$(uri_encode "${query}")")
+      fi
+
+      local path="/api/v1/marketplace"
+      if [ "${#qparts[@]}" -gt 0 ]; then
+        local IFS='&'
+        path="${path}?${qparts[*]}"
+      fi
+
+      api_call GET "${path}"
+      if [ "${HTTP_CODE}" != "200" ]; then
+        die "GET ${path} retornou HTTP ${HTTP_CODE}: $(cat "${WALLY_CLI_TMP}/resp.body")"
+      fi
+      jq . "${WALLY_CLI_TMP}/resp.body"
+      ;;
+
+    show|get)
+      local slug=""
+      local lang="pt-BR"
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          -l|--lang)
+            [ $# -ge 2 ] || die "flag $1 requer valor (pt-BR|en)"
+            lang="$2"
+            shift 2
+            ;;
+          -h|--help)
+            usage
+            return 0
+            ;;
+          -*)
+            die "opcao desconhecida em 'wally marketplace show': $1"
+            ;;
+          *)
+            if [ -n "${slug}" ]; then
+              die "apenas um <slug> pode ser informado em 'wally marketplace show'"
+            fi
+            slug="$1"
+            shift
+            ;;
+        esac
+      done
+
+      [ -n "${slug}" ] || die "uso: wally marketplace show <slug> [--lang pt-BR|en]"
+      local slug_uri lang_uri
+      slug_uri="$(uri_encode "${slug}")"
+      lang_uri="$(uri_encode "${lang}")"
+      api_call GET "/api/v1/marketplace/${slug_uri}?lang=${lang_uri}"
+      if [ "${HTTP_CODE}" != "200" ]; then
+        die "GET /api/v1/marketplace/${slug_uri} retornou HTTP ${HTTP_CODE}: $(cat "${WALLY_CLI_TMP}/resp.body")"
+      fi
+      jq . "${WALLY_CLI_TMP}/resp.body"
+      ;;
+
+    init)
+      local slug=""
+      local out_file=".wally.json"
+      local out_set=0
+      local custom_name=""
+      local lang="pt-BR"
+      local force=0
+      local apply_remote=0
+
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          -o|--output)
+            [ $# -ge 2 ] || die "flag $1 requer caminho de arquivo"
+            out_file="$2"
+            out_set=1
+            shift 2
+            ;;
+          -n|--name)
+            [ $# -ge 2 ] || die "flag $1 requer o nome da pipeline"
+            custom_name="$2"
+            shift 2
+            ;;
+          -l|--lang)
+            [ $# -ge 2 ] || die "flag $1 requer valor (pt-BR|en)"
+            lang="$2"
+            shift 2
+            ;;
+          -f|--force)
+            force=1
+            shift
+            ;;
+          --apply|--instantiate)
+            apply_remote=1
+            shift
+            ;;
+          -h|--help)
+            usage
+            return 0
+            ;;
+          -*)
+            die "opcao desconhecida em 'wally marketplace init': $1"
+            ;;
+          *)
+            if [ -z "${slug}" ]; then
+              slug="$1"
+            elif [ "${out_set}" -eq 0 ]; then
+              out_file="$1"
+              out_set=1
+            else
+              die "argumento extra inesperado em 'wally marketplace init': $1"
+            fi
+            shift
+            ;;
+        esac
+      done
+
+      [ -n "${slug}" ] || die "uso: wally marketplace init <slug> [-o <arquivo=.wally.json>] [--name <nome>] [--lang pt-BR|en] [--force] [--apply]"
+
+      local slug_uri lang_uri
+      slug_uri="$(uri_encode "${slug}")"
+      lang_uri="$(uri_encode "${lang}")"
+      api_call GET "/api/v1/marketplace/${slug_uri}?lang=${lang_uri}"
+      if [ "${HTTP_CODE}" != "200" ]; then
+        die "GET /api/v1/marketplace/${slug_uri} retornou HTTP ${HTTP_CODE}: $(cat "${WALLY_CLI_TMP}/resp.body")"
+      fi
+
+      local rendered_pipe="${WALLY_CLI_TMP}/mp_pipeline.json"
+      if [ -n "${custom_name}" ]; then
+        jq --arg name "${custom_name}" '.pipeline | .name = $name' "${WALLY_CLI_TMP}/resp.body" > "${rendered_pipe}"
+      else
+        jq '.pipeline' "${WALLY_CLI_TMP}/resp.body" > "${rendered_pipe}"
+      fi
+
+      if [ "${out_file}" = "-" ]; then
+        cat "${rendered_pipe}"
+      else
+        if [ -e "${out_file}" ] && [ "${force}" -eq 0 ]; then
+          die "arquivo ja existe: ${out_file} (use --force para sobrescrever ou -o <caminho>)"
+        fi
+        mkdir -p "$(dirname "${out_file}")"
+        cp "${rendered_pipe}" "${out_file}"
+        info "blueprint '${slug}' gravado em ${out_file}"
+      fi
+
+      if [ "${apply_remote}" -eq 1 ]; then
+        jq -n \
+          --arg lang "${lang}" \
+          --arg name "${custom_name}" \
+          '{lang: $lang} | if ($name | length) > 0 then . + {name: $name} else . end' \
+          > "${WALLY_CLI_TMP}/mp_inst.json"
+        api_call POST "/api/v1/marketplace/${slug_uri}/instantiate" "${WALLY_CLI_TMP}/mp_inst.json"
+        if [ "${HTTP_CODE}" != "201" ] && [ "${HTTP_CODE}" != "200" ]; then
+          die "POST /api/v1/marketplace/${slug_uri}/instantiate retornou HTTP ${HTTP_CODE}: $(cat "${WALLY_CLI_TMP}/resp.body")"
+        fi
+        local pipe_id
+        pipe_id="$(jq -er '.id' "${WALLY_CLI_TMP}/resp.body")"
+        info "pipeline instanciada no controlador -> ${pipe_id}"
+        if [ "${out_file}" != "-" ]; then
+          printf '%s\n' "${pipe_id}"
+        fi
+      elif [ "${out_file}" != "-" ]; then
+        printf '%s\n' "${out_file}"
+      fi
+      ;;
+
+    -h|--help|help)
+      usage
+      ;;
+    *)
+      die "subcomando desconhecido em marketplace: '${action}' (esperado: list | show | init)"
+      ;;
+  esac
+}
+
+cmd_mcp() {
+  require_bins
+  local base_url="${WALLY_URL}"
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --url)
+        [ $# -ge 2 ] || die "flag $1 requer a URL base do controlador"
+        base_url="${2%/}"
+        shift 2
+        ;;
+      -h|--help)
+        usage
+        return 0
+        ;;
+      *)
+        die "opcao desconhecida em mcp: $1"
+        ;;
+    esac
+  done
+
+  local mcp_endpoint="${base_url}/api/v1/mcp"
+  local token
+  token="$(resolve_token)"
+  if [ -n "${token}" ]; then
+    write_curl_auth_config "${token}"
+  fi
+
+  local line=""
+  while IFS= read -r line || [ -n "${line}" ]; do
+    line="${line%$'\r'}"
+    if [[ "${line}" =~ ^[[:space:]]*$ ]]; then
+      continue
+    fi
+
+    printf '%s' "${line}" > "${WALLY_CLI_TMP}/mcp_req.json"
+
+    local -a curl_args=(
+      -sS
+      -X POST
+      -o "${WALLY_CLI_TMP}/mcp_resp.body"
+      -w '%{http_code}'
+      -H "Accept: application/json"
+      -H "Content-Type: application/json"
+      --data-binary "@${WALLY_CLI_TMP}/mcp_req.json"
+    )
+    if [ -n "${token}" ]; then
+      curl_args+=(-K "${WALLY_CLI_TMP}/curl.auth")
+    fi
+
+    local code="000"
+    if ! code="$(curl "${curl_args[@]}" -- "${mcp_endpoint}" 2>/dev/null)"; then
+      if ! jq -e 'type == "object" and (has("id") | not)' "${WALLY_CLI_TMP}/mcp_req.json" >/dev/null 2>&1; then
+        local req_id="null"
+        req_id="$(jq -cs 'if (.[0] | type) == "object" then (.[0].id // null) else null end' "${WALLY_CLI_TMP}/mcp_req.json" 2>/dev/null || printf 'null')"
+        jq -cn --argjson id "${req_id}" --arg url "${mcp_endpoint}" \
+          '{jsonrpc:"2.0",id:$id,error:{code:-32000,message:("MCP transport unreachable: " + $url)}}'
+      fi
+      continue
+    fi
+
+    if [ "${code}" = "202" ] || [ "${code}" = "204" ]; then
+      continue
+    fi
+
+    if [ "${code}" = "200" ] && jq -e . "${WALLY_CLI_TMP}/mcp_resp.body" >/dev/null 2>&1; then
+      jq -c . "${WALLY_CLI_TMP}/mcp_resp.body"
+      continue
+    fi
+
+    if ! jq -e 'type == "object" and (has("id") | not)' "${WALLY_CLI_TMP}/mcp_req.json" >/dev/null 2>&1; then
+      local err_id="null"
+      err_id="$(jq -cs 'if (.[0] | type) == "object" then (.[0].id // null) else null end' "${WALLY_CLI_TMP}/mcp_req.json" 2>/dev/null || printf 'null')"
+      local err_msg="HTTP ${code}"
+      if jq -e '.error' "${WALLY_CLI_TMP}/mcp_resp.body" >/dev/null 2>&1; then
+        err_msg="HTTP ${code}: $(jq -r '.error | tostring' "${WALLY_CLI_TMP}/mcp_resp.body")"
+      fi
+      jq -cn --argjson id "${err_id}" --arg msg "${err_msg}" \
+        '{jsonrpc:"2.0",id:$id,error:{code:-32001,message:$msg}}'
+    fi
+  done
+}
+
+cmd_plugin_packages() {
+  require_bins
+  local action="${1:-list}"
+  if [ $# -gt 0 ]; then
+    shift
+  fi
+
+  case "${action}" in
+    install)
+      local tgz_file="" sha256="" actor="" force_downgrade="0"
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --sha256)
+            shift; sha256="${1:-}" ;;
+          --actor)
+            shift; actor="${1:-}" ;;
+          --force-downgrade)
+            force_downgrade="1" ;;
+          -*)
+            die "opcao desconhecida em plugin-packages install: $1" ;;
+          *)
+            if [ -z "${tgz_file}" ]; then tgz_file="$1"; else die "argumento extra: $1"; fi ;;
+        esac
+        shift || true
+      done
+
+      [ -n "${tgz_file}" ] || die "uso: wally plugin-packages install <arquivo.tgz> --sha256 <hex>"
+      [ -f "${tgz_file}" ] || die "arquivo nao encontrado: ${tgz_file}"
+      # E-18 / TM-10: --sha256 DEVE ser fornecido fora de banda (CLI nunca calcula sozinho)
+      [ -n "${sha256}" ] || die "--sha256 <64-hex> e obrigatorio (verificacao fora de banda)"
+
+      local token
+      token="$(resolve_token)"
+      local qs=""
+      if [ "${force_downgrade}" = "1" ]; then qs="?force_downgrade=1"; fi
+
+      local -a curl_args=(
+        -sS -X POST
+        -D "${WALLY_CLI_TMP}/resp.hdr"
+        -o "${WALLY_CLI_TMP}/resp.body"
+        -w '%{http_code}'
+        -H "Accept: application/json"
+        -H "Content-Type: application/gzip"
+        -H "X-Wally-Package-Sha256: ${sha256}"
+        --data-binary "@${tgz_file}"
+      )
+      if [ -n "${actor}" ]; then
+        curl_args+=(-H "X-Wally-Actor: ${actor}")
+      fi
+      if [ -n "${token}" ]; then
+        write_curl_auth_config "${token}"
+        curl_args+=(-K "${WALLY_CLI_TMP}/curl.auth")
+      fi
+
+      if ! HTTP_CODE="$(curl "${curl_args[@]}" -- "${WALLY_URL}/api/v1/plugin-packages${qs}")"; then
+        die "falha de rede ao enviar pacote"
+      fi
+      if [ "${HTTP_CODE}" != "200" ] && [ "${HTTP_CODE}" != "201" ]; then
+        die "POST /api/v1/plugin-packages retornou HTTP ${HTTP_CODE}: $(cat "${WALLY_CLI_TMP}/resp.body")"
+      fi
+      jq . "${WALLY_CLI_TMP}/resp.body"
+      ;;
+
+    list)
+      api_call GET "/api/v1/plugin-packages"
+      if [ "${HTTP_CODE}" != "200" ]; then
+        die "GET /api/v1/plugin-packages retornou HTTP ${HTTP_CODE}: $(cat "${WALLY_CLI_TMP}/resp.body")"
+      fi
+      jq . "${WALLY_CLI_TMP}/resp.body"
+      ;;
+
+    catalog)
+      api_call GET "/api/v1/plugin-packages/catalog"
+      if [ "${HTTP_CODE}" != "200" ]; then
+        die "GET /api/v1/plugin-packages/catalog retornou HTTP ${HTTP_CODE}: $(cat "${WALLY_CLI_TMP}/resp.body")"
+      fi
+      jq . "${WALLY_CLI_TMP}/resp.body"
+      ;;
+
+    install-bundled|catalog-install)
+      local id="${1:-}"
+      [ -n "${id}" ] || die "uso: wally plugin-packages install-bundled <id> [--actor <nome>] [--force-downgrade]"
+      shift
+      local actor="" force_downgrade="0"
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --actor) shift; actor="${1:-}" ;;
+          --force-downgrade) force_downgrade="1" ;;
+          *) die "opcao desconhecida em install-bundled: $1" ;;
+        esac
+        shift || true
+      done
+      local id_uri qs=""
+      id_uri="$(uri_encode "${id}")"
+      if [ "${force_downgrade}" = "1" ]; then qs="?force_downgrade=1"; fi
+      printf '{}\n' > "${WALLY_CLI_TMP}/plugin_bundled.json"
+      api_call POST "/api/v1/plugin-packages/catalog/${id_uri}/install${qs}" "${WALLY_CLI_TMP}/plugin_bundled.json"
+      if [ "${HTTP_CODE}" != "200" ] && [ "${HTTP_CODE}" != "201" ]; then
+        die "POST /api/v1/plugin-packages/catalog/${id_uri}/install retornou HTTP ${HTTP_CODE}: $(cat "${WALLY_CLI_TMP}/resp.body")"
+      fi
+      jq . "${WALLY_CLI_TMP}/resp.body"
+      ;;
+
+    show|get)
+      local id="${1:-}"
+      [ -n "${id}" ] || die "uso: wally plugin-packages show <id>"
+      local id_uri
+      id_uri="$(uri_encode "${id}")"
+      api_call GET "/api/v1/plugin-packages/${id_uri}"
+      if [ "${HTTP_CODE}" != "200" ]; then
+        die "GET /api/v1/plugin-packages/${id_uri} retornou HTTP ${HTTP_CODE}: $(cat "${WALLY_CLI_TMP}/resp.body")"
+      fi
+      jq . "${WALLY_CLI_TMP}/resp.body"
+      ;;
+
+    enable)
+      local id="${1:-}"
+      [ -n "${id}" ] || die "uso: wally plugin-packages enable <id> [--grant ...] [--pipeline-scope ...] [--backend-ack host:port:ip,...] [--pin-to-menu|--no-pin-to-menu]"
+      shift
+      local grant_csv="" scope_raw="" ack_raw="" trusted="0" confirm_id="" consent_sha="" actor="" pin_to_menu=""
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --grant) shift; grant_csv="${1:-}" ;;
+          --pipeline-scope) shift; scope_raw="${1:-}" ;;
+          --backend-ack) shift; ack_raw="${1:-}" ;;
+          --pin-to-menu) pin_to_menu="true" ;;
+          --no-pin-to-menu) pin_to_menu="false" ;;
+          --trusted) trusted="1" ;;
+          --confirm-id) shift; confirm_id="${1:-}" ;;
+          --consent-sha256) shift; consent_sha="${1:-}" ;;
+          --actor) shift; actor="${1:-}" ;;
+          *) die "opcao desconhecida em enable: $1" ;;
+        esac
+        shift || true
+      done
+
+      local payload="{}"
+      if [ -n "${grant_csv}" ]; then
+        payload="$(printf '%s' "${payload}" | jq --arg g "${grant_csv}" '. + {grant: ($g | split(",") | map(select(length > 0)))}')"
+      fi
+      if [ -n "${scope_raw}" ]; then
+        if [ "${scope_raw}" = "all" ]; then
+          payload="$(printf '%s' "${payload}" | jq '. + {pipeline_scope: "all"}')"
+        else
+          payload="$(printf '%s' "${payload}" | jq --arg s "${scope_raw}" '. + {pipeline_scope: ($s | split(",") | map(select(length > 0)))}')"
+        fi
+      fi
+      if [ -n "${ack_raw}" ]; then
+        local ack_host ack_port ack_ips
+        ack_host="${ack_raw%%:*}"
+        local rest="${ack_raw#*:}"
+        ack_port="${rest%%:*}"
+        ack_ips="${rest#*:}"
+        payload="$(printf '%s' "${payload}" | jq --arg h "${ack_host}" --argjson p "${ack_port}" --arg ips "${ack_ips}" '. + {backend_ack: {host: $h, port: $p, ips: ($ips | split(",") | map(select(length > 0)))}}')"
+      fi
+      if [ -n "${pin_to_menu}" ]; then
+        payload="$(printf '%s' "${payload}" | jq --argjson pin "${pin_to_menu}" '. + {pin_to_menu: $pin}')"
+      fi
+      if [ "${trusted}" = "1" ]; then
+        payload="$(printf '%s' "${payload}" | jq --arg cid "${confirm_id}" --arg csha "${consent_sha}" '. + {grant_trusted: true, confirm_id: $cid, consent_text_sha256: $csha}')"
+      fi
+
+      printf '%s\n' "${payload}" > "${WALLY_CLI_TMP}/plugin_enable.json"
+      local id_uri
+      id_uri="$(uri_encode "${id}")"
+      api_call POST "/api/v1/plugin-packages/${id_uri}/enable" "${WALLY_CLI_TMP}/plugin_enable.json"
+      if [ "${HTTP_CODE}" != "200" ]; then
+        die "POST /api/v1/plugin-packages/${id_uri}/enable retornou HTTP ${HTTP_CODE}: $(cat "${WALLY_CLI_TMP}/resp.body")"
+      fi
+      jq . "${WALLY_CLI_TMP}/resp.body"
+      ;;
+
+    disable)
+      local id="${1:-}"
+      [ -n "${id}" ] || die "uso: wally plugin-packages disable <id>"
+      local id_uri
+      id_uri="$(uri_encode "${id}")"
+      api_call POST "/api/v1/plugin-packages/${id_uri}/disable"
+      if [ "${HTTP_CODE}" != "200" ]; then
+        die "POST /api/v1/plugin-packages/${id_uri}/disable retornou HTTP ${HTTP_CODE}: $(cat "${WALLY_CLI_TMP}/resp.body")"
+      fi
+      jq . "${WALLY_CLI_TMP}/resp.body"
+      ;;
+
+    uninstall)
+      local id="${1:-}"
+      [ -n "${id}" ] || die "uso: wally plugin-packages uninstall <id>"
+      local id_uri
+      id_uri="$(uri_encode "${id}")"
+      api_call DELETE "/api/v1/plugin-packages/${id_uri}"
+      if [ "${HTTP_CODE}" != "200" ]; then
+        die "DELETE /api/v1/plugin-packages/${id_uri} retornou HTTP ${HTTP_CODE}: $(cat "${WALLY_CLI_TMP}/resp.body")"
+      fi
+      jq . "${WALLY_CLI_TMP}/resp.body"
+      ;;
+
+    rotate-key)
+      local id="${1:-}"
+      [ -n "${id}" ] || die "uso: wally plugin-packages rotate-key <id>"
+      printf '{"kind":"api_key"}\n' > "${WALLY_CLI_TMP}/rotate.json"
+      local id_uri
+      id_uri="$(uri_encode "${id}")"
+      api_call POST "/api/v1/plugin-packages/${id_uri}/credentials/rotate" "${WALLY_CLI_TMP}/rotate.json"
+      if [ "${HTTP_CODE}" != "200" ]; then
+        die "POST credentials/rotate retornou HTTP ${HTTP_CODE}: $(cat "${WALLY_CLI_TMP}/resp.body")"
+      fi
+      jq . "${WALLY_CLI_TMP}/resp.body"
+      ;;
+
+    rotate-webhook)
+      local id="${1:-}"
+      [ -n "${id}" ] || die "uso: wally plugin-packages rotate-webhook <id>"
+      printf '{"kind":"webhook_secret"}\n' > "${WALLY_CLI_TMP}/rotate.json"
+      local id_uri
+      id_uri="$(uri_encode "${id}")"
+      api_call POST "/api/v1/plugin-packages/${id_uri}/credentials/rotate" "${WALLY_CLI_TMP}/rotate.json"
+      if [ "${HTTP_CODE}" != "200" ]; then
+        die "POST credentials/rotate retornou HTTP ${HTTP_CODE}: $(cat "${WALLY_CLI_TMP}/resp.body")"
+      fi
+      jq . "${WALLY_CLI_TMP}/resp.body"
+      ;;
+
+    sts-rotate)
+      local revoke="false"
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --revoke-previous) revoke="true" ;;
+          --actor) shift ;;
+          *) die "opcao desconhecida em sts-rotate: $1" ;;
+        esac
+        shift || true
+      done
+      printf '{"revoke_previous":%s}\n' "${revoke}" > "${WALLY_CLI_TMP}/sts_rotate.json"
+      api_call POST "/api/v1/plugin-sts/rotate" "${WALLY_CLI_TMP}/sts_rotate.json"
+      if [ "${HTTP_CODE}" != "200" ]; then
+        die "POST /api/v1/plugin-sts/rotate retornou HTTP ${HTTP_CODE}: $(cat "${WALLY_CLI_TMP}/resp.body")"
+      fi
+      jq . "${WALLY_CLI_TMP}/resp.body"
+      ;;
+
+    -h|--help|help)
+      usage
+      ;;
+    *)
+      die "subcomando desconhecido em plugin-packages: '${action}'"
+      ;;
+  esac
+}
+
+main() {
+  local sub="${1:-help}"
+  if [ $# -gt 0 ]; then
+    shift
+  fi
+
+  case "${sub}" in
+    status)
+      cmd_status "$@"
+      ;;
+    lint)
+      cmd_lint "$@"
+      ;;
+    apply)
+      cmd_apply "$@"
+      ;;
+    run)
+      cmd_run "$@"
+      ;;
+    logs)
+      cmd_logs "$@"
+      ;;
+    plugins|plugin|actions|action)
+      cmd_plugins "$@"
+      ;;
+    plugin-packages|plugin-package)
+      cmd_plugin_packages "$@"
+      ;;
+    marketplace|mp)
+      cmd_marketplace "$@"
+      ;;
+    mcp)
+      cmd_mcp "$@"
+      ;;
+    backup)
+      cmd_backup "$@"
+      ;;
+    help|-h|--help)
+      usage
+      ;;
+    version|-v|-V|--version)
+      printf 'wally %s\n' "${WALLY_CLI_VERSION}"
+      ;;
+    *)
+      die "subcomando desconhecido: '${sub}' (use 'wally help')"
+      ;;
+  esac
+}
+
+main "$@"

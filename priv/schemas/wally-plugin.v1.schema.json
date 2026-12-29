@@ -1,0 +1,127 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wally-west.local/schemas/wally-plugin.v1.schema.json",
+  "title": "wally-plugin.json v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "version", "sdk", "title", "permissions"],
+  "properties": {
+    "id": { "type": "string", "pattern": "^[a-z][a-z0-9-]{1,39}$", "not": { "pattern": "^wally-" } },
+    "version": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$"
+    },
+    "sdk": { "const": "1" },
+    "title": { "$ref": "#/$defs/i18n80" },
+    "description": { "$ref": "#/$defs/i18n280" },
+    "vendor": { "type": "string", "maxLength": 80 },
+    "homepage": { "type": "string", "format": "uri", "pattern": "^https?://", "maxLength": 256 },
+    "permissions": {
+      "type": "array",
+      "maxItems": 8,
+      "uniqueItems": true,
+      "items": { "enum": ["pipelines:read", "runs:read", "runs:logs:read", "runs:artifacts:read", "runs:trigger", "runners:read", "events:read"] }
+    },
+    "frontend": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["entry", "sha256"],
+      "properties": {
+        "entry": { "$ref": "#/$defs/jsPath" },
+        "sha256": { "$ref": "#/$defs/sha256" },
+        "isolation": { "enum": ["sandboxed", "trusted"], "default": "sandboxed" },
+        "styles": { "type": "array", "maxItems": 4, "items": { "$ref": "#/$defs/cssPath" } },
+        "assets": {
+          "type": "array",
+          "maxItems": 150,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "sha256"],
+            "properties": { "path": { "$ref": "#/$defs/path" }, "sha256": { "$ref": "#/$defs/sha256" } }
+          }
+        }
+      }
+    },
+    "backend": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["url"],
+      "properties": {
+        "url": { "type": "string", "pattern": "^https?://([A-Za-z0-9.-]+|\\[[0-9A-Fa-f:.]+\\])(:[0-9]{1,5})?(/[A-Za-z0-9_-][A-Za-z0-9._-]*){0,8}/?$", "maxLength": 256 },
+        "health": { "type": "string", "pattern": "^/([A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*){0,7})?$", "default": "/healthz" },
+        "events_path": { "type": "string", "pattern": "^/([A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*){0,7})?$", "default": "/wally/events" },
+        "timeout_ms": { "type": "integer", "minimum": 500, "maximum": 30000, "default": 15000 }
+      }
+    },
+    "events": {
+      "type": "array",
+      "maxItems": 5,
+      "uniqueItems": true,
+      "items": { "enum": ["run_created", "run_started", "run_finished", "approval_pending", "pipeline_updated"] }
+    },
+    "extensions": {
+      "type": "array",
+      "maxItems": 16,
+      "items": { "$ref": "#/$defs/extension" }
+    }
+  },
+  "allOf": [
+    { "anyOf": [ { "required": ["frontend"] }, { "required": ["backend"] } ] },
+    { "if": { "properties": { "extensions": { "minItems": 1 } }, "required": ["extensions"] }, "then": { "required": ["frontend"] } },
+    { "if": { "properties": { "events": { "minItems": 1 } }, "required": ["events"] }, "then": { "required": ["backend"] } }
+  ],
+  "$defs": {
+    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "path": { "type": "string", "maxLength": 128, "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*){0,7}$" },
+    "jsPath": { "type": "string", "maxLength": 128, "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*){0,7}\\.js$" },
+    "cssPath": { "type": "string", "maxLength": 128, "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*){0,7}\\.css$" },
+    "i18n80": {
+      "type": "object", "additionalProperties": false, "required": ["pt-BR", "en"],
+      "properties": { "pt-BR": { "type": "string", "minLength": 1, "maxLength": 80 }, "en": { "type": "string", "minLength": 1, "maxLength": 80 } }
+    },
+    "i18n280": {
+      "type": "object", "additionalProperties": false, "required": ["pt-BR", "en"],
+      "properties": { "pt-BR": { "type": "string", "minLength": 1, "maxLength": 280 }, "en": { "type": "string", "minLength": 1, "maxLength": 280 } }
+    },
+    "extension": {
+      "type": "object",
+      "required": ["point", "id", "title"],
+      "properties": {
+        "point": { "enum": ["page", "pipeline.tab", "run.panel", "home.card"] },
+        "id": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$" },
+        "title": { "$ref": "#/$defs/i18n80" },
+        "icon": { "enum": ["puzzle", "chart", "catalog", "shield", "finops", "terminal", "rocket"] }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "point": { "const": "page" }, "id": true, "title": true, "icon": true,
+            "path": { "type": "string", "pattern": "^/[a-z0-9/_-]{0,63}$", "default": "/" },
+            "menu": { "type": "boolean", "default": true }
+          },
+          "additionalProperties": false
+        },
+        {
+          "properties": { "point": { "const": "pipeline.tab" }, "id": true, "title": true, "icon": true },
+          "additionalProperties": false
+        },
+        {
+          "properties": {
+            "point": { "const": "run.panel" }, "id": true, "title": true, "icon": true,
+            "when_status": { "type": "array", "maxItems": 6, "items": { "enum": ["queued", "running", "waiting_approval", "succeeded", "failed", "cancelled"] } }
+          },
+          "additionalProperties": false
+        },
+        {
+          "properties": {
+            "point": { "const": "home.card" }, "id": true, "title": true, "icon": true,
+            "size": { "enum": ["sm", "md", "lg"], "default": "md" }
+          },
+          "additionalProperties": false
+        }
+      ]
+    }
+  }
+}

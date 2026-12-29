@@ -1,0 +1,523 @@
+{
+  "version": "0.9.0",
+  "default_slug": "introducao-e-arquitetura",
+  "categories": [
+    {
+      "id": "visao-geral",
+      "title": "Visão Geral & Arquitetura",
+      "order": 1,
+      "description": "Fundamentos do motor DAG em Elixir/OTP, escopo da v0.9.0, console web ativável e supervisão BEAM."
+    },
+    {
+      "id": "operacao-e-deploy",
+      "title": "Operação & Deploy Self-Hosted",
+      "order": 2,
+      "description": "Subida via Docker Compose, console ativável (/api/v1/system/ui), frota WALLY_ROLE de runners remotos, runs_on e backup DETS."
+    },
+    {
+      "id": "guia-de-steps-e-dag",
+      "title": "Guia de Steps & DAG",
+      "order": 3,
+      "description": "Modelagem de grafos acíclicos, containers OCI (image:), condições if, continue_on_error, gates auditados e artefatos."
+    },
+    {
+      "id": "integracoes-e-cofre",
+      "title": "Integrações SCM & Cofre",
+      "order": 4,
+      "description": "IAM plugável, conectores Git, segredos AES-256-GCM, SDK de Plugins CI/CD-First (#/plugins) e Servidor MCP (#/mcp)."
+    },
+    {
+      "id": "referencia-api-e-seguranca",
+      "title": "Referência de API & Segurança",
+      "order": 5,
+      "description": "Contrato REST /api/v1, OpenAPI 3.1, métricas Prometheus, IAM plugável, protocolo HTTP Pull Lease e isolamento UID/OCI."
+    }
+  ],
+  "articles": [
+    {
+      "slug": "introducao-e-arquitetura",
+      "title": "Introdução e Arquitetura do Wally West",
+      "summary": "Visão técnica do motor DAG em Elixir 1.18 e OTP 27: supervisão BEAM, modo headless API-only para ADP, fila ETS/DETS, cofre AES-256-GCM e isolamento UID/OCI.",
+      "category": "visao-geral",
+      "order": 1,
+      "file": "01-visao-geral/introducao-e-arquitetura.md",
+      "reading_minutes": 6,
+      "related_route": "#/inicio",
+      "related_label": "Abrir Painel Início",
+      "tags": [
+        "arquitetura",
+        "elixir",
+        "otp",
+        "headless",
+        "v0.9.0"
+      ]
+    },
+    {
+      "slug": "instalacao-docker-compose-e-variaveis",
+      "title": "Instalação com Docker Compose e Variáveis de Ambiente",
+      "summary": "Implantação v0.9.0 com Docker Compose, console ativável WALLY_FRONTEND_ENABLED e /api/v1/system/ui, topologia WALLY_ROLE, variáveis WALLY_PLUGIN_*, WALLY_MCP_MODE, WALLY_SCM_POLL_SECONDS e healthcheck.",
+      "category": "operacao-e-deploy",
+      "order": 1,
+      "file": "02-operacao-e-deploy/instalacao-docker-compose-e-variaveis.md",
+      "reading_minutes": 8,
+      "related_route": "#/queue",
+      "related_label": "Inspecionar Fila & Slots",
+      "tags": [
+        "deploy",
+        "docker-compose",
+        "headless",
+        "variaveis",
+        "dets"
+      ]
+    },
+    {
+      "slug": "topologias-oneall-sem-salus-runners-e-kubernetes",
+      "title": "Topologias de Operação: OneAll, Sem o Salus, Runners Dedicados e Kubernetes",
+      "summary": "Receitas reproduzíveis passo a passo para operar o Wally West em nó único OneAll, Sem o Salus (LAN aberta, Bearer local ou OIDC), frota dedicada worker-node-a/b com delegação runs_on e Kubernetes.",
+      "category": "operacao-e-deploy",
+      "order": 2,
+      "file": "02-operacao-e-deploy/topologias-oneall-sem-salus-runners-e-kubernetes.md",
+      "reading_minutes": 10,
+      "related_route": "#/queue",
+      "related_label": "Ver Frota & Capacidade",
+      "tags": [
+        "topologias",
+        "oneall",
+        "zero-salus",
+        "runners",
+        "kubernetes"
+      ]
+    },
+    {
+      "slug": "frota-runners-remotos-e-runs-on",
+      "title": "Frota de Runners Remotos, WALLY_ROLE e Roteamento runs_on",
+      "summary": "Topologia WALLY_ROLE=all|controller|runner, registro wally_rnr_* em /api/v1/runners, HTTP Pull Lease com fencing lease_epoch, tags runs_on e transporte SHA-256 de $WALLY_ARTIFACTS.",
+      "category": "operacao-e-deploy",
+      "order": 3,
+      "file": "04-operacao-e-producao/frota-runners-remotos-e-runs-on.md",
+      "reading_minutes": 7,
+      "related_route": "#/queue",
+      "related_label": "Gerenciar Frota & Fila",
+      "tags": [
+        "runners",
+        "wally-role",
+        "runs-on",
+        "lease-epoch",
+        "v0.7.0"
+      ]
+    },
+    {
+      "slug": "armazenamento-em-camadas-historico-e-escala",
+      "title": "Armazenamento em Camadas, Histórico Frio e Consultor de Escala",
+      "summary": "Offload opcional Zero-SQL de logs terminais em .log.gz, retenção justa por pipeline, histórico frio .jsonl.gz e gatilhos automáticos do Consultor de Escala para 500+ deploys.",
+      "category": "operacao-e-deploy",
+      "order": 4,
+      "file": "02-operacao-e-deploy/armazenamento-em-camadas-historico-e-escala.md",
+      "reading_minutes": 6,
+      "related_route": "#/integracoes",
+      "related_label": "Gerenciar Armazenamento",
+      "tags": [
+        "tiered-storage",
+        "zero-sql",
+        "dets",
+        "cold-archive",
+        "escala"
+      ]
+    },
+    {
+      "slug": "backup-restore-upgrade-e-rotacao",
+      "title": "Backup, restore, upgrade e rotação de credenciais",
+      "summary": "Hot-backup atômico .tgz sem downtime (/api/v1/system/backup e wally backup incluindo 3 DETS, audit.jsonl, templates.json, plugins.json e plugin-packages/*.tgz), restore, upgrade/rollback e rotação de WALLY_MASTER_KEY.",
+      "category": "operacao-e-deploy",
+      "order": 5,
+      "file": "02-operacao-e-deploy/backup-restore-upgrade-e-rotacao.md",
+      "reading_minutes": 8,
+      "related_route": "#/queue",
+      "related_label": "Conferir fila e frota",
+      "tags": [
+        "backup",
+        "restore",
+        "upgrade",
+        "rollback",
+        "rotacao"
+      ]
+    },
+    {
+      "slug": "roadmap-limites-e-features",
+      "title": "Roadmap, limites e features ainda não suportadas",
+      "summary": "Matriz do que já está entregue na v0.9.0 (SDK de Plugins CI/CD-First #/plugins, 3 plugins nativos Camada 1, TLS :verify_peer + PQC, hardening RBAC fail-closed, Servidor MCP 14 tools, Modelos & Actions, ScmPoller, k8s e rekey) versus o roadmap v1.0.0+.",
+      "category": "operacao-e-deploy",
+      "order": 6,
+      "file": "02-operacao-e-deploy/roadmap-limites-e-features.md",
+      "reading_minutes": 5,
+      "related_route": "#/docs/backup-restore-upgrade-e-rotacao",
+      "related_label": "Abrir runbook de backup",
+      "tags": [
+        "roadmap",
+        "feature",
+        "limites",
+        "kubernetes",
+        "v0.9.0"
+      ]
+    },
+    {
+      "slug": "criando-pipeline-e-step-shell",
+      "title": "Criando uma Pipeline e Executando Steps Shell ou OCI",
+      "summary": "Criação de pipelines no Studio (.wally.json), execução shell sob wally-step (Node.js 22 + Git) e isolamento por container OCI (image:) via Podman ou Docker.",
+      "category": "guia-de-steps-e-dag",
+      "order": 1,
+      "file": "03-guia-de-steps-e-dag/01-criando-pipeline-e-step-shell.md",
+      "reading_minutes": 6,
+      "related_route": "#/pipelines/new",
+      "related_label": "Abrir Studio de Pipelines",
+      "tags": [
+        "pipeline",
+        "studio",
+        "shell",
+        "oci",
+        "podman"
+      ]
+    },
+    {
+      "slug": "step-checkout-scm",
+      "title": "Checkout de Código com Conectores SCM",
+      "summary": "Configuração do bloco source para clonar repositórios via git fetch raso com credenciais injetadas no ambiente efêmero, filtro de branches em webhooks e agenda every_seconds.",
+      "category": "guia-de-steps-e-dag",
+      "order": 2,
+      "file": "03-guia-de-steps-e-dag/02-step-checkout-scm.md",
+      "reading_minutes": 4,
+      "related_route": "#/pipelines/new",
+      "related_label": "Configurar Checkout SCM",
+      "tags": [
+        "scm",
+        "checkout",
+        "git",
+        "branches",
+        "schedule"
+      ]
+    },
+    {
+      "slug": "dependencias-condicoes-if-e-continue",
+      "title": "Dependências DAG, Condições if e continue_on_error",
+      "summary": "Modelagem de sequências e fan-out/fan-in paralelo via needs, semântica de if (success, failure, always), continue_on_error, validação topológica de Kahn e nós skipped.",
+      "category": "guia-de-steps-e-dag",
+      "order": 3,
+      "file": "03-guia-de-steps-e-dag/03-dependencias-condicoes-if-e-continue.md",
+      "reading_minutes": 4,
+      "related_route": "#/pipelines/new",
+      "related_label": "Modelar Grafo DAG",
+      "tags": [
+        "dag",
+        "kahn",
+        "needs",
+        "condicional",
+        "continue-on-error"
+      ]
+    },
+    {
+      "slug": "gate-aprovacao-manual",
+      "title": "Gates de Aprovação Manual no Fluxo DAG",
+      "summary": "Como criar pontos de parada obrigatória (approval: true ou objeto com roles, autor e prazo) sem consumir slots de CPU, inspecionar waiting_approval e aprovar execuções pela console ou API REST.",
+      "category": "guia-de-steps-e-dag",
+      "order": 4,
+      "file": "03-guia-de-steps-e-dag/04-gate-aprovacao-manual.md",
+      "reading_minutes": 3,
+      "related_route": "#/jobs",
+      "related_label": "Ver Gates em Execuções",
+      "tags": [
+        "gate",
+        "approval",
+        "waiting-approval",
+        "governanca"
+      ]
+    },
+    {
+      "slug": "artefatos-entre-steps",
+      "title": "Propagação Segura de Artefatos entre Steps",
+      "summary": "Exportação via paths relativos em steps shell e containers OCI (/wally-artifacts), auditoria anti-symlink File.lstat, leitura em $WALLY_ARTIFACTS e download HTTP autenticado.",
+      "category": "guia-de-steps-e-dag",
+      "order": 5,
+      "file": "03-guia-de-steps-e-dag/05-artefatos-entre-steps.md",
+      "reading_minutes": 5,
+      "related_route": "#/pipelines/new",
+      "related_label": "Configurar Artefatos",
+      "tags": [
+        "artefatos",
+        "paths",
+        "wally-artifacts",
+        "anti-symlink"
+      ]
+    },
+    {
+      "slug": "timeout-cancelamento-retry-e-logs",
+      "title": "Timeout, Cancelamento PGID, Retry e Logs Forenses",
+      "summary": "Controle de timeout_seconds, encerramento de árvore POSIX por PGID (SIGTERM -> SIGKILL), retentativa superseded, batching de logs de 500 ms e ferramentas forenses.",
+      "category": "guia-de-steps-e-dag",
+      "order": 6,
+      "file": "03-guia-de-steps-e-dag/06-timeout-cancelamento-retry-e-logs.md",
+      "reading_minutes": 5,
+      "related_route": "#/jobs",
+      "related_label": "Abrir Logs Forenses",
+      "tags": [
+        "timeout",
+        "pgid",
+        "cancelamento",
+        "retry",
+        "logs"
+      ]
+    },
+    {
+      "slug": "pipeline-as-code-catalogo-webhook",
+      "title": "Pipeline-as-Code com .wally.json, Catálogo GitLab e Webhook",
+      "summary": "Como versionar .wally.json (JSONC, $schema e env), vincular GitOps em GitLab e GitHub (incluindo monorepos com file_path e on.paths) e operar webhooks diretos ou auto-roteados.",
+      "category": "guia-de-steps-e-dag",
+      "order": 7,
+      "file": "03-guia-de-steps-e-dag/07-pipeline-as-code-catalogo-webhook.md",
+      "reading_minutes": 9,
+      "related_route": "#/pipelines/new",
+      "related_label": "Abrir Studio e catálogo GitLab",
+      "tags": [
+        "wally-json",
+        "pipeline-as-code",
+        "catalogo-gitlab",
+        "webhook",
+        "deploy-prod"
+      ]
+    },
+    {
+      "slug": "templates-de-step-uses",
+      "title": "Templates de step com uses nome@versao",
+      "summary": "Publicação imutável de templates no Wally, pin de versão no disparo, substituição de with em commands e recusa 409/422.",
+      "category": "guia-de-steps-e-dag",
+      "order": 8,
+      "file": "03-guia-de-steps-e-dag/08-templates-de-step-uses.md",
+      "reading_minutes": 3,
+      "related_route": "#/pipelines/new",
+      "related_label": "Ver uses no Studio",
+      "tags": ["templates", "uses", "with", "imutavel"]
+    },
+    {
+      "slug": "disparo-por-pipeline-upstream",
+      "title": "Disparo de pipeline quando outra termina",
+      "summary": "on.pipeline aditivo: run succeeded da origem cria a consumidora com o mesmo SHA, ciclo PIPELINE_CYCLE e teto de profundidade 8.",
+      "category": "guia-de-steps-e-dag",
+      "order": 9,
+      "file": "03-guia-de-steps-e-dag/09-disparo-por-pipeline-upstream.md",
+      "reading_minutes": 3,
+      "related_route": "#/pipelines/new",
+      "related_label": "Abrir Studio de Pipelines",
+      "tags": ["on.pipeline", "upstream", "PIPELINE_CYCLE", "revision"]
+    },
+    {
+      "slug": "services-de-step",
+      "title": "Services efêmeros no step",
+      "summary": "services aditivo no step: rede interna wally-svc-*, alias DNS, sem porta no host, limpeza no fim do step e no boot.",
+      "category": "guia-de-steps-e-dag",
+      "order": 10,
+      "file": "03-guia-de-steps-e-dag/10-services-de-step.md",
+      "reading_minutes": 3,
+      "related_route": "#/pipelines/new",
+      "related_label": "Abrir Studio de Pipelines",
+      "tags": ["services", "alias", "wally-svc", "oci"]
+    },
+    {
+      "slug": "retencao-por-pipeline-e-s3",
+      "title": "Retenção por pipeline, SHA-256 e S3 opcional",
+      "summary": "keep_runs e keep_days aditivos, SHA-256 no arquivamento e download, backend S3 só com endpoint, bucket e credenciais.",
+      "category": "guia-de-steps-e-dag",
+      "order": 11,
+      "file": "03-guia-de-steps-e-dag/11-retencao-por-pipeline-e-s3.md",
+      "reading_minutes": 3,
+      "related_route": "#/jobs",
+      "related_label": "Ver artefatos do job",
+      "tags": ["keep_runs", "keep_days", "sha256", "s3"]
+    },
+    {
+      "slug": "acl-por-pipeline",
+      "title": "ACL por pipeline",
+      "summary": "acl.read e acl.operate aditivos. Sem papel de leitura a pipeline some e o GET devolve 404. Admin continua vendo tudo. Webhook assinado não exige papel.",
+      "category": "guia-de-steps-e-dag",
+      "order": 12,
+      "file": "03-guia-de-steps-e-dag/12-acl-por-pipeline.md",
+      "reading_minutes": 3,
+      "related_route": "#/pipelines",
+      "related_label": "Ver pipelines",
+      "tags": ["acl", "rbac", "404", "operate"]
+    },
+    {
+      "slug": "marketplace-e-step-actions",
+      "title": "Marketplace de Pipelines e Step Actions Tipados",
+      "summary": "Hub Modelos & Actions no Studio (#/pipelines/new?blueprint=<slug>), 6 blueprints oficiais .wally.json offline-first, 6 Step Actions tipados (uses: nome@versao + WALLY_INPUT_*) e CLI wally marketplace/plugins.",
+      "category": "guia-de-steps-e-dag",
+      "order": 13,
+      "file": "03-guia-de-steps-e-dag/13-marketplace-e-step-actions.md",
+      "reading_minutes": 6,
+      "related_route": "#/pipelines/new",
+      "related_label": "Abrir Modelos & Actions no Studio",
+      "tags": [
+        "marketplace",
+        "step-actions",
+        "plugins",
+        "wally-input",
+        "v0.7.0"
+      ]
+    },
+    {
+      "slug": "visao-geral-cofre-aes-256-gcm",
+      "title": "Visão Geral do Cofre Local AES-256-GCM e Notificações",
+      "summary": "Arquitetura AEAD com HKDF-SHA256 e AAD contextual, IAM plugável (Salus PQC, OIDC/JWKS e LocalBearer), contrato write-only, canais outbound cifrados e anti-SSRF.",
+      "category": "integracoes-e-cofre",
+      "order": 1,
+      "file": "04-integracoes-e-cofre/01-visao-geral-cofre-aes-256-gcm.md",
+      "reading_minutes": 8,
+      "related_route": "#/integracoes",
+      "related_label": "Abrir Cofre de Integrações",
+      "tags": [
+        "cofre",
+        "aes-256-gcm",
+        "iam-plugavel",
+        "oidc",
+        "write-only"
+      ]
+    },
+    {
+      "slug": "conector-gitlab",
+      "title": "Configurando o Conector GitLab (Cloud e Self-Hosted)",
+      "summary": "Criação de Project/Group Access Token read_repository, cadastro write-only para GitLab.com ou instância privada, teste ao vivo git ls-remote e webhook X-Gitlab-Token.",
+      "category": "integracoes-e-cofre",
+      "order": 2,
+      "file": "04-integracoes-e-cofre/02-conector-gitlab.md",
+      "reading_minutes": 10,
+      "related_route": "#/integracoes",
+      "related_label": "Configurar Conector GitLab",
+      "tags": [
+        "gitlab",
+        "self-hosted",
+        "webhook",
+        "ls-remote"
+      ]
+    },
+    {
+      "slug": "conector-github",
+      "title": "Configurando o Conector GitHub e Webhooks HMAC",
+      "summary": "Fine-Grained PAT Contents Read-only, Auto-Sync Outbound (WallyWest.ScmPoller 25s com ETag/304 em LAN/NAT), sync sob demanda e webhook HMAC X-Hub-Signature-256.",
+      "category": "integracoes-e-cofre",
+      "order": 3,
+      "file": "04-integracoes-e-cofre/03-conector-github.md",
+      "reading_minutes": 10,
+      "related_route": "#/integracoes",
+      "related_label": "Configurar Conector GitHub",
+      "tags": [
+        "github",
+        "fine-grained-pat",
+        "hmac-sha256",
+        "webhook"
+      ]
+    },
+    {
+      "slug": "conector-azure-devops",
+      "title": "Configurando o Conector Azure DevOps",
+      "summary": "Formato de URL organizacional e resolução automática /_git/, PAT Code (Read), validação de conectividade e Service Hooks Code pushed via Basic Auth ou X-Wally-Token.",
+      "category": "integracoes-e-cofre",
+      "order": 4,
+      "file": "04-integracoes-e-cofre/04-conector-azure-devops.md",
+      "reading_minutes": 3,
+      "related_route": "#/integracoes",
+      "related_label": "Configurar Azure DevOps",
+      "tags": [
+        "azure-devops",
+        "pat",
+        "service-hooks",
+        "scm"
+      ]
+    },
+    {
+      "slug": "conector-bitbucket",
+      "title": "Configurando o Conector Bitbucket",
+      "summary": "Configuração com Repository Access Token no Bitbucket Cloud ou HTTP Access Token no Data Center, teste git ls-remote e webhook repo:push assinado com HMAC-SHA256.",
+      "category": "integracoes-e-cofre",
+      "order": 5,
+      "file": "04-integracoes-e-cofre/05-conector-bitbucket.md",
+      "reading_minutes": 3,
+      "related_route": "#/integracoes",
+      "related_label": "Configurar Bitbucket",
+      "tags": [
+        "bitbucket",
+        "access-token",
+        "hmac-sha256",
+        "webhook"
+      ]
+    },
+    {
+      "slug": "segredos-de-step",
+      "title": "Gerenciando Segredos de Step e Redaction nos Logs",
+      "summary": "Cadastro, rotação e exclusão de variáveis secretas, bloqueio de prefixos críticos do SO/BEAM, injeção direta no vetor env do processo e sanitização automática [redacted].",
+      "category": "integracoes-e-cofre",
+      "order": 6,
+      "file": "04-integracoes-e-cofre/06-segredos-de-step.md",
+      "reading_minutes": 4,
+      "related_route": "#/integracoes",
+      "related_label": "Gerenciar Segredos de Step",
+      "tags": [
+        "segredos",
+        "redaction",
+        "env",
+        "appsec"
+      ]
+    },
+    {
+      "slug": "servidor-mcp-controle-llms",
+      "title": "Servidor MCP e Control Plane Seguro para LLMs",
+      "summary": "Estação #/mcp (POST /api/v1/mcp, GET/PUT /api/v1/mcp/config e wally mcp), governança WALLY_MCP_MODE (read_only, author_only, full), matriz das 14 tools com Gate SoD, 4 resources wally://* e snippets para Claude Code, Cursor, VS Code e Antigravity.",
+      "category": "integracoes-e-cofre",
+      "order": 7,
+      "file": "04-integracoes-e-cofre/08-servidor-mcp-controle-llms.md",
+      "reading_minutes": 8,
+      "related_route": "#/mcp",
+      "related_label": "Abrir Estação MCP",
+      "tags": [
+        "mcp",
+        "llm",
+        "sod",
+        "wally-mcp-mode",
+        "v0.7.0"
+      ]
+    },
+    {
+      "slug": "sdk-plugins-acoplamento-codigo",
+      "title": "SDK de Plugins em Camadas (Acoplamento de Código)",
+      "summary": "SDK de Plugins CI/CD-First 100% desabilitado no Dia 0 (#/plugins: Catálogo & Instalados e Desenvolver), Camada 1 zero-daemon (3 plugins nativos .tgz) + Camada 2 (/api/v1/x/<id>/*, STS Ed25519 + JWKS, wally_plg_ + OBO, 7 permissões e pin_to_menu: false).",
+      "category": "integracoes-e-cofre",
+      "order": 8,
+      "file": "04-integracoes-e-cofre/09-sdk-plugins-acoplamento-codigo.md",
+      "reading_minutes": 10,
+      "related_route": "#/plugins",
+      "related_label": "Abrir Portal de Plugins",
+      "tags": [
+        "plugin-sdk",
+        "sandbox",
+        "gateway",
+        "sts-ed25519",
+        "v0.9.0"
+      ]
+    },
+    {
+      "slug": "contrato-http-api-v1-e-telemetria",
+      "title": "Contrato HTTP /api/v1, OpenAPI 3.1, Métricas e Segurança",
+      "summary": "Catálogo completo REST /api/v1 da v0.9.0 (/api/v1/plugin-packages*, /api/v1/plugin-packages/catalog*, /api/v1/x/*, /api/v1/plugin-sts/rotate, /api/v1/mcp*, hardening RBAC fail-closed), OpenAPI 3.1.0, métricas Prometheus /metrics, IAM plugável e HTTP Pull Lease.",
+      "category": "referencia-api-e-seguranca",
+      "order": 1,
+      "file": "05-referencia-api-e-seguranca/contrato-http-api-v1-e-telemetria.md",
+      "reading_minutes": 9,
+      "related_route": "#/pipelines",
+      "related_label": "Ver Catálogo de Pipelines",
+      "tags": [
+        "api-v1",
+        "openapi",
+        "prometheus",
+        "plugin-sdk",
+        "v0.9.0"
+      ]
+    }
+  ]
+}

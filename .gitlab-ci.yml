@@ -1,0 +1,95 @@
+# GitLab CI/CD Soberano — Qualidade (Lint, C, JS, CLI & ExUnit) + Deploy de Producao.
+
+stages:
+  - test
+  - deploy
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+default:
+  interruptible: false
+  tags:
+    - docker
+
+lint-and-test:
+  stage: test
+  interruptible: true
+  image:
+    name: hexpm/elixir:1.18.4-erlang-27.3.4-alpine-3.21.3
+    pull_policy: [if-not-present, always]
+  variables:
+    MIX_ENV: test
+    HEX_HTTP_CONCURRENCY: "4"
+    HEX_HTTP_TIMEOUT: "120"
+  script:
+    - apk add --no-cache build-base git su-exec nodejs bash curl jq
+    - id -u wally-step >/dev/null 2>&1 || adduser -D -H -s /bin/sh wally-step
+    - bash -n bin/wally
+    - bash -n scripts/deploy_production.sh
+    - |
+      for f in frontend/app.js frontend/ui/*.js frontend/sdk/*.js; do
+        node --check "$f"
+      done
+    - gcc -std=c11 -O2 -Wall -Wextra -Werror c_src/wally_step_helper.c -o /tmp/wally-step-helper
+    - mix local.hex --force && mix local.rebar --force
+    - mix deps.get --only test
+    - mix hex.audit
+    - mix format --check-formatted
+    - mix sobelow --config
+    - mix test --warnings-as-errors
+
+deploy:production:
+  stage: deploy
+  needs:
+    - job: lint-and-test
+  image:
+    name: hexpm/elixir:1.18.4-erlang-27.3.4-debian-bookworm-20250520-slim
+    pull_policy: [if-not-present, always]
+  variables:
+    MIX_ENV: prod
+    HEX_HTTP_CONCURRENCY: "4"
+    HEX_HTTP_TIMEOUT: "120"
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main"
+    - if: $CI_COMMIT_TAG
+  script:
+    - apt-get update
+    - apt-get install -y --no-install-recommends build-essential git curl ca-certificates openssh-client file
+    - test -n "${WALLY_DEPLOY_HOST:-}"
+    - test -n "${WALLY_DEPLOY_SSH_KEY:-}"
+    - mkdir -p ~/.ssh dist
+    - chmod 700 ~/.ssh
+    - printf '%s\n' "$WALLY_DEPLOY_SSH_KEY" > ~/.ssh/id_ed25519
+    - chmod 600 ~/.ssh/id_ed25519
+    - |
+      if [ -n "${WALLY_DEPLOY_KNOWN_HOSTS:-}" ]; then
+        if [ -f "${WALLY_DEPLOY_KNOWN_HOSTS}" ]; then
+          cat "${WALLY_DEPLOY_KNOWN_HOSTS}" > ~/.ssh/known_hosts
+        else
+          printf '%s\n' "${WALLY_DEPLOY_KNOWN_HOSTS}" > ~/.ssh/known_hosts
+        fi
+        chmod 600 ~/.ssh/known_hosts
+      else
+        ssh-keyscan -H "$WALLY_DEPLOY_HOST" >> ~/.ssh/known_hosts
+      fi
+    - mix local.hex --force && mix local.rebar --force
+    - mix deps.get --only prod
+    - mix deps.compile
+    - mkdir -p priv/static priv/static/docs priv/schemas
+    - cp -R frontend/. priv/static/
+    - cp -R docs/. priv/static/docs/
+    - test -f priv/schemas/wally-plugin.v1.schema.json
+    - test -d priv/bundled-plugins
+    - test -f priv/static/sdk/wally-plugin-sdk.js
+    - test -f priv/static/sdk/wally-plugin-ui.css
+    - MIX_ENV=prod mix compile --warnings-as-errors
+    - MIX_ENV=prod mix release --path "$CI_PROJECT_DIR/dist/release" --overwrite
+    - gcc -std=c11 -O2 -Wall -Wextra -Werror -s c_src/wally_step_helper.c -o dist/wally-step-helper
+    - chmod +x bin/wally scripts/deploy_production.sh dist/wally-step-helper
+    - WALLY_DEPLOY_HOST="$WALLY_DEPLOY_HOST" WALLY_DEPLOY_USER="${WALLY_DEPLOY_USER:-root}" ./scripts/deploy_production.sh
+  environment:
+    name: production

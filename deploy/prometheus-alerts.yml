@@ -1,0 +1,154 @@
+# ==============================================================================
+# Wally West v0.9.0 — Regras de Alerta SRE para Prometheus / Alertmanager
+# Endpoint de scrape: GET /metrics (Authorization: Bearer <WALLY_METRICS_TOKEN>)
+# Validacao: promtool check rules deploy/prometheus-alerts.yml
+# ==============================================================================
+groups:
+  - name: wally_west.sre.rules
+    interval: 30s
+    rules:
+      - alert: WallyInstanceDown
+        expr: (up{job=~"wally.*"} == 0) or (wally_up == 0)
+        for: 1m
+        labels:
+          severity: critical
+          service: wally-west
+          category: availability
+        annotations:
+          summary: "Instancia Wally West indisponivel ({{ $labels.instance }})"
+          description: >-
+            O scrape Prometheus de {{ $labels.instance }} falhou ou reportou wally_up == 0
+            por mais de 1 minuto. Verifique `wally status`, `systemctl status wally-west`
+            ou logs do container/Pod `wally-controller`.
+
+      - alert: WallyDetsDegraded
+        expr: >-
+          (wally_dets_ok == 0)
+          or (wally_ready == 0)
+          or ((wally_dets_size_bytes == 0) and ((wally_pipelines > 0) or (wally_total_runs_dispatched > 0)))
+        for: 1m
+        labels:
+          severity: critical
+          service: wally-west
+          category: storage
+        annotations:
+          summary: "Tabelas DETS do Wally West degradadas ou nao prontas ({{ $labels.instance }})"
+          description: >-
+            O motor reportou falha de prontidao ou degradacao nas tabelas DETS
+            (wally-west.dets, wally-integrations.dets, wally-runners.dets).
+            Valide `GET /ready`, permissoes de `/app/tmp` ou `/var/lib/wally-west` (uid 1000, 0700)
+            e restaure o ultimo backup integro (`wally backup`) caso haja corrupcao de disco.
+
+      - alert: WallyDetsNear2GiBCeiling
+        expr: wally_dets_size_bytes > 1610612736
+        for: 5m
+        labels:
+          severity: critical
+          service: wally-west
+          category: capacity
+        annotations:
+          summary: "Banco DETS do Wally West acima de 1.5 GiB — proximo ao teto fisico de 2 GiB ({{ $labels.instance }})"
+          description: >-
+            `wally_dets_size_bytes` atingiu {{ $value | humanize1024 }}B (> 75% do limite de 2 GiB do Erlang DETS).
+            Ative imediatamente o Tiered Storage (`PUT /api/v1/system/storage` com `{"tiered_storage_enabled": true}`)
+            e execute compactacao online (`POST /api/v1/system/storage/compact`).
+
+      - alert: WallyTieredStorageRecommended
+        expr: (wally_tiered_storage_recommended == 1) and (wally_tiered_storage_enabled == 0)
+        for: 15m
+        labels:
+          severity: warning
+          service: wally-west
+          category: capacity
+        annotations:
+          summary: "Scale Advisor recomenda ativar Tiered Storage no Wally West ({{ $labels.instance }})"
+          description: >-
+            O volume de runs, pipelines ou tamanho do DETS ultrapassou os limiares do Scale Advisor
+            enquanto `wally_tiered_storage_enabled == 0`. Habilite Tiered Storage na console (`#/integracoes` / Storage)
+            ou via `WALLY_TIERED_STORAGE_ENABLED=true` para externalizar logs terminais em `.log.gz` e arquivo frio `.jsonl.gz`.
+
+      - alert: WallyRunnerFleetOffline
+        expr: >-
+          ((wally_runners_online == 0) and (wally_scheduler_slots == 0))
+          or ((wally_queue_depth > 0) and (wally_jobs{status="running"} == 0) and (wally_scheduler_inflight == 0))
+        for: 3m
+        labels:
+          severity: critical
+          service: wally-west
+          category: fleet
+        annotations:
+          summary: "Frota de runners Wally West sem capacidade ativa com fila retida ({{ $labels.instance }})"
+          description: >-
+            Nao ha slots ativos consumindo jobs (`wally_queue_depth` = {{ $value }}) por mais de 3 minutos,
+            ou todos os runners remotos/locais estao offline. Verifique `GET /api/v1/runners`, tokens de bootstrap,
+            afinidade `runs_on` e o Deployment `wally-runner` / workers dedicados.
+
+      - alert: WallyHighStepFailureRate
+        expr: >-
+          (
+            (rate(wally_job_failures_total[15m]) / clamp_min(rate(wally_job_events_total{event="finish"}[15m]), 1e-6)) > 0.25
+            and increase(wally_job_events_total{event="finish"}[15m]) >= 4
+          )
+          or (
+            ((wally_jobs{status="failed"} / clamp_min(wally_jobs{status="failed"} + wally_jobs{status="succeeded"}, 1)) > 0.25)
+            and (wally_jobs{status="failed"} >= 3)
+            and (increase(wally_job_events_total{event="finish"}[15m]) >= 3)
+          )
+        for: 5m
+        labels:
+          severity: warning
+          service: wally-west
+          category: reliability
+        annotations:
+          summary: "Taxa elevada de falha em steps/jobs (> 25% em 15m) no Wally West ({{ $labels.instance }})"
+          description: >-
+            Mais de 25% dos jobs concluidos recentemente falharam em {{ $labels.instance }}.
+            Inspecione conectividade SCM, egress allowlist (`WALLY_EGRESS_ALLOWLIST`), sidecar `wally-dind`
+            e os logs forenses via `wally logs <run-id>`.
+
+      - alert: WallyPluginCircuitBreakerOpen
+        expr: wally_plugin_circuit_breaker_open > 0
+        for: 2m
+        labels:
+          severity: warning
+          service: wally-west
+          category: plugins
+        annotations:
+          summary: "Circuit breaker de plugin aberto no Wally West ({{ $labels.instance }})"
+          description: >-
+            {{ $value }} plugin(s) estao com circuit breaker aberto em {{ $labels.instance }}
+            por mais de 2 minutos. Verifique `GET /api/v1/plugin-packages`, saude do backend
+            do plugin e eventos `plugin.circuit.open` em `audit.jsonl`.
+
+      - alert: WallyPluginWebhookDropped
+        expr: increase(wally_plugin_webhook_dropped_total[5m]) > 0
+        for: 2m
+        labels:
+          severity: warning
+          service: wally-west
+          category: plugins
+        annotations:
+          summary: "Webhooks de plugins descartados por fila cheia ({{ $labels.instance }})"
+          description: >-
+            Eventos de webhook de plugins foram descartados por estouro da fila interna
+            nos ultimos 5 minutos em {{ $labels.instance }}. Inspecione latencia dos backends
+            de plugins e `GET /api/v1/plugin-packages/:id/deliveries`.
+
+      - alert: WallyPluginGatewayErrorsHigh
+        expr: >-
+          (
+            rate(wally_plugin_gateway_requests_total{status_class=~"5xx|err"}[5m])
+            / clamp_min(rate(wally_plugin_gateway_requests_total[5m]), 1e-6)
+          ) > 0.10
+          and increase(wally_plugin_gateway_requests_total{status_class=~"5xx|err"}[5m]) >= 5
+        for: 5m
+        labels:
+          severity: warning
+          service: wally-west
+          category: plugins
+        annotations:
+          summary: "Taxa elevada de erros no gateway de plugins (> 10% em 5m) ({{ $labels.instance }})"
+          description: >-
+            Mais de 10% das requisicoes ao gateway de plugins falharam com 5xx ou erro de rede
+            em {{ $labels.instance }}. Verifique disponibilidade dos backends de plugins,
+            timeouts e conectividade na rede.

@@ -1,0 +1,84 @@
+{
+  "id": "cost-explorer",
+  "version": "1.0.0",
+  "sdk": "1",
+  "title": {
+    "pt-BR": "Explorador de Custos",
+    "en": "Cost Explorer"
+  },
+  "description": {
+    "pt-BR": "Estima custos de execuções de pipelines a partir da duração dos runs e eventos webhook em tempo real.",
+    "en": "Estimates pipeline execution costs from run duration and real-time webhook events."
+  },
+  "vendor": "Wally West Examples",
+  "homepage": "https://github.com/wally-west/cost-explorer",
+  "permissions": [
+    "pipelines:read",
+    "runs:read",
+    "events:read"
+  ],
+  "frontend": {
+    "entry": "frontend/index.js",
+    "sha256": "9baa6f5caca380051e9e40d02ff180d0a6a555093d669ad1b0ab6a9eaef9b74e",
+    "isolation": "sandboxed",
+    "styles": [
+      "frontend/styles.css"
+    ],
+    "assets": [
+      {
+        "path": "frontend/styles.css",
+        "sha256": "d446724416da9db3688fe245d9f7264bd1fa5f560d2f9d11a4471c5277d489a6"
+      }
+    ]
+  },
+  "backend": {
+    "url": "http://127.0.0.1:8710",
+    "health": "/healthz",
+    "events_path": "/webhooks/wally",
+    "timeout_ms": 10000
+  },
+  "events": [
+    "run_finished"
+  ],
+  "extensions": [
+    {
+      "point": "page",
+      "id": "costs-page",
+      "title": {
+        "pt-BR": "Custos",
+        "en": "Costs"
+      },
+      "icon": "finops",
+      "path": "/",
+      "menu": true
+    },
+    {
+      "point": "pipeline.tab",
+      "id": "pipeline-costs",
+      "title": {
+        "pt-BR": "Custos",
+        "en": "Costs"
+      },
+      "icon": "chart"
+    },
+    {
+      "point": "run.panel",
+      "id": "run-cost-panel",
+      "title": {
+        "pt-BR": "Custo da Execução",
+        "en": "Run Cost"
+      },
+      "icon": "finops"
+    },
+    {
+      "point": "home.card",
+      "id": "home-cost-summary",
+      "title": {
+        "pt-BR": "Custos Estimados (FinOps)",
+        "en": "Estimated Costs (FinOps)"
+      },
+      "icon": "finops",
+      "size": "md"
+    }
+  ]
+}

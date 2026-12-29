@@ -1,0 +1,5 @@
+target/
+backend/target/
+*.tgz
+*.tgz.sha256
+.env

@@ -1,0 +1,43 @@
+{
+  "id": "artifact-inspector",
+  "version": "1.0.0",
+  "sdk": "1",
+  "title": {
+    "pt-BR": "Inspetor de Artefatos & Relatórios",
+    "en": "Artifact & Report Inspector"
+  },
+  "description": {
+    "pt-BR": "Inspeciona artefatos de steps da execução e resume relatórios SARIF/Trivy, SBOM CycloneDX, Terraform Plan e JSON/texto sem sair do Wally.",
+    "en": "Inspects run step artifacts and summarizes SARIF/Trivy findings, CycloneDX SBOMs, Terraform Plans and JSON/text payloads inline."
+  },
+  "vendor": "Wally West Official",
+  "permissions": [
+    "runs:read",
+    "runs:artifacts:read"
+  ],
+  "frontend": {
+    "entry": "frontend/index.js",
+    "sha256": "ab4dba99678cf75a30e557c562adeb0a7e29ba6b03774ecdd83257fd5ed0a4be",
+    "isolation": "sandboxed",
+    "styles": [
+      "frontend/styles.css"
+    ],
+    "assets": [
+      {
+        "path": "frontend/styles.css",
+        "sha256": "fda5122d223f5ec6e6f77c620e85bf5dd141167d7aa420ca9484577312d58647"
+      }
+    ]
+  },
+  "extensions": [
+    {
+      "point": "run.panel",
+      "id": "job-artifacts-inspector",
+      "title": {
+        "pt-BR": "Inspetor de Artefatos & Relatórios",
+        "en": "Artifact & Report Inspector"
+      },
+      "icon": "shield"
+    }
+  ]
+}

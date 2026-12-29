@@ -1,0 +1,20 @@
+{
+  "eventType": "git.push",
+  "resource": {
+    "repository": {
+      "fullName": "Fabrikam/Fabrikam-Fiber-Git",
+      "name": "Fabrikam-Fiber-Git"
+    },
+    "commits": [
+      {
+        "commitId": "be67f8871a4d2c75f13a51c1d3c30ac0d74d4ef4"
+      }
+    ],
+    "refUpdates": [
+      {
+        "name": "refs/heads/main",
+        "newObjectId": "be67f8871a4d2c75f13a51c1d3c30ac0d74d4ef4"
+      }
+    ]
+  }
+}

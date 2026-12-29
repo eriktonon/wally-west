@@ -1,0 +1,84 @@
+# ==============================================================================
+# Wally West v0.9.0 — Hardened Systemd Unit (/etc/systemd/system/wally-west.service)
+#
+# Pre-requisitos no host/LXC:
+#   groupadd -r -g 1000 wally && useradd -r -u 1000 -g wally -d /var/lib/wally-west -s /usr/sbin/nologin wally
+#   groupadd -r -g 1001 wally-step && useradd -r -u 1001 -g wally-step -d /nonexistent -s /bin/sh wally-step
+#   install -m 04750 -o root -g wally dist/wally-step-helper /usr/local/bin/wally-step-helper
+#   install -d -m 0750 -o root -g wally /etc/wally-west
+#   install -m 0640 -o root -g wally wally-west.env /etc/wally-west/wally-west.env
+#
+# Invariante de isolamento Linux (systemd.exec(5)):
+#   O BEAM roda nao-root (User=wally, uid 1000) com UMask=0077.
+#   NoNewPrivileges=false + CapabilityBoundingSet minimo permitem que APENAS o
+#   helper C auditavel 04750 (/usr/local/bin/wally-step-helper, root:wally)
+#   rebaixe uid 1000 -> 1001 (wally-step) e aplique PR_SET_NO_NEW_PRIVS=1
+#   irreversivelmente no processo filho do step. Nao adicione diretivas que
+#   forcem NoNewPrivileges=yes implicitamente em servicos nao-root
+#   (ex.: RestrictSUIDSGID=yes, PrivateDevices=yes, ProtectKernelTunables=yes).
+# ==============================================================================
+[Unit]
+Description=Wally West v0.9.0 — Elixir/OTP Zero-SQL DAG CI/CD Engine
+Documentation=https://github.com/eriktonon/wally-west
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=wally
+Group=wally
+UMask=0077
+
+StateDirectory=wally-west
+StateDirectoryMode=0700
+RuntimeDirectory=wally-west
+RuntimeDirectoryMode=0755
+WorkingDirectory=/var/lib/wally-west
+
+Environment=MIX_ENV=prod
+Environment=HOME=/var/lib/wally-west
+Environment=RELEASE_TMP=/run/wally-west/ertstmp
+Environment=WALLY_HTTP_PORT=8390
+Environment=WALLY_BIND_HOST=0.0.0.0
+Environment=WALLY_STORE_PATH=/var/lib/wally-west/wally-west.dets
+Environment=WALLY_INTEGRATIONS_STORE_PATH=/var/lib/wally-west/wally-integrations.dets
+Environment=WALLY_RUNNERS_STORE_PATH=/var/lib/wally-west/wally-runners.dets
+Environment=WALLY_WORK_DIR=/run/wally-west/work
+Environment=WALLY_STEP_USER=wally-step
+Environment=WALLY_PLUGIN_ALLOW_TRUSTED=false
+Environment=WALLY_PLUGIN_BACKEND_ALLOW=
+Environment=WALLY_PLUGIN_ALLOW_LOOPBACK=false
+Environment=WALLY_PUBLIC_ORIGIN=
+Environment=ERL_CRASH_DUMP=/dev/null
+Environment=ERL_CRASH_DUMP_SECONDS=0
+Environment=ERL_EPMD_ADDRESS=127.0.0.1
+Environment="ERL_AFLAGS=-kernel inet_dist_use_interface {127,0,0,1}"
+EnvironmentFile=/etc/wally-west/wally-west.env
+
+ExecStartPre=/usr/bin/install -d -m 0700 /run/wally-west/ertstmp
+ExecStartPre=/usr/bin/install -d -m 1777 /run/wally-west/work
+ExecStart=/opt/wally-west/release/bin/wally_west start
+ExecStop=/opt/wally-west/release/bin/wally_west stop
+
+Restart=on-failure
+RestartSec=3s
+TimeoutStartSec=60s
+TimeoutStopSec=120s
+KillMode=mixed
+LimitNOFILE=65536
+
+MemoryHigh=2048M
+MemoryMax=2560M
+TasksMax=4096
+
+NoNewPrivileges=false
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_KILL CAP_CHOWN
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/wally-west /run/wally-west
+
+SyslogIdentifier=wally-west
+
+[Install]
+WantedBy=multi-user.target

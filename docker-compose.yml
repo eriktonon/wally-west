@@ -1,0 +1,272 @@
+services:
+  wally-west:
+    build: .
+    image: wally-west:local
+    container_name: ${WALLY_CONTAINER_NAME:-wally-west-standalone}
+    init: true
+    ports:
+      - "${WALLY_HOST_BIND:-127.0.0.1}:${WALLY_HOST_PORT:-8390}:8390"
+    environment:
+      WALLY_ROLE: "${WALLY_ROLE:-all}"
+      WALLY_HTTP_PORT: "8390"
+      WALLY_BIND_HOST: "0.0.0.0"
+      WALLY_FRONTEND_ENABLED: "${WALLY_FRONTEND_ENABLED:-}"
+      WALLY_FRONTEND_LOCKED: "${WALLY_FRONTEND_LOCKED:-false}"
+      WALLY_SERVE_UI: "${WALLY_SERVE_UI:-true}"
+      WALLY_RUNNER_TAGS: "${WALLY_RUNNER_TAGS:-}"
+      WALLY_RUNNER_BOOTSTRAP_TOKEN: "${WALLY_RUNNER_BOOTSTRAP_TOKEN:-}"
+      WALLY_STEP_USER: "${WALLY_STEP_USER:-wally-step}"
+      WALLY_EGRESS_ALLOWLIST: "${WALLY_EGRESS_ALLOWLIST:-}"
+      WALLY_OCI_RUNTIME: "${WALLY_OCI_RUNTIME:-}"
+      WALLY_WORK_DIR: "${WALLY_WORK_DIR:-/var/run/wally-work}"
+      WALLY_HOST_WORK_DIR: "${WALLY_HOST_WORK_DIR:-}"
+      DOCKER_HOST: "${WALLY_DOCKER_HOST:-}"
+      DOCKER_TLS_VERIFY: "${WALLY_DOCKER_TLS_VERIFY:-}"
+      DOCKER_CERT_PATH: "${WALLY_DOCKER_CERT_PATH:-/certs/client}"
+      WALLY_MASTER_KEY: "${WALLY_MASTER_KEY:?Defina WALLY_MASTER_KEY (ex: openssl rand -hex 32)}"
+      WALLY_MASTER_KEY_PREVIOUS: "${WALLY_MASTER_KEY_PREVIOUS:-}"
+      WALLY_ADMIN_TOKEN: "${WALLY_ADMIN_TOKEN:-}"
+      WALLY_METRICS_TOKEN: "${WALLY_METRICS_TOKEN:-}"
+      WALLY_CORS_ORIGINS: "${WALLY_CORS_ORIGINS:-}"
+      WALLY_COOKIE_AUTH_ENABLED: "${WALLY_COOKIE_AUTH_ENABLED:-true}"
+      WALLY_PLUGIN_ALLOW_TRUSTED: "${WALLY_PLUGIN_ALLOW_TRUSTED:-false}"
+      WALLY_PLUGIN_BACKEND_ALLOW: "${WALLY_PLUGIN_BACKEND_ALLOW:-}"
+      WALLY_PLUGIN_ALLOW_LOOPBACK: "${WALLY_PLUGIN_ALLOW_LOOPBACK:-false}"
+      WALLY_PUBLIC_ORIGIN: "${WALLY_PUBLIC_ORIGIN:-}"
+      WALLY_PLUGIN_ALLOW_PRIVATE_BACKENDS: "${WALLY_PLUGIN_ALLOW_PRIVATE_BACKENDS:-true}"
+      WALLY_PLUGINS_INSTALL_ENABLED: "${WALLY_PLUGINS_INSTALL_ENABLED:-true}"
+      WALLY_PLUGIN_STS_ROTATE_DAYS: "${WALLY_PLUGIN_STS_ROTATE_DAYS:-30}"
+      WALLY_PLUGIN_DENY_PORTS: "${WALLY_PLUGIN_DENY_PORTS:-}"
+      WALLY_TRUSTED_PROXIES: "${WALLY_TRUSTED_PROXIES:-}"
+      WALLY_PLUGINS_DISABLED: "${WALLY_PLUGINS_DISABLED:-false}"
+      WALLY_SALUS_ISSUER_URL: "${WALLY_SALUS_ISSUER_URL:-}"
+      WALLY_SALUS_AUDIENCE: "${WALLY_SALUS_AUDIENCE:-wally-west-api}"
+      WALLY_SALUS_CONTROL_PLANE_AUDIENCE: "${WALLY_SALUS_CONTROL_PLANE_AUDIENCE:-sovereign-iam-api}"
+      WALLY_SALUS_CLIENT_ID: "${WALLY_SALUS_CLIENT_ID:-}"
+      WALLY_SALUS_CLIENT_SECRET: "${WALLY_SALUS_CLIENT_SECRET:-}"
+      WALLY_SALUS_REQUIRED: "${WALLY_SALUS_REQUIRED:-false}"
+      WALLY_SCHEDULER_SLOTS: "${WALLY_SCHEDULER_SLOTS:-}"
+      WALLY_MAX_LOG_BYTES: "${WALLY_MAX_LOG_BYTES:-}"
+      WALLY_MAX_ARTIFACT_BYTES: "${WALLY_MAX_ARTIFACT_BYTES:-}"
+      WALLY_MAX_STEP_TIMEOUT: "${WALLY_MAX_STEP_TIMEOUT:-}"
+      WALLY_RETENTION_RUNS: "${WALLY_RETENTION_RUNS:-}"
+      WALLY_RETENTION_DAYS: "${WALLY_RETENTION_DAYS:-}"
+      WALLY_ARTIFACT_DIR: "${WALLY_ARTIFACT_DIR:-}"
+      WALLY_ARTIFACT_S3_ENDPOINT: "${WALLY_ARTIFACT_S3_ENDPOINT:-}"
+      WALLY_ARTIFACT_S3_BUCKET: "${WALLY_ARTIFACT_S3_BUCKET:-}"
+      WALLY_ARTIFACT_S3_ACCESS_KEY: "${WALLY_ARTIFACT_S3_ACCESS_KEY:-}"
+      WALLY_ARTIFACT_S3_SECRET_KEY: "${WALLY_ARTIFACT_S3_SECRET_KEY:-}"
+      WALLY_ARTIFACT_S3_REGION: "${WALLY_ARTIFACT_S3_REGION:-}"
+      WALLY_CACHE_DIR: "${WALLY_CACHE_DIR:-}"
+      WALLY_CACHE_MAX_BYTES: "${WALLY_CACHE_MAX_BYTES:-}"
+      WALLY_SCM_OBJECT_DIR: "${WALLY_SCM_OBJECT_DIR:-}"
+      WALLY_TIERED_STORAGE_ENABLED: "${WALLY_TIERED_STORAGE_ENABLED:-}"
+      WALLY_TIERED_STORAGE_LOCKED: "${WALLY_TIERED_STORAGE_LOCKED:-false}"
+      WALLY_DEFAULT_PIPELINE_KEEP_RUNS: "${WALLY_DEFAULT_PIPELINE_KEEP_RUNS:-}"
+      WALLY_TIERED_RECOMMEND_RUNS: "${WALLY_TIERED_RECOMMEND_RUNS:-}"
+      WALLY_TIERED_RECOMMEND_PIPELINES: "${WALLY_TIERED_RECOMMEND_PIPELINES:-}"
+      WALLY_TIERED_RECOMMEND_DETS_MB: "${WALLY_TIERED_RECOMMEND_DETS_MB:-}"
+      WALLY_GITLAB_URL: "${WALLY_GITLAB_URL:-}"
+      WALLY_GITLAB_TOKEN: "${WALLY_GITLAB_TOKEN:-}"
+      WALLY_GITLAB_WEBHOOK_SECRET: "${WALLY_GITLAB_WEBHOOK_SECRET:-}"
+      WALLY_GITLAB_STATUS_TOKEN: "${WALLY_GITLAB_STATUS_TOKEN:-}"
+      WALLY_PUBLIC_URL: "${WALLY_PUBLIC_URL:-}"
+      WALLY_GITHUB_URL: "${WALLY_GITHUB_URL:-}"
+      WALLY_GITHUB_TOKEN: "${WALLY_GITHUB_TOKEN:-}"
+      WALLY_GITHUB_WEBHOOK_SECRET: "${WALLY_GITHUB_WEBHOOK_SECRET:-}"
+      WALLY_GITHUB_STATUS_TOKEN: "${WALLY_GITHUB_STATUS_TOKEN:-}"
+      WALLY_AZUREDEVOPS_URL: "${WALLY_AZUREDEVOPS_URL:-}"
+      WALLY_AZUREDEVOPS_TOKEN: "${WALLY_AZUREDEVOPS_TOKEN:-}"
+      WALLY_AZUREDEVOPS_WEBHOOK_SECRET: "${WALLY_AZUREDEVOPS_WEBHOOK_SECRET:-}"
+      WALLY_BITBUCKET_URL: "${WALLY_BITBUCKET_URL:-}"
+      WALLY_BITBUCKET_TOKEN: "${WALLY_BITBUCKET_TOKEN:-}"
+      WALLY_BITBUCKET_WEBHOOK_SECRET: "${WALLY_BITBUCKET_WEBHOOK_SECRET:-}"
+    volumes:
+      - wally_west_data:/app/tmp
+      - wally_west_work:/var/run/wally-work
+      - wally_dind_certs:/certs:ro
+    # Permite que o usuario nao-root `wally` (1000) acione o unico helper 04750
+    # (/usr/local/bin/wally-step-helper -> wally-step 1001), que aplica
+    # PR_SET_NO_NEW_PRIVS=1 irreversivelmente antes do exec do step.
+    security_opt:
+      - no-new-privileges:false
+    cap_drop:
+      - ALL
+    cap_add:
+      - SETUID
+      - SETGID
+      - KILL
+      - CHOWN
+    restart: unless-stopped
+
+  wally-dind:
+    profiles: ["oci-dind"]
+    image: docker:27.4.1-dind
+    hostname: wally-dind
+    privileged: true
+    environment:
+      DOCKER_TLS_CERTDIR: "/certs"
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        if [ -s /certs/server/cert.pem ] && command -v openssl >/dev/null 2>&1 && ! openssl x509 -in /certs/server/cert.pem -noout -ext subjectAltName 2>/dev/null | grep -q 'DNS:wally-dind'; then
+          rm -rf /certs/ca /certs/server /certs/client
+        fi
+        mkdir -p /certs/client && chown 1000:1000 /certs/client && chmod 0700 /certs/client
+        (
+          while [ ! -s /certs/client/key.pem ] || [ ! -s /certs/client/cert.pem ] || [ ! -s /certs/client/ca.pem ]; do
+            sleep 0.2
+          done
+          chown -R 1000:1000 /certs/client
+          chmod 0700 /certs/client
+          chmod 0644 /certs/client/ca.pem /certs/client/cert.pem
+          chmod 0600 /certs/client/key.pem
+          sleep 0.5
+          chown -R 1000:1000 /certs/client
+          chmod 0700 /certs/client
+          chmod 0644 /certs/client/ca.pem /certs/client/cert.pem
+          chmod 0600 /certs/client/key.pem
+        ) &
+        exec dockerd-entrypoint.sh
+    volumes:
+      - wally_west_work:/var/run/wally-work
+      - wally_dind_storage:/var/lib/docker
+      - wally_dind_certs:/certs
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "docker",
+          "--tlsverify",
+          "--tlscacert=/certs/client/ca.pem",
+          "--tlscert=/certs/client/cert.pem",
+          "--tlskey=/certs/client/key.pem",
+          "-H",
+          "tcp://127.0.0.1:2376",
+          "info"
+        ]
+      interval: 5s
+      timeout: 3s
+      start_period: 10s
+      retries: 10
+    restart: unless-stopped
+
+  wally-worker-a:
+    profiles: ["dedicated-fleet"]
+    build: .
+    image: wally-west:local
+    hostname: worker-node-a
+    init: true
+    depends_on:
+      wally-west:
+        condition: service_healthy
+    environment:
+      WALLY_ROLE: "runner"
+      WALLY_CONTROLLER_URL: "${WALLY_WORKER_CONTROLLER_URL:-http://wally-west:8390}"
+      WALLY_RUNNER_TOKEN: "${WALLY_WORKER_A_TOKEN:-}"
+      WALLY_RUNNER_BOOTSTRAP_TOKEN: "${WALLY_RUNNER_BOOTSTRAP_TOKEN:-}"
+      WALLY_RUNNER_NAME: "${WALLY_WORKER_A_NAME:-worker-node-a}"
+      WALLY_RUNNER_TAGS: "${WALLY_WORKER_A_TAGS:-linux,dedicated,node-a}"
+      WALLY_SCHEDULER_SLOTS: "${WALLY_WORKER_A_SLOTS:-4}"
+      WALLY_STEP_USER: "wally-step"
+      WALLY_EGRESS_ALLOWLIST: "${WALLY_EGRESS_ALLOWLIST:-}"
+      WALLY_OCI_RUNTIME: "${WALLY_OCI_RUNTIME:-}"
+      WALLY_WORK_DIR: "${WALLY_WORK_DIR:-/var/run/wally-work}"
+      WALLY_HOST_WORK_DIR: "${WALLY_HOST_WORK_DIR:-}"
+      DOCKER_HOST: "${WALLY_DOCKER_HOST:-}"
+      DOCKER_TLS_VERIFY: "${WALLY_DOCKER_TLS_VERIFY:-}"
+      DOCKER_CERT_PATH: "${WALLY_DOCKER_CERT_PATH:-/certs/client}"
+    volumes:
+      - wally_west_work:/var/run/wally-work
+      - wally_dind_certs:/certs:ro
+    security_opt:
+      - no-new-privileges:false
+    cap_drop:
+      - ALL
+    cap_add:
+      - SETUID
+      - SETGID
+      - KILL
+      - CHOWN
+    restart: unless-stopped
+
+  wally-worker-b:
+    profiles: ["dedicated-fleet"]
+    build: .
+    image: wally-west:local
+    hostname: worker-node-b
+    init: true
+    depends_on:
+      wally-west:
+        condition: service_healthy
+    environment:
+      WALLY_ROLE: "runner"
+      WALLY_CONTROLLER_URL: "${WALLY_WORKER_CONTROLLER_URL:-http://wally-west:8390}"
+      WALLY_RUNNER_TOKEN: "${WALLY_WORKER_B_TOKEN:-}"
+      WALLY_RUNNER_BOOTSTRAP_TOKEN: "${WALLY_RUNNER_BOOTSTRAP_TOKEN:-}"
+      WALLY_RUNNER_NAME: "${WALLY_WORKER_B_NAME:-worker-node-b}"
+      WALLY_RUNNER_TAGS: "${WALLY_WORKER_B_TAGS:-linux,dedicated,node-b}"
+      WALLY_SCHEDULER_SLOTS: "${WALLY_WORKER_B_SLOTS:-4}"
+      WALLY_STEP_USER: "wally-step"
+      WALLY_EGRESS_ALLOWLIST: "${WALLY_EGRESS_ALLOWLIST:-}"
+      WALLY_OCI_RUNTIME: "${WALLY_OCI_RUNTIME:-}"
+      WALLY_WORK_DIR: "${WALLY_WORK_DIR:-/var/run/wally-work}"
+      WALLY_HOST_WORK_DIR: "${WALLY_HOST_WORK_DIR:-}"
+      DOCKER_HOST: "${WALLY_DOCKER_HOST:-}"
+      DOCKER_TLS_VERIFY: "${WALLY_DOCKER_TLS_VERIFY:-}"
+      DOCKER_CERT_PATH: "${WALLY_DOCKER_CERT_PATH:-/certs/client}"
+    volumes:
+      - wally_west_work:/var/run/wally-work
+      - wally_dind_certs:/certs:ro
+    security_opt:
+      - no-new-privileges:false
+    cap_drop:
+      - ALL
+    cap_add:
+      - SETUID
+      - SETGID
+      - KILL
+      - CHOWN
+    restart: unless-stopped
+
+  wally-worker-pool:
+    profiles: ["scale-pool"]
+    build: .
+    image: wally-west:local
+    init: true
+    depends_on:
+      wally-west:
+        condition: service_healthy
+    environment:
+      WALLY_ROLE: "runner"
+      WALLY_CONTROLLER_URL: "${WALLY_WORKER_CONTROLLER_URL:-http://wally-west:8390}"
+      WALLY_RUNNER_BOOTSTRAP_TOKEN: "${WALLY_RUNNER_BOOTSTRAP_TOKEN:-}"
+      WALLY_RUNNER_TAGS: "${WALLY_WORKER_POOL_TAGS:-linux,pool}"
+      WALLY_SCHEDULER_SLOTS: "${WALLY_WORKER_POOL_SLOTS:-2}"
+      WALLY_STEP_USER: "wally-step"
+      WALLY_EGRESS_ALLOWLIST: "${WALLY_EGRESS_ALLOWLIST:-}"
+      WALLY_OCI_RUNTIME: "${WALLY_OCI_RUNTIME:-}"
+      WALLY_WORK_DIR: "${WALLY_WORK_DIR:-/var/run/wally-work}"
+      WALLY_HOST_WORK_DIR: "${WALLY_HOST_WORK_DIR:-}"
+      DOCKER_HOST: "${WALLY_DOCKER_HOST:-}"
+      DOCKER_TLS_VERIFY: "${WALLY_DOCKER_TLS_VERIFY:-}"
+      DOCKER_CERT_PATH: "${WALLY_DOCKER_CERT_PATH:-/certs/client}"
+    volumes:
+      - wally_west_work:/var/run/wally-work
+      - wally_dind_certs:/certs:ro
+    security_opt:
+      - no-new-privileges:false
+    cap_drop:
+      - ALL
+    cap_add:
+      - SETUID
+      - SETGID
+      - KILL
+      - CHOWN
+    restart: unless-stopped
+
+volumes:
+  wally_west_data:
+  wally_west_work:
+  wally_dind_storage:
+  wally_dind_certs:

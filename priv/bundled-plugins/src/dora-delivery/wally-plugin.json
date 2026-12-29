@@ -1,0 +1,53 @@
+{
+  "id": "dora-delivery",
+  "version": "1.0.0",
+  "sdk": "1",
+  "title": {
+    "pt-BR": "Métricas DORA de Entrega",
+    "en": "DORA Delivery Metrics"
+  },
+  "description": {
+    "pt-BR": "Calcula os 4 indicadores DORA (Deployment Frequency, Lead Time médio/P95, Change Failure Rate e MTTR) diretamente do histórico de execuções.",
+    "en": "Computes the DORA Four Keys (Deployment Frequency, avg/P95 Lead Time, Change Failure Rate and MTTR) directly from run history."
+  },
+  "vendor": "Wally West Official",
+  "permissions": [
+    "pipelines:read",
+    "runs:read"
+  ],
+  "frontend": {
+    "entry": "frontend/index.js",
+    "sha256": "44f2bb390691160c02dcd277528a3f245f4ba478090928a74a342006f49fc3ca",
+    "isolation": "sandboxed",
+    "styles": [
+      "frontend/styles.css"
+    ],
+    "assets": [
+      {
+        "path": "frontend/styles.css",
+        "sha256": "ef53329b1c993a726adee817e2caa8a3a0fca47ccb372755dfc8813f4f0c7c15"
+      }
+    ]
+  },
+  "extensions": [
+    {
+      "point": "pipeline.tab",
+      "id": "pipeline-dora",
+      "title": {
+        "pt-BR": "Métricas DORA",
+        "en": "DORA Metrics"
+      },
+      "icon": "chart"
+    },
+    {
+      "point": "home.card",
+      "id": "home-dora-summary",
+      "title": {
+        "pt-BR": "Indicadores DORA (7d)",
+        "en": "DORA Four Keys (7d)"
+      },
+      "icon": "chart",
+      "size": "md"
+    }
+  ]
+}

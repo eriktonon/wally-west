@@ -1,0 +1,8 @@
+{
+  "object_kind": "push",
+  "checkout_sha": "0123456789abcdef0123456789abcdef01234567",
+  "after": "0000000000000000000000000000000000000000",
+  "project": {
+    "path_with_namespace": "acme/sample-service"
+  }
+}

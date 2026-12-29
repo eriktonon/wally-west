@@ -1,0 +1,288 @@
+/* ==========================================================================
+   Wally West Plugin UI Kit (wally-plugin-ui.css)
+   Tokens Carbon #161616 / Light Mode + classes wp-* para plugins Camada 1.
+   Fontes carregadas exclusivamente de /fonts/ (E-10, 1B-11).
+   Zero style= inline, WCAG 2.1 AA, tabular-nums, prefers-reduced-motion.
+   ========================================================================== */
+
+@font-face {
+  font-family: "IBM Plex Sans";
+  src: url("/fonts/IBMPlexSans-Regular.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "IBM Plex Sans";
+  src: url("/fonts/IBMPlexSans-Medium.woff2") format("woff2");
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "IBM Plex Sans";
+  src: url("/fonts/IBMPlexSans-SemiBold.woff2") format("woff2");
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "IBM Plex Mono";
+  src: url("/fonts/IBMPlexMono-Regular.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root,
+[data-theme="light"] {
+  --wp-bg: #f8f9fb;
+  --wp-surface: #ffffff;
+  --wp-surface-hover: #f0f2f6;
+  --wp-border: #dce0e8;
+  --wp-ink: #161616;
+  --wp-muted: #525252;
+  --wp-brand: #0f62fe;
+  --wp-brand-hover: #0353e9;
+  --wp-ok: #198038;
+  --wp-warn: #b28600;
+  --wp-bad: #da1e28;
+  --wp-font-sans: "IBM Plex Sans", system-ui, -apple-system, sans-serif;
+  --wp-font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+  --wp-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --wp-text-primary: var(--wp-ink);
+  --wp-text-secondary: var(--wp-muted);
+  --wp-layer-01: var(--wp-bg);
+  --wp-layer-02: var(--wp-surface);
+  --wp-layer-hover: var(--wp-surface-hover);
+  --wp-border-subtle: var(--wp-border);
+  --wp-border-strong: #c4cad6;
+  --wp-link-primary: var(--wp-brand);
+  --wp-support-info: var(--wp-brand);
+  --wp-support-warning: var(--wp-warn);
+  --wp-support-error: var(--wp-bad);
+}
+
+[data-theme="dark"] {
+  --wp-bg: #161616;
+  --wp-surface: #262626;
+  --wp-surface-hover: #353535;
+  --wp-border: #393939;
+  --wp-ink: #f4f4f4;
+  --wp-muted: #c6c6c6;
+  --wp-brand: #4589ff;
+  --wp-brand-hover: #78a9ff;
+  --wp-ok: #42be65;
+  --wp-warn: #f1c21b;
+  --wp-bad: #fa4d56;
+  --wp-text-primary: var(--wp-ink);
+  --wp-text-secondary: var(--wp-muted);
+  --wp-layer-01: var(--wp-bg);
+  --wp-layer-02: var(--wp-surface);
+  --wp-layer-hover: var(--wp-surface-hover);
+  --wp-border-subtle: var(--wp-border);
+  --wp-border-strong: #525252;
+  --wp-link-primary: #78a9ff;
+  --wp-support-info: var(--wp-brand);
+  --wp-support-warning: var(--wp-warn);
+  --wp-support-error: var(--wp-bad);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background: var(--wp-bg);
+  color: var(--wp-ink);
+  font-family: var(--wp-font-sans);
+  font-size: 14px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+}
+
+body {
+  padding: 12px;
+}
+
+.wp-num {
+  font-variant-numeric: tabular-nums;
+}
+
+.wp-mono {
+  font-family: var(--wp-font-mono);
+  font-size: 12.5px;
+}
+
+.wp-stack {
+  display: grid;
+  gap: 12px;
+}
+
+.wp-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
+}
+
+.wp-card {
+  background: var(--wp-surface);
+  border: 1px solid var(--wp-border);
+  padding: 12px 14px;
+  display: grid;
+  gap: 8px;
+}
+
+.wp-card-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--wp-ink);
+}
+
+.wp-kpi-label {
+  font-size: 12px;
+  color: var(--wp-muted);
+}
+
+.wp-kpi-value {
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+  color: var(--wp-ink);
+}
+
+.wp-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 7px 12px;
+  border: 1px solid var(--wp-border);
+  background: var(--wp-surface);
+  color: var(--wp-ink);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 140ms ease, transform 140ms var(--wp-ease-out);
+}
+
+.wp-btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.wp-btn:focus-visible {
+  outline: 2px solid var(--wp-brand);
+  outline-offset: 2px;
+}
+
+.wp-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.wp-btn-primary {
+  background: var(--wp-brand);
+  border-color: var(--wp-brand);
+  color: #ffffff;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .wp-btn:hover:not(:disabled) {
+    background: var(--wp-surface-hover);
+  }
+  .wp-btn-primary:hover:not(:disabled) {
+    background: var(--wp-brand-hover);
+  }
+}
+
+.wp-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border: 1px solid var(--wp-border);
+  background: var(--wp-bg);
+  color: var(--wp-ink);
+}
+
+.wp-badge-ok {
+  border-color: var(--wp-ok);
+  color: var(--wp-ok);
+}
+
+.wp-badge-warn {
+  border-color: var(--wp-warn);
+  color: var(--wp-warn);
+}
+
+.wp-badge-bad {
+  border-color: var(--wp-bad);
+  color: var(--wp-bad);
+}
+
+.wp-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.wp-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.wp-table th,
+.wp-table td {
+  padding: 8px 10px;
+  text-align: left;
+  border-bottom: 1px solid var(--wp-border);
+}
+
+.wp-table th {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--wp-muted);
+}
+
+.wp-table td.wp-num,
+.wp-table th.wp-num {
+  text-align: right;
+}
+
+.wp-empty {
+  margin: 0;
+  padding: 16px 8px;
+  font-size: 13px;
+  color: var(--wp-muted);
+}
+
+.wp-alert {
+  padding: 10px 12px;
+  border-left: 3px solid var(--wp-bad);
+  background: var(--wp-surface);
+  color: var(--wp-ink);
+  font-size: 13px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wp-btn {
+    transition: background-color 140ms ease;
+  }
+  .wp-btn:active:not(:disabled) {
+    transform: none;
+  }
+}

@@ -1,0 +1,73 @@
+{
+  "id": "finops-estimator",
+  "version": "1.0.0",
+  "sdk": "1",
+  "title": {
+    "pt-BR": "Estimador de Custos de Runners",
+    "en": "Runner Cost Estimator"
+  },
+  "description": {
+    "pt-BR": "Estima minutos consumidos e custos de execução de CI/CD por pipeline, step e run com perfis tarifários selecionáveis (Camada 1 · Zero-Daemon).",
+    "en": "Estimates consumed CI/CD minutes and runner costs per pipeline, step and run with selectable rate profiles (Layer 1 · Zero-Daemon)."
+  },
+  "vendor": "Wally West Official",
+  "permissions": [
+    "pipelines:read",
+    "runs:read"
+  ],
+  "frontend": {
+    "entry": "frontend/index.js",
+    "sha256": "2f982bdefc326e22b735034fdb5e0895edae4b53ef69345234b3d09e22982473",
+    "isolation": "sandboxed",
+    "styles": [
+      "frontend/styles.css"
+    ],
+    "assets": [
+      {
+        "path": "frontend/styles.css",
+        "sha256": "21993d9422dee40a69c7548fbbca1efbc51fb1bcde15f553b5e3c06686d940b8"
+      }
+    ]
+  },
+  "extensions": [
+    {
+      "point": "page",
+      "id": "finops-page",
+      "title": {
+        "pt-BR": "Custos de CI",
+        "en": "CI Costs"
+      },
+      "icon": "finops",
+      "path": "/",
+      "menu": true
+    },
+    {
+      "point": "pipeline.tab",
+      "id": "pipeline-finops",
+      "title": {
+        "pt-BR": "Custos",
+        "en": "Costs"
+      },
+      "icon": "finops"
+    },
+    {
+      "point": "run.panel",
+      "id": "run-finops",
+      "title": {
+        "pt-BR": "Custo Estimado da Run",
+        "en": "Estimated Run Cost"
+      },
+      "icon": "finops"
+    },
+    {
+      "point": "home.card",
+      "id": "home-finops",
+      "title": {
+        "pt-BR": "Custos de Execução (FinOps)",
+        "en": "Run Cost Summary (FinOps)"
+      },
+      "icon": "finops",
+      "size": "md"
+    }
+  ]
+}

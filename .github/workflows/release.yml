@@ -1,0 +1,206 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]*.[0-9]*.[0-9]*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing semver tag to build, publish to GHCR, and attach assets to (e.g. v0.9.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  BUILDX_NO_DEFAULT_ATTESTATIONS: "1"
+
+jobs:
+  publish-release:
+    name: Build OCI Image, Push GHCR & Upload Release Assets
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Validate tag and version invariants
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG_NAME="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          case "${TAG_NAME}" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *)
+              echo "::error::Tag '${TAG_NAME}' must follow semver vMAJOR.MINOR.PATCH" >&2
+              exit 1
+              ;;
+          esac
+
+          VERSION="${TAG_NAME#v}"
+          MIX_VER="$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' mix.exs | head -n 1)"
+          CLI_VER="$(sed -n 's/^WALLY_CLI_VERSION="\([^"]*\)".*/\1/p' bin/wally | head -n 1)"
+          OCI_VER="$(sed -n 's/^[[:space:]]*org\.opencontainers\.image\.version="\([^"]*\)".*/\1/p' Dockerfile | head -n 1)"
+
+          if [ "${VERSION}" != "${MIX_VER}" ] || [ "${VERSION}" != "${CLI_VER}" ] || [ "${VERSION}" != "${OCI_VER}" ]; then
+            echo "::error::Version mismatch: tag=${VERSION} mix.exs=${MIX_VER} bin/wally=${CLI_VER} Dockerfile=${OCI_VER}" >&2
+            exit 1
+          fi
+
+          IS_PRERELEASE="false"
+          case "${VERSION}" in
+            *-*) IS_PRERELEASE="true" ;;
+          esac
+
+          OWNER_LC="$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          IMAGE_REPO="ghcr.io/${OWNER_LC}/wally-west"
+          MINOR_SERIES="$(printf '%s' "${VERSION}" | cut -d. -f1-2)"
+
+          {
+            echo "TAG_NAME=${TAG_NAME}"
+            echo "VERSION=${VERSION}"
+            echo "IS_PRERELEASE=${IS_PRERELEASE}"
+            echo "IMAGE_REPO=${IMAGE_REPO}"
+            echo "MINOR_SERIES=${MINOR_SERIES}"
+          } >> "${GITHUB_ENV}"
+
+      - name: Build production multi-stage OCI image
+        run: |
+          set -euo pipefail
+          TAG_ARGS=(
+            -t "${IMAGE_REPO}:${VERSION}"
+            -t "${IMAGE_REPO}:v${VERSION}"
+          )
+          if [ "${IS_PRERELEASE}" = "false" ]; then
+            TAG_ARGS+=(
+              -t "${IMAGE_REPO}:${MINOR_SERIES}"
+              -t "${IMAGE_REPO}:latest"
+            )
+          fi
+
+          docker buildx build \
+            --load \
+            --provenance=false \
+            --sbom=false \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            "${TAG_ARGS[@]}" \
+            .
+
+      - name: Smoke-test production OCI container (/health, /ready & Day-0 disabled plugins)
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /bin/sh "${IMAGE_REPO}:${VERSION}" -ceu "
+            count=\$(ls -1 /app/lib/wally_west-${VERSION}/priv/bundled-plugins/*.tgz | wc -l | tr -d ' ')
+            test \"\${count}\" = '3'
+            test -x /usr/local/bin/wally
+          "
+
+          SMOKE_KEY="$(openssl rand -hex 32)"
+          SMOKE_TOKEN="$(openssl rand -hex 32)"
+          cleanup_smoke() {
+            docker logs wally-release-smoke 2>&1 | tail -n 40 || true
+            docker rm -f wally-release-smoke >/dev/null 2>&1 || true
+          }
+          trap cleanup_smoke EXIT
+
+          docker run -d \
+            --name wally-release-smoke \
+            -p 127.0.0.1:18390:8390 \
+            -e WALLY_MASTER_KEY="${SMOKE_KEY}" \
+            -e WALLY_ADMIN_TOKEN="${SMOKE_TOKEN}" \
+            "${IMAGE_REPO}:${VERSION}"
+
+          curl --retry 20 --retry-delay 1 --retry-all-errors -fsS \
+            http://127.0.0.1:18390/ready \
+            | jq -er '.status == "ready" and .dets_ok == true' >/dev/null
+
+          curl -fsS http://127.0.0.1:18390/health \
+            | jq -er --arg ver "${VERSION}" '.status == "ok" and .version == $ver' >/dev/null
+
+          curl -fsS -H "Authorization: Bearer ${SMOKE_TOKEN}" \
+            http://127.0.0.1:18390/api/v1/plugin-registry \
+            | jq -er '.sdk == "1" and (.plugins | length) == 0' >/dev/null
+
+          curl -fsS -H "Authorization: Bearer ${SMOKE_TOKEN}" \
+            http://127.0.0.1:18390/api/v1/plugin-packages/catalog \
+            | jq -er '(.data | length) == 3 and ([.data[].state] | all(. == "disabled"))' >/dev/null
+
+          trap - EXIT
+          docker rm -f wally-release-smoke >/dev/null
+
+      - name: Package standalone Linux x86_64 bundle, CLI, bundled plugins & SHA256SUMS
+        run: |
+          set -euo pipefail
+          rm -rf dist/assets
+          mkdir -p dist/assets
+          STAGE_NAME="wally-west-${VERSION}-linux-x86_64-musl"
+          HOST_UID="$(id -u)"
+          HOST_GID="$(id -g)"
+
+          docker run --rm --user 0:0 --entrypoint /bin/sh \
+            -v "${GITHUB_WORKSPACE}:/src:ro" \
+            -v "${GITHUB_WORKSPACE}/dist/assets:/assets" \
+            "${IMAGE_REPO}:${VERSION}" -ceu "
+              mkdir -p '/tmp/${STAGE_NAME}/release' '/tmp/${STAGE_NAME}/bin'
+              cp -a /app/. '/tmp/${STAGE_NAME}/release/'
+              install -m 0755 /usr/local/bin/wally-step-helper '/tmp/${STAGE_NAME}/bin/wally-step-helper'
+              install -m 0755 /usr/local/bin/wally '/tmp/${STAGE_NAME}/bin/wally'
+              cp -a /src/LICENSE /src/README.md /src/README.pt-BR.md /src/SECURITY.md /src/.env.example /src/docker-compose.yml '/tmp/${STAGE_NAME}/'
+              cp -a /src/deploy /src/k8s '/tmp/${STAGE_NAME}/'
+              tar -C /tmp -czf '/assets/${STAGE_NAME}.tar.gz' '${STAGE_NAME}'
+              chown '${HOST_UID}:${HOST_GID}' '/assets/${STAGE_NAME}.tar.gz'
+            "
+
+          install -m 0755 bin/wally "dist/assets/wally-${VERSION}"
+          cp priv/bundled-plugins/*.tgz dist/assets/
+
+          (
+            cd dist/assets
+            sha256sum \
+              "${STAGE_NAME}.tar.gz" \
+              "wally-${VERSION}" \
+              *.tgz > SHA256SUMS
+            sha256sum -c SHA256SUMS
+            ls -lh
+          )
+
+      - name: Attach release assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            gh release upload "${TAG_NAME}" dist/assets/* --clobber
+          else
+            CREATE_ARGS=(--verify-tag --title "Wally West ${TAG_NAME}" --generate-notes)
+            if [ "${IS_PRERELEASE}" = "true" ]; then
+              CREATE_ARGS+=(--prerelease)
+            else
+              CREATE_ARGS+=(--latest)
+            fi
+            gh release create "${TAG_NAME}" dist/assets/* "${CREATE_ARGS[@]}"
+          fi
+
+      - name: Push OCI image tags to GitHub Container Registry (GHCR)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "${GITHUB_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          docker push "${IMAGE_REPO}:${VERSION}"
+          docker push "${IMAGE_REPO}:v${VERSION}"
+          if [ "${IS_PRERELEASE}" = "false" ]; then
+            docker push "${IMAGE_REPO}:${MINOR_SERIES}"
+            docker push "${IMAGE_REPO}:latest"
+          fi

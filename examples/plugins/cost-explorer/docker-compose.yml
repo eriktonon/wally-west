@@ -1,0 +1,30 @@
+services:
+  cost-explorer-backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: wally-plugin-cost-explorer
+    ports:
+      - "127.0.0.1:8710:8710"
+    environment:
+      PORT: "8710"
+      PLUGIN_ID: "cost-explorer"
+      WALLY_URL: "${WALLY_URL:-http://host.docker.internal:8080}"
+      # Populated from the one-time credentials returned by `wally plugins enable cost-explorer`
+      WALLY_PLUGIN_KEY: "${WALLY_PLUGIN_KEY:-}"
+      WEBHOOK_SECRET: "${WEBHOOK_SECRET:-}"
+      COST_PER_MINUTE: "${COST_PER_MINUTE:-0.008}"
+      JWT_LEEWAY_SECS: "${JWT_LEEWAY_SECS:-30}"
+      RUST_LOG: "${RUST_LOG:-info}"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8710/healthz"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 5s

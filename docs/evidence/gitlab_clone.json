@@ -1,0 +1,27 @@
+{
+  "revision": "9c4bdd8bc76fa8b5104745bfaebed6945c3c4cef",
+  "repo": "acme/sample-service",
+  "gitlab_connector": "configured",
+  "pipeline_id": "4b44d32aa69b7b369191f2d7da423610",
+  "trigger_id": "c8141a6e446879e13d3d37bfa499309a",
+  "jobs": [
+    {
+      "id": "843d81119e48006be4d3173ec8805704",
+      "step_key": "free",
+      "status": "succeeded",
+      "source_status": null,
+      "error": "",
+      "exit_code": 0,
+      "log": "sem-codigo\n"
+    },
+    {
+      "id": "051da0f01855c0fa56473e970f54de35",
+      "step_key": "fetch",
+      "status": "succeeded",
+      "source_status": "cloned",
+      "error": "",
+      "exit_code": 0,
+      "log": "cloned-mix\n"
+    }
+  ]
+}
