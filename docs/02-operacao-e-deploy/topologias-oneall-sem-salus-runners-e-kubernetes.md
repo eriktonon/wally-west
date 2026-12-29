@@ -135,6 +135,9 @@ curl -fsS -H "Authorization: Bearer ${ADMIN_TOKEN}" \
 
 O Wally West não depende do Salus IAM para funcionar. O módulo `WallyWest.Auth.Provider` permite operar sem Salus em três perfis graduais de controle de acesso.
 
+> [!NOTE]
+> Quando quiser ativar federação pós-quântica nativa (`ML-DSA-65`, sessões humanas Phantom `wally_salus_sid`, diretório `/api/v1/auth/users` e Segregação de Funções com identidades distintas), siga o guia dedicado [Acoplando o Salus IAM Auth Pós-Quântico Passo a Passo](#/docs/acoplamento-salus-iam-pqc).
+
 ### Cenário 2A: Laboratório Local em LAN ou Loopback sem Token
 
 Em bancadas locais de desenvolvimento em rede privada isolada, deixe `WALLY_ADMIN_TOKEN` e `WALLY_SALUS_ISSUER_URL` vazios no `.env`:

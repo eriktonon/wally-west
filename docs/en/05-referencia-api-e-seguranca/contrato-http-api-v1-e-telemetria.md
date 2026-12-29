@@ -93,7 +93,7 @@ Finally, remote workers authenticate exclusively with `wally_rnr_*` tokens (`Run
 | `GET/PUT/DELETE/POST` | `/api/v1/notifications` and `/test` | `:vault_manage` | Write-only encrypted configuration and test of outbound channels (Discord or Slack, plus `HMAC-SHA256` Webhook). |
 | `POST` | `/api/v1/webhooks/:provider` | SCM secret | `201` triggered (targeted via `?pipeline_id=` or auto-routed by payload + `on.paths` returning `matched_pipelines` and `triggered_count`), `202` ignored (`NO_MATCHING_PIPELINE`, `BRANCH_FILTER`, `PATH_FILTER`, `FORK_MR_BLOCKED`, `MR_CLOSED`, `TAG_DELETED`), `401 INVALID_WEBHOOK`, `404`, or `422`. |
 | `GET` | `/api/v1/audit` | `:read` + ACL/Vault filter | `200` on `GET /api/v1/audit` reading `audit.jsonl` and `audit.jsonl.1` (`10 MiB`, `0600`) with `resource`, `resource_id`, `actor` and `limit` filters (default 50, ceiling 200), hiding pipelines without `can_read?` and vault events without `:vault_manage`. |
-| `GET` | `/api/v1/docs` and `/api/v1/docs/:slug` | `:read` | `200` with the catalog of 5 tracks / 29 articles (`?lang=pt-BR\|en`) and sanitized Markdown with `prev`/`next`. |
+| `GET` | `/api/v1/docs` and `/api/v1/docs/:slug` | `:read` | `200` with the catalog of 5 tracks / 30 articles (`?lang=pt-BR\|en`) and sanitized Markdown with `prev`/`next`. |
 | `GET` | `/`, `/app.css`, `/app.js`, `/ui/*`, `/fonts/:file`, `/docs/img/:file` | `WALLY_FRONTEND_ENABLED` | `200` when the console is enabled (`ui_mode: "standalone"`); JSON `404 NOT_FOUND` in headless mode (`ui_mode: "headless"`). |
 
 ### Immutable Audit Trail (`GET /api/v1/audit` and `#/audit`)

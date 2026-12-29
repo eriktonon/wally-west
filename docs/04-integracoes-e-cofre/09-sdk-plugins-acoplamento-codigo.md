@@ -1,9 +1,9 @@
 ---
 title: "SDK de Plugins em Camadas (Acoplamento de Código)"
 slug: "sdk-plugins-acoplamento-codigo"
-sidebar_position: 8
+sidebar_position: 9
 category: "integracoes-e-cofre"
-order: 8
+order: 9
 related_route: "#/plugins"
 version: "0.9.0"
 ---

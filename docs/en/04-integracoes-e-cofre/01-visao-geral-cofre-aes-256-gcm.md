@@ -49,6 +49,9 @@ On the **Integrations** (`#/integracoes`) station or the `/api/v1/integrations/i
 
 Resolution follows a deterministic order: the record saved in the vault (`source: "ui"`) wins over any environment variable; after `DELETE /api/v1/integrations/iam`, the engine returns to `WALLY_SALUS_ISSUER_URL` (`source: "env"`), if present, or to `LocalBearer` (`source: "none"`). In every scenario, `WALLY_ADMIN_TOKEN` remains valid as a local *break-glass* credential if the Salus or OIDC server goes down.
 
+> [!TIP]
+> Need to deploy and couple **Post-Quantum Salus IAM Auth** from scratch (tenant and S2S app provisioning, 6-probe `healthy` check, fail-closed RBAC/SoD, all 4 `ML-DSA-65` S2S token formats, and L4 vs. L7 TLS)? Follow the dedicated step-by-step runbook [Coupling Post-Quantum Salus IAM Auth Step by Step](#/docs/acoplamento-salus-iam-pqc).
+
 ![Pluggable Identity Provider panel and switchable Web Console](/docs/img/en-iam-plugavel-sem-salus-e-headless.png "The #/integracoes station showing Pluggable IAM selection (Local Token / LAN, Salus IAM PQC, OIDC / JWKS) and runtime control of the Web Console")
 
 ### Operating Fully `Without Salus` (`Local Token / LAN`)

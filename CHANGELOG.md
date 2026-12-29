@@ -4,9 +4,7 @@ Todas as alterações relevantes deste projeto são documentadas neste arquivo. 
 
 ## [Unreleased]
 
-## [0.9.0] - 2026-12-29
-
-Primeira **release estável oficial (`v0.9.0`)** do Wally West. Consolida a unificação **CI/CD-First do Plugin SDK v1** (`ADR-119 Emenda E-20`, aposentando a Camada 0 Backstage com redução líquida superior a `4.160` LOC), embarca `3` plugins nativos Camada 1 zero-daemon em `priv/bundled-plugins/*.tgz` (`100% disabled` no Dia 0 com `pin_to_menu: false` e nova permissão fechada `runs:artifacts:read` + OBO), endurece todas as conexões HTTPS outbound com verificação estrita `:verify_peer` + SNI + wildcard SAN e suítes S2S pós-quânticas no Salus IAM `v1.2.0`, cifra `webhook_secret` em repouso no cofre `AES-256-GCM`, atinge paridade bilíngue integral (`29` guias EN + `29` guias PT-BR com capturas localizadas) e adiciona a esteira automatizada de publicação OCI GHCR e pacotes de release (`.github/workflows/release.yml`).
+Consolida a unificação **CI/CD-First do Plugin SDK v1** (`ADR-119 Emenda E-20`, aposentando a Camada 0 Backstage com redução líquida superior a `4.160` LOC), embarca `3` plugins nativos Camada 1 zero-daemon em `priv/bundled-plugins/*.tgz` (`100% disabled` no Dia 0 com `pin_to_menu: false` e nova permissão fechada `runs:artifacts:read` + OBO), endurece todas as conexões HTTPS outbound com verificação estrita `:verify_peer` + SNI + wildcard SAN e suítes S2S pós-quânticas no Salus IAM `v1.2.0`, cifra `webhook_secret` em repouso no cofre `AES-256-GCM`, atinge paridade bilíngue integral (`30` guias EN + `30` guias PT-BR com capturas localizadas, incluindo o novo guia passo a passo `07-acoplamento-salus-iam-pqc.md`) e adiciona a esteira automatizada de publicação OCI GHCR e pacotes de release (`.github/workflows/release.yml`).
 
 ### Breaking Changes
 
@@ -21,10 +19,10 @@ Primeira **release estável oficial (`v0.9.0`)** do Wally West. Consolida a unif
 - **Nova Permissão Fechada `runs:artifacts:read` e Proteção da Sidebar Principal (`pin_to_menu: false`)**:
   - `runs:artifacts:read` adicionada ao schema `wally-plugin.v1.schema.json`, `WallyWest.PluginManifest`, `PluginSts` e `PluginPlug` para `GET /api/v1/jobs/:id/artifacts` e `GET /api/v1/jobs/:id/artifacts/:filename`, respeitando ACL por pipeline e exigindo `X-Wally-On-Behalf-Of` válido em chamadas `plugin_key`.
   - Campo booleano `pin_to_menu` (`false` por padrão na instalação e habilitação, configurável no modal de consentimento e via `--pin-to-menu` / `--no-pin-to-menu` na CLI), impedindo que páginas de plugins poluam a barra lateral principal de CI/CD sem opt-in explícito do administrador e permitindo reconfigurar permissões/escopo de plugins habilitados sem revogar a `api_key` ativa.
-- **Formatos S2S Pós-Quânticos, Esteira Automatizada de Release GHCR e Coerência Bilíngue Integral (`29` guias EN + `29` guias PT-BR)**:
-  - Encaminhamento de `requested_token_type` e detecção das suítes pós-quânticas `Ed25519+ML-DSA-65`, RFC 10073 `MLDSA65-Ed25519-SHA512` e `ML-DSA-65` pura na integração com o Salus IAM `v1.2.0`.
+- **Formatos S2S Pós-Quânticos, Esteira Automatizada de Release GHCR e Coerência Bilíngue Integral (`30` guias EN + `30` guias PT-BR)**:
+  - Encaminhamento de `requested_token_type` e detecção das suítes pós-quânticas `Ed25519+ML-DSA-65`, RFC 10073 `MLDSA65-Ed25519-SHA512` e `ML-DSA-65` pura na integração com o Salus IAM `v1.2.0`, documentados passo a passo no novo guia dedicado `07-acoplamento-salus-iam-pqc.md` (`#/docs/acoplamento-salus-iam-pqc`).
   - Esteira `.github/workflows/release.yml` disparada por tags semver `v*`, validando a imagem multi-stage em execução (`/health` e `/ready`), publicando `ghcr.io/eriktonon/wally-west:<semver>` + `:latest` e anexando o bundle standalone Linux x86_64, a CLI `wally`, os `3` pacotes `.tgz` nativos e `SHA256SUMS` na release.
-  - `33` capturas de tela dedicadas em inglês (`docs/img/en-*.png`) e saneamento completo de texto, placeholders e diagramas nos `29` guias em inglês e `29` guias em português.
+  - `33` capturas de tela dedicadas em inglês (`docs/img/en-*.png`) e saneamento completo de texto, placeholders e diagramas nos `30` guias em inglês e `30` guias em português.
 
 ### Segurança
 

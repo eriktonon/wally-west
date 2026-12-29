@@ -1,9 +1,9 @@
 ---
 title: "MCP Server and Secure LLM Control Plane"
 slug: "servidor-mcp-controle-llms"
-sidebar_position: 7
+sidebar_position: 8
 category: "integracoes-e-cofre"
-order: 7
+order: 8
 related_route: "#/mcp"
 version: "0.9.0"
 ---

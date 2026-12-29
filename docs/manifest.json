@@ -466,11 +466,29 @@
       ]
     },
     {
+      "slug": "acoplamento-salus-iam-pqc",
+      "title": "Acoplando o Salus IAM Auth Pós-Quântico Passo a Passo",
+      "summary": "Provisionamento do Salus IAM Auth (salus-cli ou curl), escolha de issuer_url por topologia, cofre AES-256-GCM ou .env, 6 sondas healthy, matriz RBAC/SoD, 4 formatos S2S PQC e TLS L4 vs. L7.",
+      "category": "integracoes-e-cofre",
+      "order": 7,
+      "file": "04-integracoes-e-cofre/07-acoplamento-salus-iam-pqc.md",
+      "reading_minutes": 12,
+      "related_route": "#/auth",
+      "related_label": "Abrir Manager IAM",
+      "tags": [
+        "salus-iam",
+        "pqc",
+        "ml-dsa-65",
+        "rbac",
+        "sod"
+      ]
+    },
+    {
       "slug": "servidor-mcp-controle-llms",
       "title": "Servidor MCP e Control Plane Seguro para LLMs",
       "summary": "Estação #/mcp (POST /api/v1/mcp, GET/PUT /api/v1/mcp/config e wally mcp), governança WALLY_MCP_MODE (read_only, author_only, full), matriz das 14 tools com Gate SoD, 4 resources wally://* e snippets para Claude Code, Cursor, VS Code e Antigravity.",
       "category": "integracoes-e-cofre",
-      "order": 7,
+      "order": 8,
       "file": "04-integracoes-e-cofre/08-servidor-mcp-controle-llms.md",
       "reading_minutes": 8,
       "related_route": "#/mcp",
@@ -488,7 +506,7 @@
       "title": "SDK de Plugins em Camadas (Acoplamento de Código)",
       "summary": "SDK de Plugins CI/CD-First 100% desabilitado no Dia 0 (#/plugins: Catálogo & Instalados e Desenvolver), Camada 1 zero-daemon (3 plugins nativos .tgz) + Camada 2 (/api/v1/x/<id>/*, STS Ed25519 + JWKS, wally_plg_ + OBO, 7 permissões e pin_to_menu: false).",
       "category": "integracoes-e-cofre",
-      "order": 8,
+      "order": 9,
       "file": "04-integracoes-e-cofre/09-sdk-plugins-acoplamento-codigo.md",
       "reading_minutes": 10,
       "related_route": "#/plugins",
