@@ -49,7 +49,7 @@ Do not treat items in this table as active features in `v0.9.0`:
 | External Redis queue (`WALLY_QUEUE`, `WALLY_REDIS_URL`) | 🚧 Planned (`v1.0.0+`) | `GET /health` reports `"redis": false`; the `v0.9.0` runtime runs 100% on Zero-SQL `ETS` + `DETS`. |
 | Legacy `WALLY_ALLOW_PRIVATE_SCM` variable | ❌ Retired | Mentioned in early drafts and ignored by the runtime; private SCM instances on RFC1918 subnets or internal DNS are already allowed by the anti-SSRF check (while loopback and cloud IMDS stay blocked). |
 | Step-by-step screenshot walkthroughs for Azure DevOps and Bitbucket | 🚧 Documentation | Both connectors, auto-routed webhooks, and `push`, Pull Request (`FORK_MR_BLOCKED`), and `tag` classifiers are implemented and tested; their guides provide API/UI steps without a dedicated screenshot sequence. |
-| Full English translation of `docs/ARCHITECTURE.md` and `CHANGELOG.md` | 🚧 Documentation | All 29 `#/docs` portal guides and `README.md` have full bilingual parity (`pt-BR` and `en`); the `docs/ARCHITECTURE.md` deep dive and `CHANGELOG.md` remain in Portuguese (while `CONTRIBUTING.md` and `SECURITY.md` are in English). |
+| Full English translation of `docs/ARCHITECTURE.md` and `CHANGELOG.md` | 🚧 Documentation | All 30 `#/docs` portal guides and `README.md` have full bilingual parity (`pt-BR` and `en`); the `docs/ARCHITECTURE.md` deep dive and `CHANGELOG.md` remain in Portuguese (while `CONTRIBUTING.md` and `SECURITY.md` are in English). |
 
 ## Key Operational Notes
 

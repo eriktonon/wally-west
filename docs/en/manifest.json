@@ -347,11 +347,23 @@
       "tags": ["secrets", "redaction", "env", "appsec"]
     },
     {
+      "slug": "acoplamento-salus-iam-pqc",
+      "title": "Coupling Post-Quantum Salus IAM Auth Step by Step",
+      "summary": "Provision Salus IAM Auth (salus-cli or curl), pick the topology-aware issuer_url, couple via the AES-256-GCM vault or .env, verify all 6 healthy probes, enforce RBAC/SoD, mint 4 PQC S2S formats, and configure L4 vs. L7 TLS.",
+      "category": "integracoes-e-cofre",
+      "order": 7,
+      "file": "04-integracoes-e-cofre/07-acoplamento-salus-iam-pqc.md",
+      "reading_minutes": 12,
+      "related_route": "#/auth",
+      "related_label": "Open IAM Manager",
+      "tags": ["salus-iam", "pqc", "ml-dsa-65", "rbac", "sod"]
+    },
+    {
       "slug": "servidor-mcp-controle-llms",
       "title": "MCP Server and Secure LLM Control Plane",
       "summary": "Configure the #/mcp station (POST /api/v1/mcp, GET/PUT /api/v1/mcp/config and wally mcp), WALLY_MCP_MODE rings (read_only, author_only, full), the 14-tool matrix with SoD gates, 4 wally://* resources, and snippets for Claude Code, Cursor, VS Code, and Antigravity.",
       "category": "integracoes-e-cofre",
-      "order": 7,
+      "order": 8,
       "file": "04-integracoes-e-cofre/08-servidor-mcp-controle-llms.md",
       "reading_minutes": 8,
       "related_route": "#/mcp",
@@ -363,7 +375,7 @@
       "title": "Layered Plugin SDK (Code-Level Coupling)",
       "summary": "CI/CD-First Plugin SDK 100% disabled on Day 0 (#/plugins: Catalog & Installed and Develop), Layer 1 zero-daemon (3 bundled .tgz plugins) + Layer 2 (/api/v1/x/<id>/*, Ed25519 STS + JWKS, wally_plg_ + OBO, 7 permissions, and pin_to_menu: false).",
       "category": "integracoes-e-cofre",
-      "order": 8,
+      "order": 9,
       "file": "04-integracoes-e-cofre/09-sdk-plugins-acoplamento-codigo.md",
       "reading_minutes": 10,
       "related_route": "#/plugins",

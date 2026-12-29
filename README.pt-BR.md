@@ -319,7 +319,7 @@ Ambientes que exigem criptografia resistente a computadores quânticos contam co
 
 - Sessões humanas BFF via **Phantom Cookie** (`wally_salus_sid`, `HttpOnly`, indexado em cache ETS curto apenas por `SHA-256(sid)`), suporte a MFA TOTP e validação local de JWKS `EdDSA` (`Ed25519`).
 - Autenticação machine-to-machine com **tokens S2S híbridos pós-quânticos de 4 partes (`Ed25519 + ML-DSA-65`)** validados em modo fail-closed contra `/oauth2/introspect`, além de emissão `client_credentials` e RFC 8693 `token-exchange` em `/api/v1/auth/token`.
-- **Segregação de Funções (`SoD`) em gates manuais:** steps com `"approval": {"roles": ["wally:runs:approve"], "forbid_trigger_author": true, "timeout_minutes": 60}` garantem criptograficamente que o autor do disparo ou commit não possa aprovar o próprio deploy em produção (`author != approver`, inclusive propagando `triggered_by` imutável através de cadeias `on.pipeline`).
+- **Segregação de Funções (`SoD`) em gates manuais:** steps com `"approval": {"roles": ["wally:runs:approve"], "forbid_trigger_author": true, "timeout_minutes": 60}` garantem criptograficamente que o autor do disparo ou commit não possa aprovar o próprio deploy em produção (`author != approver`, inclusive propagando `triggered_by` imutável através de cadeias `on.pipeline`). Veja o [Guia 07: Acoplando o Salus IAM Auth Pós-Quântico Passo a Passo](docs/04-integracoes-e-cofre/07-acoplamento-salus-iam-pqc.md) para o roteiro completo do zero à produção.
 
 ## Pipeline-as-Code Multi-Forge (`.wally.json`, JSONC, Auto-Sync Outbound, Monorepos e Webhooks)
 
@@ -539,10 +539,10 @@ Todas as respostas incluem cabeçalhos defensivos, diagnósticos estruturados `{
 | `GET/POST` | `/api/v1/jobs*` | `:read` / `:runs_operate` + ACL | Listagem enxuta, log incremental `?offset=`, artefatos SHA-256, `/cancel`, `/retry` e deliberação `/approve` ou `/reject` com SoD. |
 | `GET/POST/PATCH/DELETE` | `/api/v1/runners*` e `/leases/*` | `:vault_manage` / `RunnerBearerAuth` | Gestão da frota, auto-enrollment `/enroll`, `/deregister`, `/heartbeat`, long-poll `/claim` (`lease_epoch`) e streaming `64 KiB` de artefatos. |
 | `GET/PUT/DELETE/POST` | `/api/v1/integrations*`, `/secrets*`, `/notifications*` | `:vault_manage` / `:pipelines_write` | Conectores SCM write-only, verificação `/:provider/test`, catálogos GitLab (`/gitlab/projects`, `/gitlab/blob`) e GitHub (`/github/repos`, `/github/file`), segredos `env`/`file`/`ssh_key` e alertas outbound. |
-| `GET` | `/api/v1/docs` e `/api/v1/docs/:slug` | `:read` | Catálogo estruturado das 5 trilhas / 29 guias Markdown auditados por `File.lstat`. Use `?lang=en` para o catálogo em inglês. |
+| `GET` | `/api/v1/docs` e `/api/v1/docs/:slug` | `:read` | Catálogo estruturado das 5 trilhas / 30 guias Markdown auditados por `File.lstat`. Use `?lang=en` para o catálogo em inglês. |
 | `POST` | `/api/v1/webhooks/:provider` | Segredo SCM | Ingestão fail-closed de eventos `push`, `merge_request` e `tag` (direcionado via `?pipeline_id=` ou auto-roteado entre repositórios da org/grupo pelo payload + `on.paths`). |
 
-## Portal Integrado `#/docs` (29 Guias Técnicos)
+## Portal Integrado `#/docs` (30 Guias Técnicos)
 
 Na console web ativa, a rota `#/docs` entrega uma estação de documentação em três colunas (navegação categorizada, leitura Markdown com renderizador nativo Mermaid SVG e sumário dinâmico). Os guias em português ficam em `docs/` e [docs/manifest.json](docs/manifest.json). Os guias em inglês ficam em `docs/en/` e [docs/en/manifest.json](docs/en/manifest.json). A console serve inglês com `?lang=en`. Tema, idioma e busca ficam no Manager (`#/auth`).
 
@@ -553,7 +553,7 @@ Na console web ativa, a rota `#/docs` entrega uma estação de documentação em
 | **1. Visão Geral** | [Introdução e Arquitetura](docs/01-visao-geral/introducao-e-arquitetura.md) · [Arquitetura BEAM/OTP 27 e Manifestos Kubernetes (`ARCHITECTURE.md`)](docs/ARCHITECTURE.md) |
 | **2. Operação e Deploy** | [Docker Compose e Variáveis](docs/02-operacao-e-deploy/instalacao-docker-compose-e-variaveis.md) · [Topologias Operacionais, Kubernetes e Systemd](docs/02-operacao-e-deploy/topologias-oneall-sem-salus-runners-e-kubernetes.md) · [Frota de Runners Remotos e `runs_on`](docs/04-operacao-e-producao/frota-runners-remotos-e-runs-on.md) · [Armazenamento em Camadas e Consultor de Escala](docs/02-operacao-e-deploy/armazenamento-em-camadas-historico-e-escala.md) · [Backup, restore, upgrade e rotação](docs/02-operacao-e-deploy/backup-restore-upgrade-e-rotacao.md) · [Roadmap, limites e features](docs/02-operacao-e-deploy/roadmap-limites-e-features.md) |
 | **3. Guia de Steps e DAG** | [01. Pipeline e Step Shell/OCI](docs/03-guia-de-steps-e-dag/01-criando-pipeline-e-step-shell.md) · [02. Checkout SCM](docs/03-guia-de-steps-e-dag/02-step-checkout-scm.md) · [03. Dependências e `if`](docs/03-guia-de-steps-e-dag/03-dependencias-condicoes-if-e-continue.md) · [04. Gate Manual](docs/03-guia-de-steps-e-dag/04-gate-aprovacao-manual.md) · [05. Artefatos `paths`](docs/03-guia-de-steps-e-dag/05-artefatos-entre-steps.md) · [06. Timeout PGID e Logs Forenses](docs/03-guia-de-steps-e-dag/06-timeout-cancelamento-retry-e-logs.md) · [07. `.wally.json`, Catálogos GitLab/GitHub e Webhooks](docs/03-guia-de-steps-e-dag/07-pipeline-as-code-catalogo-webhook.md) · [08. Templates `uses`](docs/03-guia-de-steps-e-dag/08-templates-de-step-uses.md) · [09. Upstream `on.pipeline`](docs/03-guia-de-steps-e-dag/09-disparo-por-pipeline-upstream.md) · [10. Services OCI](docs/03-guia-de-steps-e-dag/10-services-de-step.md) · [11. Retenção e S3](docs/03-guia-de-steps-e-dag/11-retencao-por-pipeline-e-s3.md) · [12. ACL por Pipeline](docs/03-guia-de-steps-e-dag/12-acl-por-pipeline.md) · [13. Marketplace e Step Actions Tipados](docs/03-guia-de-steps-e-dag/13-marketplace-e-step-actions.md) |
-| **4. Integrações e Cofre** | [01. Cofre AES-256-GCM e Notificações](docs/04-integracoes-e-cofre/01-visao-geral-cofre-aes-256-gcm.md) · [02. GitLab](docs/04-integracoes-e-cofre/02-conector-gitlab.md) · [03. GitHub](docs/04-integracoes-e-cofre/03-conector-github.md) · [04. Azure DevOps](docs/04-integracoes-e-cofre/04-conector-azure-devops.md) · [05. Bitbucket](docs/04-integracoes-e-cofre/05-conector-bitbucket.md) · [06. Segredos de Step](docs/04-integracoes-e-cofre/06-segredos-de-step.md) · [07. Servidor MCP e Control Plane para LLMs](docs/04-integracoes-e-cofre/08-servidor-mcp-controle-llms.md) · [08. SDK de Plugins em Camadas](docs/04-integracoes-e-cofre/09-sdk-plugins-acoplamento-codigo.md) |
+| **4. Integrações e Cofre** | [01. Cofre AES-256-GCM e Notificações](docs/04-integracoes-e-cofre/01-visao-geral-cofre-aes-256-gcm.md) · [02. GitLab](docs/04-integracoes-e-cofre/02-conector-gitlab.md) · [03. GitHub](docs/04-integracoes-e-cofre/03-conector-github.md) · [04. Azure DevOps](docs/04-integracoes-e-cofre/04-conector-azure-devops.md) · [05. Bitbucket](docs/04-integracoes-e-cofre/05-conector-bitbucket.md) · [06. Segredos de Step](docs/04-integracoes-e-cofre/06-segredos-de-step.md) · [07. Acoplamento Salus IAM PQC](docs/04-integracoes-e-cofre/07-acoplamento-salus-iam-pqc.md) · [08. Servidor MCP e Control Plane para LLMs](docs/04-integracoes-e-cofre/08-servidor-mcp-controle-llms.md) · [09. SDK de Plugins em Camadas](docs/04-integracoes-e-cofre/09-sdk-plugins-acoplamento-codigo.md) |
 | **5. Referência de API e Segurança** | [Contrato HTTP `/api/v1`, OpenAPI 3.1, Métricas e Segurança](docs/05-referencia-api-e-seguranca/contrato-http-api-v1-e-telemetria.md) |
 
 ## Estrutura do Projeto
@@ -570,11 +570,11 @@ Na console web ativa, a rota `#/docs` entrega uma estação de documentação em
 │   └── systemd/wally-west.service # Unidade systemd endurecida para bare-metal/LXC (User=wally, UMask=0077)
 ├── docs/
 │   ├── ARCHITECTURE.md          # Arquitetura BEAM/OTP 27, topologias WALLY_ROLE, Armazenamento em Camadas e Kubernetes
-│   ├── manifest.json            # Índice estruturado v0.9.0 das 5 trilhas e 29 guias do portal #/docs
+│   ├── manifest.json            # Índice estruturado v0.9.0 das 5 trilhas e 30 guias do portal #/docs
 │   ├── en/                      # Guias em inglês e docs/en/manifest.json
 │   ├── img/                     # Capturas reais .png/.webp servidas sob /docs/img/:file
 │   ├── adr/ADR-001-stack-elixir-otp.md
-│   └── 01..05-*/                # 29 guias operacionais e de referência
+│   └── 01..05-*/                # 30 guias operacionais e de referência
 ├── frontend/                    # Console Flash Elixir zero-build (ES modules, CSS WCAG AA/AAA, fontes WOFF2 locais)
 ├── k8s/                         # Manifestos Kubernetes aplicáveis (00-namespace..05-runner-hpa, PodSecurity: restricted)
 ├── lib/
@@ -625,7 +625,7 @@ for f in frontend/app.js frontend/ui/*.js frontend/sdk/*.js; do node --check "$f
 | Marketplace Offline-First de Pipelines (`EKS`, `AKS`, `Node.js`, `Rust`, `Go` e `SecOps CVE & SBOM Gate` em 1 clique no Studio `Modelos & Actions`, REST e CLI) | ✅ Implementado | `v0.6.0` |
 | Control Plane MCP Governado de 14 Tools (`#/mcp`, `GET/PUT /api/v1/mcp/config`, 3 anéis `WALLY_MCP_MODE`, 4 resources `wally://*` e tools operacionais com Segregação de Funções) | ✅ Implementado | `v0.7.0` |
 | SDK de Plugins em Camadas (`WallyWest.PluginHost`, Camada 1 `sandbox="allow-scripts"` + `MessageChannel`, gateway Camada 2 `/api/v1/x/<id>/*` com STS Ed25519 + JWKS, `wally_plg_` + OBO, exemplo `cost-explorer` 4/4 pontos e hardening RBAC fail-closed) | ✅ Implementado | `v0.8.0` |
-| Unificação CI/CD-First do Plugin SDK v1 (aposentadoria da Camada 0, 100% desabilitado no Dia 0 com `pin_to_menu: false`, 3 plugins nativos Camada 1 zero-daemon `.tgz`, `runs:artifacts:read` + OBO), TLS estrito `:verify_peer` + suítes S2S PQC, `webhook_secret` cifrado em repouso `AES-256-GCM`, `29+29` guias bilíngues e pipeline automatizada GHCR OCI & artefatos de release | ✅ Implementado | `v0.9.0` |
+| Unificação CI/CD-First do Plugin SDK v1 (aposentadoria da Camada 0, 100% desabilitado no Dia 0 com `pin_to_menu: false`, 3 plugins nativos Camada 1 zero-daemon `.tgz`, `runs:artifacts:read` + OBO), TLS estrito `:verify_peer` + suítes S2S PQC, `webhook_secret` cifrado em repouso `AES-256-GCM`, `30+30` guias bilíngues e pipeline automatizada GHCR OCI & artefatos de release | ✅ Implementado | `v0.9.0` |
 | Distribuição OCI de Pacotes de Plugins, Assinatura Ed25519 de Pacotes e Permissão `plugin:storage` | 🚧 Pendente | `v1.0.0+` |
 | Federação de Catálogos Remotos do Marketplace (`wally-marketplace.json` Git `Contents: Read-only` + blueprints Terraform/OpenTofu, Helm e Database Migration Gate) | 🚧 Pendente | `v1.0.0+` |
 | MCP Streaming SSE, Simulação Dry-Run de DAG & Sugestão Automática de Correção em PRs | 🚧 Pendente | `v1.0.0+` |

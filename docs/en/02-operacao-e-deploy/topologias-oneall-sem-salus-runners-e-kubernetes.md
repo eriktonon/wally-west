@@ -135,6 +135,9 @@ curl -fsS -H "Authorization: Bearer ${ADMIN_TOKEN}" \
 
 Wally West does not require Salus IAM. The `WallyWest.Auth.Provider` module supports three progressive access-control profiles without Salus.
 
+> [!NOTE]
+> Whenever you want to enable native post-quantum federation (`ML-DSA-65`, Phantom Cookie `wally_salus_sid` browser sessions, `/api/v1/auth/users` directory management, and multi-user Segregation of Duties), follow the dedicated guide [Coupling Post-Quantum Salus IAM Auth Step by Step](#/docs/acoplamento-salus-iam-pqc).
+
 ### Scenario 2A: Local Lab on LAN or Loopback Without a Token
 
 On local development benches on an isolated private network, leave `WALLY_ADMIN_TOKEN` and `WALLY_SALUS_ISSUER_URL` empty in `.env`:

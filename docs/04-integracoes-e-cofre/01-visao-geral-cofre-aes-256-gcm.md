@@ -49,6 +49,9 @@ Na estação `#/integracoes` ou nas rotas `/api/v1/integrations/iam`, você pode
 
 A resolução segue ordem determinística: o registro salvo no cofre (`source: "ui"`) vence qualquer variável de ambiente; ao executar `DELETE /api/v1/integrations/iam`, o motor retorna para `WALLY_SALUS_ISSUER_URL` (`source: "env"`), se presente, ou para `LocalBearer` (`source: "none"`). Em todos os cenários, `WALLY_ADMIN_TOKEN` permanece válido como credencial *break-glass* local caso o servidor Salus ou OIDC saia do ar.
 
+> [!TIP]
+> Precisa subir e acoplar o **Salus IAM Auth Pós-Quântico** do zero (provisionamento de tenant, app S2S, validação das 6 sondas `healthy`, RBAC/SoD, emissão dos 4 formatos S2S `ML-DSA-65` e TLS L4 vs. L7)? Siga o tutorial dedicado [Acoplando o Salus IAM Auth Pós-Quântico Passo a Passo](#/docs/acoplamento-salus-iam-pqc).
+
 ![Painel de Provedor de Identidade Plugável e Console Web Ativável](/docs/img/iam-plugavel-sem-salus-e-headless.png "Estação #/integracoes exibindo seleção de IAM Plugável (Token Local / LAN, Salus IAM PQC, OIDC / JWKS) e controle runtime da Console Web")
 
 ### Operando Totalmente `Sem o Salus` (`Token Local / LAN`)

@@ -319,7 +319,7 @@ Deployments requiring post-quantum cryptography and strict enterprise identity g
 
 - Browser BFF authentication using `HttpOnly` **Phantom Cookies** (`wally_salus_sid` cached in ETS solely by `SHA-256(sid)`), TOTP MFA prompts, and local `EdDSA` (`Ed25519`) JWKS verification.
 - Service-to-service authentication supporting **4-part hybrid post-quantum tokens (`Ed25519 + ML-DSA-65`)** verified fail-closed against `/oauth2/introspect`, alongside `client_credentials` and RFC 8693 `token-exchange` issuance at `/api/v1/auth/token`.
-- **Segregation of Duties (`SoD`) on manual gates:** steps declaring `"approval": {"roles": ["wally:runs:approve"], "forbid_trigger_author": true, "timeout_minutes": 60}` enforce `author != approver` so the commit or trigger initiator cannot self-approve production deployments (preserving immutable `triggered_by` provenance across `on.pipeline` upstream chains).
+- **Segregation of Duties (`SoD`) on manual gates:** steps declaring `"approval": {"roles": ["wally:runs:approve"], "forbid_trigger_author": true, "timeout_minutes": 60}` enforce `author != approver` so the commit or trigger initiator cannot self-approve production deployments (preserving immutable `triggered_by` provenance across `on.pipeline` upstream chains). See [Guide 07: Coupling Post-Quantum Salus IAM Auth Step by Step](docs/en/04-integracoes-e-cofre/07-acoplamento-salus-iam-pqc.md) for the complete zero-to-production setup.
 
 ## Multi-Forge Pipeline-as-Code (`.wally.json`, JSONC, Outbound Auto-Sync, Monorepos & Webhooks)
 
@@ -539,10 +539,10 @@ All responses attach defensive security headers, return structured `{"error": "<
 | `GET/POST` | `/api/v1/jobs*` | `:read` / `:runs_operate` + ACL | Lightweight job listings, `?offset=` log slices, SHA-256 artifacts, `/cancel`, `/retry`, and SoD `/approve` or `/reject` gates. |
 | `GET/POST/PATCH/DELETE` | `/api/v1/runners*` and `/leases/*` | `:vault_manage` / `RunnerBearerAuth` | Fleet management, elastic `/enroll`, `/deregister`, `/heartbeat`, long-poll `/claim` (`lease_epoch`), and `64 KiB` artifact streaming. |
 | `GET/PUT/DELETE/POST` | `/api/v1/integrations*`, `/secrets*`, `/notifications*` | `:vault_manage` / `:pipelines_write` | Write-only SCM connectors, `/:provider/test`, GitLab (`/gitlab/projects`, `/gitlab/blob`) & GitHub (`/github/repos`, `/github/file`) catalogs, `env`/`file`/`ssh_key` secrets, and outbound webhooks. |
-| `GET` | `/api/v1/docs` and `/api/v1/docs/:slug` | `:read` | Structured catalog of the 5 tracks / 29 Markdown guides verified via `File.lstat`. Add `?lang=en` for the English catalog. |
+| `GET` | `/api/v1/docs` and `/api/v1/docs/:slug` | `:read` | Structured catalog of the 5 tracks / 30 Markdown guides verified via `File.lstat`. Add `?lang=en` for the English catalog. |
 | `POST` | `/api/v1/webhooks/:provider` | SCM Secret | Fail-closed webhook ingestion for `push`, `merge_request`, and `tag` events (targeted via `?pipeline_id=` or auto-routed across org/group repos by payload + `on.paths`). |
 
-## Built-in `#/docs` Portal (29 Guides)
+## Built-in `#/docs` Portal (30 Guides)
 
 In standalone UI mode, `#/docs` renders an embedded three-column documentation station (categorized sidebar, Markdown reader with native CSP-safe Mermaid SVG rendering, and dynamic table of contents). Portuguese guides live in `docs/` and [docs/manifest.json](docs/manifest.json). English guides live in `docs/en/` and [docs/en/manifest.json](docs/en/manifest.json). The console serves English with `?lang=en`. Theme, language and search are on Manager (`#/auth`).
 
@@ -553,7 +553,7 @@ In standalone UI mode, `#/docs` renders an embedded three-column documentation s
 | **1. Overview & Architecture** | [Introduction & Architecture](docs/en/01-visao-geral/introducao-e-arquitetura.md) · [BEAM/OTP 27 Deep Dive & Kubernetes Manifests (`ARCHITECTURE.md`, Portuguese)](docs/ARCHITECTURE.md) |
 | **2. Operations & Deployment** | [Docker Compose & Variables](docs/en/02-operacao-e-deploy/instalacao-docker-compose-e-variaveis.md) · [Operational Topologies, Kubernetes & Systemd](docs/en/02-operacao-e-deploy/topologias-oneall-sem-salus-runners-e-kubernetes.md) · [Remote Runner Fleet & `runs_on`](docs/en/04-operacao-e-producao/frota-runners-remotos-e-runs-on.md) · [Tiered Storage & Scale Advisor](docs/en/02-operacao-e-deploy/armazenamento-em-camadas-historico-e-escala.md) · [Backup, restore, upgrade and rotation](docs/en/02-operacao-e-deploy/backup-restore-upgrade-e-rotacao.md) · [Roadmap, limits and features](docs/en/02-operacao-e-deploy/roadmap-limites-e-features.md) |
 | **3. Steps & DAG Guide** | [01. Shell & OCI Steps](docs/en/03-guia-de-steps-e-dag/01-criando-pipeline-e-step-shell.md) · [02. SCM Checkout](docs/en/03-guia-de-steps-e-dag/02-step-checkout-scm.md) · [03. DAG Dependencies & `if`](docs/en/03-guia-de-steps-e-dag/03-dependencias-condicoes-if-e-continue.md) · [04. Manual Approval Gates](docs/en/03-guia-de-steps-e-dag/04-gate-aprovacao-manual.md) · [05. Step Artifacts `paths`](docs/en/03-guia-de-steps-e-dag/05-artefatos-entre-steps.md) · [06. PGID Timeout & Forensic Logs](docs/en/03-guia-de-steps-e-dag/06-timeout-cancelamento-retry-e-logs.md) · [07. `.wally.json`, GitLab/GitHub Catalogs & Webhooks](docs/en/03-guia-de-steps-e-dag/07-pipeline-as-code-catalogo-webhook.md) · [08. Step Templates `uses`](docs/en/03-guia-de-steps-e-dag/08-templates-de-step-uses.md) · [09. Upstream `on.pipeline`](docs/en/03-guia-de-steps-e-dag/09-disparo-por-pipeline-upstream.md) · [10. Ephemeral OCI Services](docs/en/03-guia-de-steps-e-dag/10-services-de-step.md) · [11. Per-Pipeline Retention & S3](docs/en/03-guia-de-steps-e-dag/11-retencao-por-pipeline-e-s3.md) · [12. Per-Pipeline ACL](docs/en/03-guia-de-steps-e-dag/12-acl-por-pipeline.md) · [13. Pipeline Marketplace & Typed Step Actions](docs/en/03-guia-de-steps-e-dag/13-marketplace-e-step-actions.md) |
-| **4. SCM Integrations & Vault** | [01. AES-256-GCM Vault & Notifications](docs/en/04-integracoes-e-cofre/01-visao-geral-cofre-aes-256-gcm.md) · [02. GitLab](docs/en/04-integracoes-e-cofre/02-conector-gitlab.md) · [03. GitHub](docs/en/04-integracoes-e-cofre/03-conector-github.md) · [04. Azure DevOps](docs/en/04-integracoes-e-cofre/04-conector-azure-devops.md) · [05. Bitbucket](docs/en/04-integracoes-e-cofre/05-conector-bitbucket.md) · [06. Step Secrets & Redaction](docs/en/04-integracoes-e-cofre/06-segredos-de-step.md) · [07. MCP Server & LLM Control Plane](docs/en/04-integracoes-e-cofre/08-servidor-mcp-controle-llms.md) · [08. Layered Plugin SDK (Code-Level Coupling)](docs/en/04-integracoes-e-cofre/09-sdk-plugins-acoplamento-codigo.md) |
+| **4. SCM Integrations & Vault** | [01. AES-256-GCM Vault & Notifications](docs/en/04-integracoes-e-cofre/01-visao-geral-cofre-aes-256-gcm.md) · [02. GitLab](docs/en/04-integracoes-e-cofre/02-conector-gitlab.md) · [03. GitHub](docs/en/04-integracoes-e-cofre/03-conector-github.md) · [04. Azure DevOps](docs/en/04-integracoes-e-cofre/04-conector-azure-devops.md) · [05. Bitbucket](docs/en/04-integracoes-e-cofre/05-conector-bitbucket.md) · [06. Step Secrets & Redaction](docs/en/04-integracoes-e-cofre/06-segredos-de-step.md) · [07. Salus IAM PQC Coupling](docs/en/04-integracoes-e-cofre/07-acoplamento-salus-iam-pqc.md) · [08. MCP Server & LLM Control Plane](docs/en/04-integracoes-e-cofre/08-servidor-mcp-controle-llms.md) · [09. Layered Plugin SDK (Code-Level Coupling)](docs/en/04-integracoes-e-cofre/09-sdk-plugins-acoplamento-codigo.md) |
 | **5. API & Security Reference** | [HTTP `/api/v1` Contract, OpenAPI 3.1, Telemetry & Threat Model](docs/en/05-referencia-api-e-seguranca/contrato-http-api-v1-e-telemetria.md) |
 
 ## Project Structure
@@ -570,11 +570,11 @@ In standalone UI mode, `#/docs` renders an embedded three-column documentation s
 │   └── systemd/wally-west.service # Hardened bare-metal / LXC systemd unit (User=wally, UMask=0077, CapBnd=0xe1)
 ├── docs/
 │   ├── ARCHITECTURE.md          # BEAM/OTP 27 architecture, WALLY_ROLE topologies, Tiered Storage & K8s reference
-│   ├── manifest.json            # Structured v0.9.0 catalog of the 5 tracks and 29 #/docs guides
+│   ├── manifest.json            # Structured v0.9.0 catalog of the 5 tracks and 30 #/docs guides
 │   ├── en/                      # English guides and docs/en/manifest.json
 │   ├── img/                     # Real .png/.webp UI captures served under /docs/img/:file
 │   ├── adr/ADR-001-stack-elixir-otp.md
-│   └── 01..05-*/                # 29 operational and reference Markdown guides
+│   └── 01..05-*/                # 30 operational and reference Markdown guides
 ├── frontend/                    # Zero-build Flash Elixir SPA (ES modules, WCAG AA/AAA CSS, local WOFF2 fonts)
 ├── k8s/                         # Applicable Kubernetes manifests (00-namespace..05-runner-hpa, PodSecurity: restricted)
 ├── lib/
@@ -625,7 +625,7 @@ for f in frontend/app.js frontend/ui/*.js frontend/sdk/*.js; do node --check "$f
 | Offline-First Pipeline Marketplace (`EKS`, `AKS`, `Node.js`, `Rust`, `Go`, `SecOps CVE & SBOM Gate` in 1-click Studio `Templates & Actions`, REST, and CLI) | ✅ Implemented | `v0.6.0` |
 | Governed 14-Tool MCP Control Plane (`#/mcp`, `GET/PUT /api/v1/mcp/config`, 3 `WALLY_MCP_MODE` security rings, 4 `wally://*` resources, and Segregation-of-Duties operational tools) | ✅ Implemented | `v0.7.0` |
 | Layered Plugin SDK (`WallyWest.PluginHost`, Layer 1 `sandbox="allow-scripts"` + `MessageChannel`, Layer 2 `/api/v1/x/<id>/*` gateway with Ed25519 STS + JWKS, `wally_plg_` + OBO, `cost-explorer` 4/4 extension points, and fail-closed RBAC hardening) | ✅ Implemented | `v0.8.0` |
-| CI/CD-First Plugin SDK v1 Unification (Layer 0 retired, 100% disabled on Day 0 with `pin_to_menu: false`, 3 bundled Layer 1 zero-daemon `.tgz` plugins, `runs:artifacts:read` + OBO), strict `:verify_peer` TLS + PQC S2S suites, `AES-256-GCM` encrypted `webhook_secret`, `29+29` bilingual guides, and automated GHCR OCI & release assets workflow | ✅ Implemented | `v0.9.0` |
+| CI/CD-First Plugin SDK v1 Unification (Layer 0 retired, 100% disabled on Day 0 with `pin_to_menu: false`, 3 bundled Layer 1 zero-daemon `.tgz` plugins, `runs:artifacts:read` + OBO), strict `:verify_peer` TLS + PQC S2S suites, `AES-256-GCM` encrypted `webhook_secret`, `30+30` bilingual guides, and automated GHCR OCI & release assets workflow | ✅ Implemented | `v0.9.0` |
 | OCI Plugin Package Distribution, Ed25519 Package Signing & `plugin:storage` KV Permission | 🚧 Planned | `v1.0.0+` |
 | Remote Marketplace Catalog Federation (`wally-marketplace.json` Git sync `Contents: Read-only` + Terraform/OpenTofu, Helm, and DB Migration Gate blueprints) | 🚧 Planned | `v1.0.0+` |
 | MCP SSE Streaming, DAG Dry-Run Simulation & Automated PR Fix Suggestions | 🚧 Planned | `v1.0.0+` |
