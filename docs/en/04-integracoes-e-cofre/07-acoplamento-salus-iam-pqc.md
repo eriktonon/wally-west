@@ -9,7 +9,7 @@ version: "0.9.0"
 
 # Coupling Post-Quantum Salus IAM Auth Step by Step
 
-Wally West runs 100% standalone by default (`Local Token / LAN` or generic `OIDC / JWKS` via `WallyWest.Auth.Provider`) with zero external database or identity server dependency. When your platform requires post-quantum cryptography (NIST FIPS 203/204), server-side Phantom sessions, centralized multi-user directory management, and cryptographic Segregation of Duties (`SoD`), `WallyWest.Auth.Salus` couples natively with **[Salus IAM Auth](https://github.com/eriktonon/salus-iam-auth)** (`v1.2.0+`) using zero external Hex packages.
+Wally West runs 100% standalone by default (`Local Token / LAN` or generic `OIDC / JWKS` via `WallyWest.Auth.Provider`) with zero external database or identity server dependency. When your platform requires post-quantum cryptography (NIST FIPS 203/204), server-side Phantom sessions, centralized multi-user directory management, and cryptographic Segregation of Duties (`SoD`), `WallyWest.Auth.Salus` couples natively with **[Salus IAM Auth](https://github.com/eriktonon/salus-iam-auth)** (`v1.2.1+`) using zero external Hex packages.
 
 This runbook walks through the complete setup from an empty directory to a verified 6-probe connection, human RBAC/SoD gate enforcement, post-quantum service-to-service (`S2S`) token issuance across all four formats, and production HTTPS behind Layer 4 or Layer 7 load balancers.
 

@@ -9,7 +9,7 @@ version: "0.9.0"
 
 # Acoplando o Salus IAM Auth Pós-Quântico Passo a Passo
 
-O Wally West opera 100% autônomo por padrão (`Token Local / LAN` ou `OIDC / JWKS` genérico via `WallyWest.Auth.Provider`), sem exigir banco de dados externo nem servidor de identidade obrigatório. Quando a plataforma demanda criptografia pós-quântica (NIST FIPS 203/204), sessões humanas Phantom server-side, diretório multiusuário centralizado e Segregação de Funções (`SoD`) verificável, o adaptador `WallyWest.Auth.Salus` acopla-se nativamente ao **[Salus IAM Auth](https://github.com/eriktonon/salus-iam-auth)** (`v1.2.0+`) sem adicionar nenhuma dependência Hex externa.
+O Wally West opera 100% autônomo por padrão (`Token Local / LAN` ou `OIDC / JWKS` genérico via `WallyWest.Auth.Provider`), sem exigir banco de dados externo nem servidor de identidade obrigatório. Quando a plataforma demanda criptografia pós-quântica (NIST FIPS 203/204), sessões humanas Phantom server-side, diretório multiusuário centralizado e Segregação de Funções (`SoD`) verificável, o adaptador `WallyWest.Auth.Salus` acopla-se nativamente ao **[Salus IAM Auth](https://github.com/eriktonon/salus-iam-auth)** (`v1.2.1+`) sem adicionar nenhuma dependência Hex externa.
 
 Este guia conduz a implantação de ponta a ponta: subida e provisionamento do Salus IAM Auth a partir de um diretório limpo, escolha da `issuer_url` conforme a topologia de rede, validação das 6 sondas de conectividade, teste prático de RBAC fail-closed com gate `SoD`, emissão dos 4 formatos de tokens S2S pós-quânticos e operação HTTPS em produção atrás de balanceadores L4 ou L7.
 
