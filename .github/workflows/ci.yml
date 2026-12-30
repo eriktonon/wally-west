@@ -6,6 +6,8 @@ on:
     tags: ["v*"]
   pull_request:
     branches: [main]
+  schedule:
+    - cron: "0 6 * * 1"
   workflow_dispatch:
 
 permissions:
@@ -16,8 +18,10 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  ELIXIR_IMAGE: hexpm/elixir:1.18.4-erlang-27.3.4-alpine-3.21.3
+  ELIXIR_IMAGE: hexpm/elixir:1.18.6-erlang-27.3.4.21-alpine-3.25.1
   NODE_IMAGE: node:22-alpine
+  OSV_SCANNER_IMAGE: ghcr.io/google/osv-scanner:v2.8.1
+  TRIVY_IMAGE: aquasec/trivy:0.77.0
   HEX_HTTP_CONCURRENCY: "4"
   HEX_HTTP_TIMEOUT: "120"
 
@@ -56,6 +60,7 @@ jobs:
             -v "${GITHUB_WORKSPACE}:/src:ro" \
             -w /tmp/work \
             "${ELIXIR_IMAGE}" sh -ceu '
+              apk upgrade --no-cache
               apk add --no-cache build-base git su-exec nodejs bash curl jq
               id -u wally-step >/dev/null 2>&1 || adduser -D -H -s /bin/sh wally-step
               cp -a /src/. .
@@ -97,3 +102,67 @@ jobs:
                 IO.puts("DOCS_AND_IMAGES_INTEGRITY_OK articles=#{length(md_files)} en=#{length(en_files)}")
               '\''
             '
+
+  cve-audit:
+    name: CVE Gate (Lockfiles & Runtime OCI Images)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Audit dependency lockfiles for CVEs (OSV-Scanner & Trivy)
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}/mix.lock:/workspace/mix.lock:ro" \
+            -v "${GITHUB_WORKSPACE}/examples/plugins/cost-explorer/backend/Cargo.lock:/workspace/Cargo.lock:ro" \
+            "${OSV_SCANNER_IMAGE}" scan source \
+            -L /workspace/mix.lock \
+            -L /workspace/Cargo.lock
+
+          mkdir -p "${RUNNER_TEMP}/trivy-cache"
+          docker run --rm \
+            -v "${RUNNER_TEMP}/trivy-cache:/root/.cache/" \
+            -v "${GITHUB_WORKSPACE}/mix.lock:/workspace/wally/mix.lock:ro" \
+            -v "${GITHUB_WORKSPACE}/examples/plugins/cost-explorer/backend/Cargo.lock:/workspace/cost-explorer/Cargo.lock:ro" \
+            "${TRIVY_IMAGE}" fs \
+            --scanners vuln \
+            --severity CRITICAL,HIGH,MEDIUM \
+            --ignore-unfixed \
+            --exit-code 1 \
+            /workspace
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build production OCI runtime images
+        run: |
+          set -euo pipefail
+          docker build -t wally-west:ci .
+          docker build -t wally-cost-explorer:ci examples/plugins/cost-explorer
+
+      - name: Scan built OCI images for fixable CRITICAL/HIGH CVEs (Trivy)
+        run: |
+          set -euo pipefail
+          {
+            echo "## Wally West — CVE Security Audit Summary"
+            echo ""
+            echo "| Target | Scanner | Fail-Closed Gate | Result |"
+            echo "| :--- | :--- | :--- | :--- |"
+            echo "| \`mix.lock\` & \`cost-explorer/backend/Cargo.lock\` | OSV-Scanner \`v2.8.1\` + Trivy \`0.77.0\` | \`CRITICAL,HIGH,MEDIUM\` | PASS |"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+          for img in "wally-west:ci" "wally-cost-explorer:ci"; do
+            echo "=== Scanning ${img} ==="
+            docker run --rm \
+              -v "${RUNNER_TEMP}/trivy-cache:/root/.cache/" \
+              -v /var/run/docker.sock:/var/run/docker.sock \
+              "${TRIVY_IMAGE}" image \
+              --scanners vuln \
+              --severity CRITICAL,HIGH \
+              --ignore-unfixed \
+              --exit-code 1 \
+              "${img}"
+            echo "| \`${img}\` | Trivy \`0.77.0\` | \`CRITICAL,HIGH\` (\`--ignore-unfixed\`) | PASS |" >> "${GITHUB_STEP_SUMMARY}"
+          done

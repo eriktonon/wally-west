@@ -95,6 +95,20 @@ jobs:
             -t "${ARCH_IMAGE}" \
             .
 
+      - name: Audit native ${{ matrix.platform }} OCI image for fixable CRITICAL/HIGH CVEs
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/trivy-cache"
+          docker run --rm \
+            -v "${RUNNER_TEMP}/trivy-cache:/root/.cache/" \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy:0.77.0 image \
+            --scanners vuln \
+            --severity CRITICAL,HIGH \
+            --ignore-unfixed \
+            --exit-code 1 \
+            "${ARCH_IMAGE}"
+
       - name: Smoke-test native ${{ matrix.platform }} container (/health, /ready & Day-0 disabled plugins)
         run: |
           set -euo pipefail

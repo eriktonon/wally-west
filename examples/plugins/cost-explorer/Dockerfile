@@ -1,16 +1,19 @@
 # syntax=docker/dockerfile:1.7
 
-FROM rust:1.88-slim AS builder
+FROM rust:1.100.1-slim-bookworm AS builder
 
 WORKDIR /app
 COPY backend/Cargo.toml ./Cargo.toml
+COPY backend/Cargo.lock ./Cargo.lock
 COPY backend/src ./src
 
-RUN cargo build --release --locked 2>/dev/null || cargo build --release
+RUN cargo build --release --locked
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-20261218-slim AS runtime
 
-RUN apt-get update \
+RUN export DEBIAN_FRONTEND=noninteractive \
+    && apt-get update \
+    && apt-get dist-upgrade -y \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --create-home --shell /usr/sbin/nologin costexplorer
