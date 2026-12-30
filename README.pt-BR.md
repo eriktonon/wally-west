@@ -29,14 +29,15 @@ awk -v mk="$MASTER_KEY" -v at="$ADMIN_TOKEN" '
 ' .env > .env.tmp && mv .env.tmp .env
 chmod 600 .env
 
-docker compose up -d --build
+# Baixa a imagem multi-arch pré-compilada do GHCR (use --build para compilar localmente)
+docker compose up -d
 ```
 
 Se precisar rodar steps em containers (`"image": "alpine:3.21"`) dentro do Compose sem expor o `docker.sock` do host, use o perfil sidecar mTLS `oci-dind`:
 
 ```bash
 WALLY_DOCKER_HOST=tcp://wally-dind:2376 WALLY_DOCKER_TLS_VERIFY=1 \
-  docker compose --profile oci-dind up -d --build
+  docker compose --profile oci-dind up -d
 ```
 
 ### 2. Checar saúde e disparar uma pipeline

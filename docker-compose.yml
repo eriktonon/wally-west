@@ -1,7 +1,7 @@
 services:
   wally-west:
     build: .
-    image: wally-west:local
+    image: ${WALLY_IMAGE:-ghcr.io/eriktonon/wally-west:0.9.0}
     container_name: ${WALLY_CONTAINER_NAME:-wally-west-standalone}
     init: true
     ports:
@@ -154,7 +154,7 @@ services:
   wally-worker-a:
     profiles: ["dedicated-fleet"]
     build: .
-    image: wally-west:local
+    image: ${WALLY_IMAGE:-ghcr.io/eriktonon/wally-west:0.9.0}
     hostname: worker-node-a
     init: true
     depends_on:
@@ -193,7 +193,7 @@ services:
   wally-worker-b:
     profiles: ["dedicated-fleet"]
     build: .
-    image: wally-west:local
+    image: ${WALLY_IMAGE:-ghcr.io/eriktonon/wally-west:0.9.0}
     hostname: worker-node-b
     init: true
     depends_on:
@@ -232,7 +232,7 @@ services:
   wally-worker-pool:
     profiles: ["scale-pool"]
     build: .
-    image: wally-west:local
+    image: ${WALLY_IMAGE:-ghcr.io/eriktonon/wally-west:0.9.0}
     init: true
     depends_on:
       wally-west:

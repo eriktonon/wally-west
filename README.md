@@ -29,14 +29,15 @@ awk -v mk="$MASTER_KEY" -v at="$ADMIN_TOKEN" '
 ' .env > .env.tmp && mv .env.tmp .env
 chmod 600 .env
 
-docker compose up -d --build
+# Pulls the pre-built multi-arch GHCR image (pass --build to compile locally)
+docker compose up -d
 ```
 
 If your pipelines run container steps (`"image": "alpine:3.21"`) and you do not want to mount the host `docker.sock`, boot with the mTLS `oci-dind` sidecar profile instead:
 
 ```bash
 WALLY_DOCKER_HOST=tcp://wally-dind:2376 WALLY_DOCKER_TLS_VERIFY=1 \
-  docker compose --profile oci-dind up -d --build
+  docker compose --profile oci-dind up -d
 ```
 
 ### 2. Check health and run a pipeline
