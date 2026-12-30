@@ -1,16 +1,27 @@
 **Idioma:** Português (Brasil) | [English](README.md)
 
-# Wally West (`v0.9.0`)
+# Wally West: Orquestrador Self-Hosted de CI/CD e Pipelines em DAG (`v0.9.0`)
 
-O Wally West é um orquestrador self-hosted de CI/CD e pipelines em DAG escrito em Elixir 1.18 e Erlang/OTP 27 (`Bandit` + `Plug`), sob licença Apache-2.0. Ele não exige PostgreSQL nem Redis: o estado operacional roda em memória (`ETS`) persistido em arquivos `DETS` (`0600`), com compressão opcional `.log.gz` para históricos longos.
+[![CI](https://github.com/eriktonon/wally-west/actions/workflows/ci.yml/badge.svg)](https://github.com/eriktonon/wally-west/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/eriktonon/wally-west)](https://github.com/eriktonon/wally-west/releases/latest)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Portal](https://img.shields.io/badge/site-wallywest.eriktonon.com-4B275F)](https://wallywest.eriktonon.com)
 
-Steps locais iniciam em menos de `70 ms` usando um binário C11 de isolamento de usuário (`wally-step-helper`), ou dentro de containers Podman/Docker quando o step define `image`. A mesma release OTP sobe tanto em servidor único (`WALLY_ROLE=all`) quanto separada em `controller` e workers stateless `runner` via HTTP Pull.
+O Wally West é um orquestrador self-hosted leve de CI/CD e pipelines em DAG escrito em Elixir 1.18 e Erlang/OTP 27 (`Bandit` + `Plug`), sob licença Apache-2.0. Ele não exige PostgreSQL nem Redis: o estado operacional roda em memória (`ETS`) persistido em arquivos `DETS` (`0600`), com compressão opcional `.log.gz` para históricos longos.
+
+Steps locais iniciam em menos de `70 ms` usando um binário C11 de isolamento de usuário (`wally-step-helper`), ou dentro de containers Podman/Docker quando o step define `image`. A mesma release OTP sobe tanto em servidor único (`WALLY_ROLE=all`) quanto separada em `controller` e workers stateless `runner` via HTTP Pull, trazendo servidor **Model Context Protocol (MCP)** nativo de 14 tools (`stdio` e Streamable HTTP) e acoplamento opcional pós-quântico com o [Salus IAM Auth](https://github.com/eriktonon/salus-iam-auth).
+
+| Orquestrador | Banco / Broker Externo | Partida Fria de Step Local | Servidor MCP Nativo | SDK de Plugins UI Isolado | Quando Outra Ferramenta Atende Melhor |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Wally West (`v0.9.0`)** | Nenhum (`ETS` + `DETS`, `0` SQL) | `< 70 ms` (queda de UID em `C11`) | 14 tools (`read_only` / `author_only` / `full`) | Pacotes `.tgz` em iframe + proxy STS Ed25519 (desligado no Dia 0) | Clusters multi-controller ativo-ativo sobre banco SQL |
+| **Jenkins** | Arquivos XML (`JVM`) | Segundos (overhead de agente JVM) | Plugins externos da comunidade | Plugins clássicos na JVM/Groovy | Shared libraries legadas em Groovy e ecossistema antigo |
+| **Drone / Woodpecker CI** | SQLite / PostgreSQL | Subida de container por step | Não embutido | Extensões externas | Esteiras 100% containerizadas em que todo step exige Docker |
 
 ![Execução DAG real e visualizador de logs forenses](docs/img/execucoes-dag-e-logs-forenses.png)
 
 ## Início Rápido (Docker Compose em 60 Segundos)
 
-Você precisa de Docker Engine `24.0+` com Compose `v2` e `openssl` (`curl` e `jq` facilitam os testes). A imagem Alpine `3.21` já traz `bash` / `git` / `ssh` / `node` 22 / `npm` / `jq` / `docker` CLI / `wally`.
+Você precisa de Docker Engine `24.0+` com Compose `v2` e `openssl` (`curl` e `jq` facilitam os testes). A imagem Alpine `3.25` (`0` CVEs) já traz `bash` / `git` / `ssh` / `node` / `npm` / `jq` / `docker` CLI / `wally`.
 
 ### 1. Gerar segredos e subir o serviço
 

@@ -1,0 +1,19 @@
+name: Feature Request
+description: Propose a capability for the DAG scheduler, SCM connectors, MCP server, or Plugin SDK
+title: "[Feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Operational Problem or Use Case
+      description: What CI/CD or SRE workflow is currently blocked or awkward without this capability?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Design & Boundary Fit
+      description: Should this live in core OTP scheduler/API, a typed Step Action, an MCP tool, or a Layered Plugin SDK package?
+    validations:
+      required: true

@@ -1,0 +1,27 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-07-09/server.schema.json",
+  "name": "io.github.eriktonon/wally-west",
+  "description": "14-tool CI/CD & DAG pipeline MCP server (stdio + Streamable HTTP) with read_only, author_only, and full governance rings.",
+  "status": "active",
+  "repository": {
+    "url": "https://github.com/eriktonon/wally-west",
+    "source": "github"
+  },
+  "version_detail": {
+    "version": "0.9.0"
+  },
+  "remotes": [
+    {
+      "transport_type": "streamable-http",
+      "url": "http://127.0.0.1:8390/api/v1/mcp",
+      "headers": [
+        {
+          "name": "Authorization",
+          "description": "Bearer token (WALLY_ADMIN_TOKEN or Salus IAM / OIDC token)",
+          "is_required": true,
+          "is_secret": true
+        }
+      ]
+    }
+  ]
+}

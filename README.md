@@ -1,16 +1,27 @@
 **Language:** English | [Português (Brasil)](README.pt-BR.md)
 
-# Wally West (`v0.9.0`)
+# Wally West: Self-Hosted Elixir/OTP CI/CD & DAG Pipeline Runner (`v0.9.0`)
 
-Wally West is a self-hosted CI/CD and DAG pipeline runner built on Elixir 1.18 and Erlang/OTP 27 (`Bandit` + `Plug`), licensed under Apache-2.0. No PostgreSQL or Redis server is required. Pipeline state lives in memory (`ETS`) backed by `0600` `DETS` files on disk, with optional `.log.gz` offloading for larger histories.
+[![CI](https://github.com/eriktonon/wally-west/actions/workflows/ci.yml/badge.svg)](https://github.com/eriktonon/wally-west/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/eriktonon/wally-west)](https://github.com/eriktonon/wally-west/releases/latest)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Portal](https://img.shields.io/badge/website-wallywest.eriktonon.com-4B275F)](https://wallywest.eriktonon.com)
 
-Local steps start in under `70 ms` through a small C11 privilege-drop binary (`wally-step-helper`), or inside rootless Podman/Docker containers when `image` is set. One OTP release covers single-node installs (`WALLY_ROLE=all`) as well as split `controller` and stateless HTTP-pull `runner` fleets.
+Wally West is a lightweight self-hosted CI/CD and DAG workflow runner built on Elixir 1.18 and Erlang/OTP 27 (`Bandit` + `Plug`), licensed under Apache-2.0. No PostgreSQL or Redis server is required: pipeline state runs in memory (`ETS`) backed by `0600` `DETS` files on disk, with optional `.log.gz` offloading for long histories.
+
+Local steps start in under `70 ms` through a small C11 privilege-drop binary (`wally-step-helper`), or inside rootless Podman/Docker containers when `image` is set. One OTP release covers single-node installs (`WALLY_ROLE=all`) as well as split `controller` and stateless HTTP-pull `runner` fleets, with an embedded 14-tool **Model Context Protocol (MCP)** server (`stdio` and Streamable HTTP) and optional post-quantum IAM coupling via [Salus IAM Auth](https://github.com/eriktonon/salus-iam-auth).
+
+| Engine | External DB / Broker | Local Step Cold Start | Native MCP Server | Sandboxed UI Plugin SDK | Where Another Tool Fits Better |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Wally West (`v0.9.0`)** | None (`ETS` + `DETS`, `0` SQL) | `< 70 ms` (`C11` UID drop) | 14 tools (`read_only` / `author_only` / `full`) | Bundled `.tgz` iframes + Ed25519 STS proxy (off on Day 0) | Multi-controller active-active SQL clusters |
+| **Jenkins** | File XML (`JVM`) | Seconds (JVM agent overhead) | External community plugins | Legacy JVM/Groovy UI plugins | Legacy Groovy shared libraries and 1,800+ older plugins |
+| **Drone / Woodpecker CI** | SQLite / PostgreSQL | Container cold pull/start | None built-in | External extensions | Pure container-only pipelines where every step runs in Docker |
 
 ![Live DAG Execution Graph and Forensic Log Viewer](docs/img/en-execucoes-dag-e-logs-forenses.png)
 
 ## Quickstart (Docker Compose in 60 Seconds)
 
-You need Docker Engine `24.0+` with Compose `v2` plus `openssl` (`curl` and `jq` help for testing). The Alpine `3.21` runtime image already bundles `bash` / `git` / `ssh` / `node` 22 / `npm` / `jq` / `docker` CLI / `wally`.
+You need Docker Engine `24.0+` with Compose `v2` plus `openssl` (`curl` and `jq` help for testing). The Alpine `3.25` runtime image (`0` CVEs) already bundles `bash` / `git` / `ssh` / `node` / `npm` / `jq` / `docker` CLI / `wally`.
 
 ### 1. Generate secrets and boot the node
 
