@@ -1,10 +1,10 @@
 # syntax=docker/dockerfile:1
 # ==============================================================================
-# Stage 1 — Builder (Elixir 1.18.4 / Erlang OTP 27.3.4 / Alpine 3.21.3)
+# Stage 1 — Builder (Elixir 1.18.6 / Erlang OTP 27.3.4.21 / Alpine 3.25.1)
 # ==============================================================================
-FROM hexpm/elixir:1.18.4-erlang-27.3.4-alpine-3.21.3 AS builder
+FROM hexpm/elixir:1.18.6-erlang-27.3.4.21-alpine-3.25.1 AS builder
 
-RUN apk add --no-cache build-base git && mkdir -p /out
+RUN apk upgrade --no-cache && apk add --no-cache build-base git && mkdir -p /out
 
 WORKDIR /build
 
@@ -32,9 +32,9 @@ COPY docs priv/static/docs
 RUN mix compile --warnings-as-errors && mix release --path /out/release
 
 # ==============================================================================
-# Stage 2 — Runtime Minimo Nao-Root (Alpine 3.21.3)
+# Stage 2 — Runtime Minimo Nao-Root (Alpine 3.25.1)
 # ==============================================================================
-FROM alpine:3.21.3 AS runtime
+FROM alpine:3.25.1 AS runtime
 
 LABEL org.opencontainers.image.title="wally-west" \
       org.opencontainers.image.description="Self-hosted single-node DAG pipeline runner" \
@@ -42,7 +42,8 @@ LABEL org.opencontainers.image.title="wally-west" \
       org.opencontainers.image.version="0.9.0" \
       org.opencontainers.image.licenses="Apache-2.0"
 
-RUN apk add --no-cache \
+RUN apk upgrade --no-cache \
+    && apk add --no-cache \
       libstdc++ \
       libgcc \
       ncurses-libs \

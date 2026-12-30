@@ -1,7 +1,8 @@
-# GitLab CI/CD Soberano — Qualidade (Lint, C, JS, CLI & ExUnit) + Deploy de Producao.
+# GitLab CI/CD Soberano — Qualidade (Lint, C, JS, CLI & ExUnit), Gate de CVEs + Deploy de Producao.
 
 stages:
   - test
+  - security
   - deploy
 
 workflow:
@@ -19,19 +20,21 @@ lint-and-test:
   stage: test
   interruptible: true
   image:
-    name: hexpm/elixir:1.18.4-erlang-27.3.4-alpine-3.21.3
+    name: hexpm/elixir:1.18.6-erlang-27.3.4.21-alpine-3.25.1
     pull_policy: [if-not-present, always]
   variables:
     MIX_ENV: test
     HEX_HTTP_CONCURRENCY: "4"
     HEX_HTTP_TIMEOUT: "120"
   script:
+    - apk upgrade --no-cache
     - apk add --no-cache build-base git su-exec nodejs bash curl jq
     - id -u wally-step >/dev/null 2>&1 || adduser -D -H -s /bin/sh wally-step
     - bash -n bin/wally
     - bash -n scripts/deploy_production.sh
+    - bash -n examples/plugins/cost-explorer/package.sh
     - |
-      for f in frontend/app.js frontend/ui/*.js frontend/sdk/*.js; do
+      for f in frontend/app.js frontend/ui/*.js frontend/sdk/*.js examples/plugins/cost-explorer/frontend/index.js; do
         node --check "$f"
       done
     - gcc -std=c11 -O2 -Wall -Wextra -Werror c_src/wally_step_helper.c -o /tmp/wally-step-helper
@@ -42,12 +45,23 @@ lint-and-test:
     - mix sobelow --config
     - mix test --warnings-as-errors
 
+security:cve-audit:
+  stage: security
+  interruptible: true
+  image:
+    name: aquasec/trivy:0.77.0
+    entrypoint: [""]
+    pull_policy: [if-not-present, always]
+  script:
+    - trivy fs --scanners vuln --severity CRITICAL,HIGH,MEDIUM --ignore-unfixed --exit-code 1 mix.lock examples/plugins/cost-explorer/backend/Cargo.lock
+
 deploy:production:
   stage: deploy
   needs:
     - job: lint-and-test
+    - job: security:cve-audit
   image:
-    name: hexpm/elixir:1.18.4-erlang-27.3.4-debian-bookworm-20250520-slim
+    name: hexpm/elixir:1.18.6-erlang-27.3.4.21-debian-bookworm-20261218-slim
     pull_policy: [if-not-present, always]
   variables:
     MIX_ENV: prod
