@@ -53,7 +53,8 @@ security:cve-audit:
     entrypoint: [""]
     pull_policy: [if-not-present, always]
   script:
-    - trivy fs --scanners vuln --severity CRITICAL,HIGH,MEDIUM --ignore-unfixed --exit-code 1 mix.lock examples/plugins/cost-explorer/backend/Cargo.lock
+    - trivy fs --scanners vuln --severity CRITICAL,HIGH,MEDIUM --ignore-unfixed --exit-code 1 mix.lock
+    - trivy fs --scanners vuln --severity CRITICAL,HIGH,MEDIUM --ignore-unfixed --exit-code 1 examples/plugins/cost-explorer/backend/Cargo.lock
 
 deploy:production:
   stage: deploy
