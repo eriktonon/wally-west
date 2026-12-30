@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing semver tag to build, publish to GHCR, and attach assets to (e.g. v0.9.0)"
+        description: "Existing semver tag to build multi-arch, publish to GHCR, and attach assets to (e.g. v0.9.0)"
         required: true
         type: string
 
@@ -23,10 +23,22 @@ env:
   BUILDX_NO_DEFAULT_ATTESTATIONS: "1"
 
 jobs:
-  publish-release:
-    name: Build OCI Image, Push GHCR & Upload Release Assets
-    runs-on: ubuntu-latest
+  build-arch:
+    name: Build & Smoke-Test (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            platform: linux/amd64
+            arch_tag: amd64
+            bundle_arch: x86_64
+          - runner: ubuntu-24.04-arm
+            platform: linux/arm64
+            arch_tag: arm64
+            bundle_arch: arm64
     steps:
       - name: Checkout release tag
         uses: actions/checkout@v4
@@ -57,50 +69,36 @@ jobs:
             exit 1
           fi
 
-          IS_PRERELEASE="false"
-          case "${VERSION}" in
-            *-*) IS_PRERELEASE="true" ;;
-          esac
-
           OWNER_LC="$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
           IMAGE_REPO="ghcr.io/${OWNER_LC}/wally-west"
-          MINOR_SERIES="$(printf '%s' "${VERSION}" | cut -d. -f1-2)"
 
           {
             echo "TAG_NAME=${TAG_NAME}"
             echo "VERSION=${VERSION}"
-            echo "IS_PRERELEASE=${IS_PRERELEASE}"
             echo "IMAGE_REPO=${IMAGE_REPO}"
-            echo "MINOR_SERIES=${MINOR_SERIES}"
+            echo "ARCH_IMAGE=${IMAGE_REPO}:${VERSION}-${{ matrix.arch_tag }}"
           } >> "${GITHUB_ENV}"
 
-      - name: Build production multi-stage OCI image
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build native ${{ matrix.platform }} OCI image
         run: |
           set -euo pipefail
-          TAG_ARGS=(
-            -t "${IMAGE_REPO}:${VERSION}"
-            -t "${IMAGE_REPO}:v${VERSION}"
-          )
-          if [ "${IS_PRERELEASE}" = "false" ]; then
-            TAG_ARGS+=(
-              -t "${IMAGE_REPO}:${MINOR_SERIES}"
-              -t "${IMAGE_REPO}:latest"
-            )
-          fi
-
           docker buildx build \
             --load \
+            --platform "${{ matrix.platform }}" \
             --provenance=false \
             --sbom=false \
             --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
             --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
-            "${TAG_ARGS[@]}" \
+            -t "${ARCH_IMAGE}" \
             .
 
-      - name: Smoke-test production OCI container (/health, /ready & Day-0 disabled plugins)
+      - name: Smoke-test native ${{ matrix.platform }} container (/health, /ready & Day-0 disabled plugins)
         run: |
           set -euo pipefail
-          docker run --rm --entrypoint /bin/sh "${IMAGE_REPO}:${VERSION}" -ceu "
+          docker run --rm --entrypoint /bin/sh "${ARCH_IMAGE}" -ceu "
             count=\$(ls -1 /app/lib/wally_west-${VERSION}/priv/bundled-plugins/*.tgz | wc -l | tr -d ' ')
             test \"\${count}\" = '3'
             test -x /usr/local/bin/wally
@@ -119,7 +117,7 @@ jobs:
             -p 127.0.0.1:18390:8390 \
             -e WALLY_MASTER_KEY="${SMOKE_KEY}" \
             -e WALLY_ADMIN_TOKEN="${SMOKE_TOKEN}" \
-            "${IMAGE_REPO}:${VERSION}"
+            "${ARCH_IMAGE}"
 
           curl --retry 20 --retry-delay 1 --retry-all-errors -fsS \
             http://127.0.0.1:18390/ready \
@@ -139,19 +137,19 @@ jobs:
           trap - EXIT
           docker rm -f wally-release-smoke >/dev/null
 
-      - name: Package standalone Linux x86_64 bundle, CLI, bundled plugins & SHA256SUMS
+      - name: Stage standalone Linux ${{ matrix.bundle_arch }} bundle & assets
         run: |
           set -euo pipefail
           rm -rf dist/assets
           mkdir -p dist/assets
-          STAGE_NAME="wally-west-${VERSION}-linux-x86_64-musl"
+          STAGE_NAME="wally-west-${VERSION}-linux-${{ matrix.bundle_arch }}-musl"
           HOST_UID="$(id -u)"
           HOST_GID="$(id -g)"
 
           docker run --rm --user 0:0 --entrypoint /bin/sh \
             -v "${GITHUB_WORKSPACE}:/src:ro" \
             -v "${GITHUB_WORKSPACE}/dist/assets:/assets" \
-            "${IMAGE_REPO}:${VERSION}" -ceu "
+            "${ARCH_IMAGE}" -ceu "
               mkdir -p '/tmp/${STAGE_NAME}/release' '/tmp/${STAGE_NAME}/bin'
               cp -a /app/. '/tmp/${STAGE_NAME}/release/'
               install -m 0755 /usr/local/bin/wally-step-helper '/tmp/${STAGE_NAME}/bin/wally-step-helper'
@@ -162,24 +160,108 @@ jobs:
               chown '${HOST_UID}:${HOST_GID}' '/assets/${STAGE_NAME}.tar.gz'
             "
 
-          install -m 0755 bin/wally "dist/assets/wally-${VERSION}"
-          cp priv/bundled-plugins/*.tgz dist/assets/
+          if [ "${{ matrix.arch_tag }}" = "amd64" ]; then
+            install -m 0755 bin/wally "dist/assets/wally-${VERSION}"
+            cp priv/bundled-plugins/*.tgz dist/assets/
+          fi
+          ls -lh dist/assets
 
-          (
-            cd dist/assets
-            sha256sum \
-              "${STAGE_NAME}.tar.gz" \
-              "wally-${VERSION}" \
-              *.tgz > SHA256SUMS
-            sha256sum -c SHA256SUMS
-            ls -lh
+      - name: Upload staged ${{ matrix.arch_tag }} artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: wally-assets-${{ matrix.arch_tag }}
+          path: dist/assets/*
+          if-no-files-found: error
+
+      - name: Push per-arch OCI image to GHCR
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "${GITHUB_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          docker push "${ARCH_IMAGE}"
+
+  publish-release:
+    name: Publish Multi-Arch GHCR Manifest & Release Assets
+    needs: build-arch
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Compute release coordinates
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG_NAME="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          VERSION="${TAG_NAME#v}"
+          IS_PRERELEASE="false"
+          case "${VERSION}" in
+            *-*) IS_PRERELEASE="true" ;;
+          esac
+          OWNER_LC="$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          IMAGE_REPO="ghcr.io/${OWNER_LC}/wally-west"
+          MINOR_SERIES="$(printf '%s' "${VERSION}" | cut -d. -f1-2)"
+          {
+            echo "TAG_NAME=${TAG_NAME}"
+            echo "VERSION=${VERSION}"
+            echo "IS_PRERELEASE=${IS_PRERELEASE}"
+            echo "IMAGE_REPO=${IMAGE_REPO}"
+            echo "MINOR_SERIES=${MINOR_SERIES}"
+          } >> "${GITHUB_ENV}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Create & push multi-arch OCI manifest lists (linux/amd64 + linux/arm64)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "${GITHUB_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          TAG_ARGS=(
+            -t "${IMAGE_REPO}:${VERSION}"
+            -t "${IMAGE_REPO}:v${VERSION}"
           )
+          if [ "${IS_PRERELEASE}" = "false" ]; then
+            TAG_ARGS+=(
+              -t "${IMAGE_REPO}:${MINOR_SERIES}"
+              -t "${IMAGE_REPO}:latest"
+            )
+          fi
+          docker buildx imagetools create \
+            "${TAG_ARGS[@]}" \
+            "${IMAGE_REPO}:${VERSION}-amd64" \
+            "${IMAGE_REPO}:${VERSION}-arm64"
 
-      - name: Attach release assets to GitHub Release
+          INSPECT_OUT="$(docker buildx imagetools inspect "${IMAGE_REPO}:${VERSION}")"
+          printf '%s\n' "${INSPECT_OUT}"
+          printf '%s\n' "${INSPECT_OUT}" | grep -q 'linux/amd64'
+          printf '%s\n' "${INSPECT_OUT}" | grep -q 'linux/arm64'
+
+      - name: Download all architecture artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: wally-assets-*
+          path: dist/assets
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS and attach to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          (
+            cd dist/assets
+            rm -f SHA256SUMS
+            ls -1 | sort | xargs sha256sum > SHA256SUMS
+            sha256sum -c SHA256SUMS
+            ls -lh
+          )
           if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
             gh release upload "${TAG_NAME}" dist/assets/* --clobber
           else
@@ -190,17 +272,4 @@ jobs:
               CREATE_ARGS+=(--latest)
             fi
             gh release create "${TAG_NAME}" dist/assets/* "${CREATE_ARGS[@]}"
-          fi
-
-      - name: Push OCI image tags to GitHub Container Registry (GHCR)
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          printf '%s\n' "${GITHUB_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
-          docker push "${IMAGE_REPO}:${VERSION}"
-          docker push "${IMAGE_REPO}:v${VERSION}"
-          if [ "${IS_PRERELEASE}" = "false" ]; then
-            docker push "${IMAGE_REPO}:${MINOR_SERIES}"
-            docker push "${IMAGE_REPO}:latest"
           fi
