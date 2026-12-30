@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Private Security Vulnerability Report
+    url: https://github.com/eriktonon/wally-west/security/advisories/new
+    about: Report security vulnerabilities privately under coordinated disclosure (never open a public issue for CVEs).
+  - name: Architecture Q&A and Community Discussions
+    url: https://github.com/eriktonon/wally-west/discussions
+    about: Ask questions about DAG pipelines, remote runners, MCP setup, Plugin SDK v1, or Salus IAM integration.

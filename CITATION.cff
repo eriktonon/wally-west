@@ -1,0 +1,31 @@
+cff-version: 1.2.0
+title: "Wally West: Self-Hosted Elixir/OTP CI/CD & DAG Pipeline Runner"
+message: "If you use Wally West in engineering benchmarks, platform research, or documentation, please cite it using this metadata."
+type: software
+authors:
+  - family-names: Tonon
+    given-names: Erik
+    alias: eriktonon
+repository-code: "https://github.com/eriktonon/wally-west"
+url: "https://wallywest.eriktonon.com"
+license: Apache-2.0
+version: "0.9.0"
+date-released: "2026-12-29"
+abstract: >-
+  Self-hosted CI/CD and directed acyclic graph (DAG) pipeline runner built on
+  Elixir 1.18 and Erlang/OTP 27 without external PostgreSQL or Redis
+  dependencies. Features sub-70ms local C11 privilege-drop step isolation,
+  rootless Podman/Docker container steps, stateless HTTP-pull remote runners,
+  pluggable OIDC and post-quantum Salus IAM coupling, a 14-tool Model Context
+  Protocol (MCP) server, and a sandboxed Layered Plugin SDK.
+keywords:
+  - ci-cd
+  - continuous-integration
+  - continuous-deployment
+  - dag
+  - elixir
+  - erlang-otp
+  - model-context-protocol
+  - mcp
+  - self-hosted
+  - platform-engineering
