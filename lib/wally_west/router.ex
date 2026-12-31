@@ -884,8 +884,40 @@ defmodule WallyWest.Router do
 
   get "/api/v1/jobs/:id/artifacts/:filename" do
     with_permission(conn, :read, fn ctx ->
-      with_readable_job(conn, ctx, id, fn _job ->
-        send_job_artifact(conn, id, filename)
+      with_readable_job(conn, ctx, id, fn job ->
+        conn = fetch_query_params(conn)
+
+        if conn.query_params["redirect"] == "presign" do
+          case WallyWest.Artifacts.presign_upstream_download(
+                 job.trigger_id,
+                 job.step_key,
+                 filename
+               ) do
+            {:ok, %{"direct_s3" => true, "download_url" => url} = meta}
+            when is_binary(url) and url != "" ->
+              conn =
+                conn
+                |> put_security_headers()
+                |> put_resp_header("cache-control", "no-store")
+                |> put_resp_header("location", url)
+
+              conn =
+                case meta["sha256"] do
+                  sha when is_binary(sha) and sha != "" ->
+                    put_resp_header(conn, "x-wally-sha256", sha)
+
+                  _ ->
+                    conn
+                end
+
+              send_resp(conn, 307, "")
+
+            _ ->
+              send_job_artifact(conn, id, filename)
+          end
+        else
+          send_job_artifact(conn, id, filename)
+        end
       end)
     end)
   end

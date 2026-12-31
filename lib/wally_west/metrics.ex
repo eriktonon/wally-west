@@ -12,7 +12,7 @@ defmodule WallyWest.Metrics do
   @job_events ~w(enqueue start finish cancel)
   @store_ops ~w(write delete)
   @notification_results ~w(ok error)
-  @cache_counters ~w(hit miss)
+  @cache_counters ~w(hit l1_hit s3_hit miss bytes_transferred)
   @plugin_states ~w(installed enabled disabled invalid)
   @plugin_gateway_status_classes ~w(2xx 4xx 5xx err)
   @plugin_webhook_outcomes ~w(ok error paused)
@@ -55,8 +55,25 @@ defmodule WallyWest.Metrics do
   def inc_notification(_), do: :ok
 
   def inc_cache(:hit), do: add_counter({:cache, "hit"}, 1)
+
+  def inc_cache(:l1_hit) do
+    add_counter({:cache, "hit"}, 1)
+    add_counter({:cache, "l1_hit"}, 1)
+  end
+
+  def inc_cache(:s3_hit) do
+    add_counter({:cache, "hit"}, 1)
+    add_counter({:cache, "s3_hit"}, 1)
+  end
+
   def inc_cache(:miss), do: add_counter({:cache, "miss"}, 1)
   def inc_cache(_), do: :ok
+
+  def add_cache_bytes(bytes) when is_integer(bytes) and bytes > 0 do
+    add_counter({:cache, "bytes_transferred"}, bytes)
+  end
+
+  def add_cache_bytes(_), do: :ok
 
   def handle_telemetry([:wally_west, :job, action], measurements, _metadata, _config)
       when action in [:enqueue, :start, :finish, :cancel] do
@@ -206,9 +223,18 @@ defmodule WallyWest.Metrics do
           "# HELP wally_cache_hits_total Restores de cache de step que reaproveitaram a chave.",
           "# TYPE wally_cache_hits_total counter",
           "wally_cache_hits_total #{read_counter({:cache, "hit"})}",
+          "# HELP wally_cache_l1_hits_total Restores de cache de step atendidos pelo disco local L1.",
+          "# TYPE wally_cache_l1_hits_total counter",
+          "wally_cache_l1_hits_total #{read_counter({:cache, "l1_hit"})}",
+          "# HELP wally_cache_s3_hits_total Restores de cache de step atendidos pelo bucket S3 L2.",
+          "# TYPE wally_cache_s3_hits_total counter",
+          "wally_cache_s3_hits_total #{read_counter({:cache, "s3_hit"})}",
           "# HELP wally_cache_misses_total Restores de cache de step sem entrada reaproveitavel.",
           "# TYPE wally_cache_misses_total counter",
           "wally_cache_misses_total #{read_counter({:cache, "miss"})}",
+          "# HELP wally_cache_bytes_transferred_total Total acumulado de bytes transferidos na camada L2 S3 de cache.",
+          "# TYPE wally_cache_bytes_transferred_total counter",
+          "wally_cache_bytes_transferred_total #{read_counter({:cache, "bytes_transferred"})}",
           "# HELP wally_dets_size_bytes Tamanho atual em bytes do banco DETS principal da fila.",
           "# TYPE wally_dets_size_bytes gauge",
           "wally_dets_size_bytes #{WallyWest.TieredStorage.dets_size_bytes()}",

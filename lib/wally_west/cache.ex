@@ -248,7 +248,7 @@ defmodule WallyWest.Cache do
 
         case try_restore_entry(primary_entry, spec, workdir) do
           :hit ->
-            WallyWest.Metrics.inc_cache(:hit)
+            WallyWest.Metrics.inc_cache(:l1_hit)
             {:hit, hash}
 
           {:error, :symlink_escape} ->
@@ -288,7 +288,7 @@ defmodule WallyWest.Cache do
 
     case try_restore_entry(fb_entry, spec, workdir) do
       :hit ->
-        WallyWest.Metrics.inc_cache(:hit)
+        WallyWest.Metrics.inc_cache(:l1_hit)
         {:hit_fallback, hash}
 
       {:error, :symlink_escape} ->
@@ -416,7 +416,12 @@ defmodule WallyWest.Cache do
         :ok ->
           case try_restore_entry(target_entry, spec, workdir) do
             :hit ->
-              WallyWest.Metrics.inc_cache(:hit)
+              case File.stat(tmp_tar) do
+                {:ok, %File.Stat{size: sz}} when sz > 0 -> WallyWest.Metrics.add_cache_bytes(sz)
+                _ -> :ok
+              end
+
+              WallyWest.Metrics.inc_cache(:s3_hit)
 
               if matched_scope == primary_scope do
                 {:hit, hash}
