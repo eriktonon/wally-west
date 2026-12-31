@@ -159,6 +159,8 @@ Uso:
   wally marketplace show <slug> [--lang pt-BR|en]
   wally marketplace init <slug> [-o <arquivo=.wally.json>] [--name <nome>] [--lang pt-BR|en] [--force] [--apply]
   wally mcp [--url <url>]
+  wally storage status
+  wally storage migrate [--from dets] [--to postgres] [--database-url <url>] [--offline]
   wally backup [destino.tgz]
   wally help | --help | --version
 
@@ -1747,6 +1749,112 @@ cmd_plugin_packages() {
   esac
 }
 
+cmd_storage() {
+  local action="${1:-status}"
+  if [ $# -gt 0 ]; then
+    shift
+  fi
+
+  case "${action}" in
+    status)
+      require_bins
+      api_call GET "/api/v1/system/storage"
+      if [ "${HTTP_CODE}" != "200" ]; then
+        die "GET /api/v1/system/storage retornou HTTP ${HTTP_CODE}: $(cat "${WALLY_CLI_TMP}/resp.body")"
+      fi
+      jq . "${WALLY_CLI_TMP}/resp.body"
+      ;;
+
+    migrate)
+      local from_drv="dets"
+      local to_drv="postgres"
+      local db_url=""
+      local offline=0
+
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --from)
+            [ $# -ge 2 ] || die "flag $1 requer valor (dets)"
+            from_drv="$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')"
+            shift 2
+            ;;
+          --to)
+            [ $# -ge 2 ] || die "flag $1 requer valor (postgres)"
+            to_drv="$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')"
+            shift 2
+            ;;
+          --database-url)
+            [ $# -ge 2 ] || die "flag $1 requer a URL PostgreSQL"
+            db_url="$2"
+            shift 2
+            ;;
+          --offline)
+            offline=1
+            shift
+            ;;
+          -h|--help)
+            usage
+            return 0
+            ;;
+          *)
+            die "opcao desconhecida em storage migrate: $1"
+            ;;
+        esac
+      done
+
+      [ "${from_drv}" = "dets" ] || die "origem invalida em storage migrate: '${from_drv}' (esperado: dets)"
+      case "${to_drv}" in
+        postgres|postgresql) to_drv="postgres" ;;
+        *) die "destino invalido em storage migrate: '${to_drv}' (esperado: postgres)" ;;
+      esac
+
+      if [ "${offline}" -eq 1 ]; then
+        local effective_db_url="${db_url:-${WALLY_DATABASE_URL:-}}"
+        local release_bin="${WALLY_RELEASE_BIN:-/app/bin/wally_west}"
+        if [ -x "${release_bin}" ]; then
+          if [ -n "${effective_db_url}" ]; then
+            WALLY_DATABASE_URL="${effective_db_url}" "${release_bin}" eval 'WallyWest.Storage.Migrator.cli_main()'
+          else
+            "${release_bin}" eval 'WallyWest.Storage.Migrator.cli_main()'
+          fi
+          return $?
+        elif command -v mix >/dev/null 2>&1 && [ -f "./mix.exs" ]; then
+          if [ -n "${effective_db_url}" ]; then
+            WALLY_DATABASE_URL="${effective_db_url}" mix run --no-start -e 'WallyWest.Storage.Migrator.cli_main()'
+          else
+            mix run --no-start -e 'WallyWest.Storage.Migrator.cli_main()'
+          fi
+          return $?
+        else
+          die "binario /app/bin/wally_west nao encontrado para migracao --offline"
+        fi
+      fi
+
+      require_bins
+      jq -n \
+        --arg from "${from_drv}" \
+        --arg to "${to_drv}" \
+        --arg db_url "${db_url}" \
+        '{from: $from, to: $to}
+         | if ($db_url | length) > 0 then . + {database_url: $db_url} else . end' \
+        > "${WALLY_CLI_TMP}/storage_migrate.json"
+
+      api_call POST "/api/v1/system/storage/migrate" "${WALLY_CLI_TMP}/storage_migrate.json"
+      if [ "${HTTP_CODE}" != "200" ]; then
+        die "POST /api/v1/system/storage/migrate retornou HTTP ${HTTP_CODE}: $(cat "${WALLY_CLI_TMP}/resp.body")"
+      fi
+      jq . "${WALLY_CLI_TMP}/resp.body"
+      ;;
+
+    -h|--help|help)
+      usage
+      ;;
+    *)
+      die "subcomando desconhecido em storage: '${action}' (esperado: status | migrate)"
+      ;;
+  esac
+}
+
 main() {
   local sub="${1:-help}"
   if [ $# -gt 0 ]; then
@@ -1780,6 +1888,9 @@ main() {
       ;;
     mcp)
       cmd_mcp "$@"
+      ;;
+    storage)
+      cmd_storage "$@"
       ;;
     backup)
       cmd_backup "$@"

@@ -128,6 +128,8 @@ defmodule WallyWest.Metrics do
     jobs = safe_jobs()
     counts = count_by_status(jobs)
     queued = Map.get(counts, "queued", 0)
+    demand_buckets = safe_queued_demand_buckets(jobs)
+    storage_driver = safe_storage_driver()
     slots = safe_slots()
     inflight = safe_inflight()
     version = sanitize_label(WallyWest.version())
@@ -145,6 +147,9 @@ defmodule WallyWest.Metrics do
         "# HELP wally_build_info Metadados de build e modo de execucao.",
         "# TYPE wally_build_info gauge",
         ~s(wally_build_info{version="#{version}",ui_mode="#{ui_mode}",oci_runtime="#{oci_runtime}"} 1),
+        "# HELP wally_storage_driver_info Driver de persistencia ativo do control plane.",
+        "# TYPE wally_storage_driver_info gauge",
+        ~s(wally_storage_driver_info{driver="#{storage_driver}"} 1),
         "# HELP wally_jobs Jobs persistidos por estado.",
         "# TYPE wally_jobs gauge"
       ] ++
@@ -155,6 +160,13 @@ defmodule WallyWest.Metrics do
           "# HELP wally_queue_depth Jobs queued ainda nao claimed.",
           "# TYPE wally_queue_depth gauge",
           "wally_queue_depth #{queued}",
+          "# HELP wally_queue_jobs_queued Jobs na fila aguardando runner agrupados por runs_on.",
+          "# TYPE wally_queue_jobs_queued gauge"
+        ] ++
+        Enum.map(Enum.sort_by(demand_buckets, &elem(&1, 0)), fn {runs_on_label, cnt} ->
+          ~s(wally_queue_jobs_queued{runs_on="#{runs_on_label}"} #{cnt})
+        end) ++
+        [
           "# HELP wally_scheduler_slots Slots maximos do scheduler.",
           "# TYPE wally_scheduler_slots gauge",
           "wally_scheduler_slots #{slots}",
@@ -317,6 +329,119 @@ defmodule WallyWest.Metrics do
     value
     |> to_string()
     |> String.replace(["\\", "\"", "\n", "\r"], "")
+  end
+
+  defp safe_storage_driver do
+    drv =
+      if Code.ensure_loaded?(WallyWest.Storage) and
+           function_exported?(WallyWest.Storage, :driver, 0) do
+        WallyWest.Storage.driver()
+      else
+        :dets
+      end
+
+    drv
+    |> Atom.to_string()
+    |> sanitize_label()
+  rescue
+    _ -> "dets"
+  end
+
+  defp safe_queued_demand_buckets(fallback_jobs) do
+    raw =
+      if Process.whereis(WallyWest.Queue) != nil and
+           Code.ensure_loaded?(WallyWest.Queue) and
+           function_exported?(WallyWest.Queue, :queued_demand_by_tags, 0) do
+        apply(WallyWest.Queue, :queued_demand_by_tags, [])
+      else
+        demand_from_jobs(fallback_jobs)
+      end
+
+    normalized = normalize_demand_map(raw)
+    Map.put_new(normalized, "any", 0)
+  rescue
+    _ -> %{"any" => 0}
+  end
+
+  defp demand_from_jobs(jobs) when is_list(jobs) do
+    Enum.reduce(jobs, %{}, fn job, acc ->
+      status = Map.get(job, :status) || Map.get(job, "status")
+      superseded? = (Map.get(job, :superseded) || Map.get(job, "superseded")) == true
+
+      if status == "queued" and not superseded? do
+        runs_on = Map.get(job, :runs_on) || Map.get(job, "runs_on") || []
+        label = format_runs_on_label(runs_on)
+        Map.update(acc, label, 1, &(&1 + 1))
+      else
+        acc
+      end
+    end)
+  end
+
+  defp normalize_demand_map(raw) when is_map(raw) do
+    Enum.reduce(raw, %{}, fn {k, v}, acc ->
+      if is_integer(v) and v >= 0 do
+        label = format_runs_on_label(k)
+
+        if v > 0 or label == "any" do
+          Map.update(acc, label, v, &(&1 + v))
+        else
+          acc
+        end
+      else
+        acc
+      end
+    end)
+  end
+
+  defp normalize_demand_map(raw) when is_list(raw) do
+    Enum.reduce(raw, %{}, fn
+      %{} = item, acc ->
+        runs_on = Map.get(item, :runs_on) || Map.get(item, "runs_on") || []
+
+        cnt =
+          Map.get(item, :count) || Map.get(item, "count") || Map.get(item, :queued) ||
+            Map.get(item, "queued") || 0
+
+        if is_integer(cnt) and cnt > 0 do
+          label = format_runs_on_label(runs_on)
+          Map.update(acc, label, cnt, &(&1 + cnt))
+        else
+          acc
+        end
+
+      _, acc ->
+        acc
+    end)
+  end
+
+  defp normalize_demand_map(_), do: %{}
+
+  defp format_runs_on_label(nil), do: "any"
+  defp format_runs_on_label([]), do: "any"
+  defp format_runs_on_label(:any), do: "any"
+  defp format_runs_on_label("any"), do: "any"
+  defp format_runs_on_label(""), do: "any"
+
+  defp format_runs_on_label(list) when is_list(list) do
+    tags =
+      list
+      |> Enum.map(fn t -> t |> to_string() |> String.trim() |> sanitize_label() end)
+      |> Enum.reject(&(&1 in ["", "any"]))
+      |> Enum.uniq()
+      |> Enum.sort()
+
+    if tags == [], do: "any", else: Enum.join(tags, ",")
+  end
+
+  defp format_runs_on_label(raw) when is_binary(raw) do
+    raw
+    |> String.split(",")
+    |> format_runs_on_label()
+  end
+
+  defp format_runs_on_label(other) do
+    other |> to_string() |> format_runs_on_label()
   end
 
   defp count_by_status(jobs) do

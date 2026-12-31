@@ -127,10 +127,12 @@ defmodule WallyWest.ScmPoller do
 
   def pipeline_watched_branches(_), do: ["main"]
 
+  @kv_seen_heads_key "scm_poller:seen_heads"
+
   @impl true
   def init(:ok) do
     state = %{
-      seen_heads: %{},
+      seen_heads: load_persisted_seen_heads(%{}),
       etags: %{},
       timer_ref: nil
     }
@@ -146,6 +148,7 @@ defmodule WallyWest.ScmPoller do
 
   def handle_call(:reset, _from, state) do
     state = cancel_timer(state)
+    clear_persisted_seen_heads()
 
     clean =
       %{state | seen_heads: %{}, etags: %{}}
@@ -161,8 +164,18 @@ defmodule WallyWest.ScmPoller do
     next_state =
       if poll_enabled?() do
         try do
-          {polled_state, _summary} = do_poll(base_state)
-          polled_state
+          case WallyWest.ClusterLease.with_lease("scm_poller", 30_000, fn _epoch ->
+                 do_poll(base_state)
+               end) do
+            {polled_state, _summary} when is_map(polled_state) ->
+              polled_state
+
+            {:ok, {polled_state, _summary}} when is_map(polled_state) ->
+              polled_state
+
+            _ ->
+              base_state
+          end
         rescue
           err ->
             Logger.warning(
@@ -181,12 +194,13 @@ defmodule WallyWest.ScmPoller do
   def handle_info(_other, state), do: {:noreply, state}
 
   defp do_poll(state) do
+    merged_seen = load_persisted_seen_heads(state.seen_heads)
     all_pipelines = WallyWest.list_pipelines()
     active_ids = MapSet.new(all_pipelines, & &1.id)
     connectors = WallyWest.Scm.connector_status()
 
     pruned_seen =
-      Map.filter(state.seen_heads, fn {{pid, _branch}, _sha} ->
+      Map.filter(merged_seen, fn {{pid, _branch}, _sha} ->
         MapSet.member?(active_ids, pid)
       end)
 
@@ -340,7 +354,103 @@ defmodule WallyWest.ScmPoller do
       deduplicated: deduplicated
     }
 
+    if final_seen != merged_seen do
+      save_persisted_seen_heads(final_seen)
+    end
+
     {%{state | seen_heads: final_seen, etags: next_etags}, summary}
+  end
+
+  defp load_persisted_seen_heads(local_seen) when is_map(local_seen) do
+    if WallyWest.Storage.postgres?() do
+      case fetch_kv_binary(@kv_seen_heads_key) do
+        bin when is_binary(bin) and bin != "" ->
+          case decode_seen_heads(bin) do
+            {:ok, remote_seen} -> Map.merge(local_seen, remote_seen)
+            _ -> local_seen
+          end
+
+        _ ->
+          local_seen
+      end
+    else
+      local_seen
+    end
+  end
+
+  defp save_persisted_seen_heads(seen_heads) when is_map(seen_heads) do
+    if WallyWest.Storage.postgres?() do
+      entries =
+        Enum.map(seen_heads, fn {{pid, branch}, sha} ->
+          %{"pipeline_id" => pid, "branch" => branch, "sha" => sha}
+        end)
+
+      payload = Jason.encode!(%{"v" => 1, "heads" => entries})
+      _ = WallyWest.Storage.Postgres.put_system_kv(@kv_seen_heads_key, payload)
+    end
+
+    :ok
+  end
+
+  defp clear_persisted_seen_heads do
+    if WallyWest.Storage.postgres?() do
+      if Code.ensure_loaded?(WallyWest.Storage.Postgres) and
+           function_exported?(WallyWest.Storage.Postgres, :delete_system_kv, 1) do
+        _ = WallyWest.Storage.Postgres.delete_system_kv(@kv_seen_heads_key)
+      else
+        _ = WallyWest.Storage.Postgres.put_system_kv(@kv_seen_heads_key, "")
+      end
+    end
+
+    :ok
+  end
+
+  defp fetch_kv_binary(key) do
+    case WallyWest.Storage.Postgres.get_system_kv(key) do
+      {:ok, bin} when is_binary(bin) -> bin
+      bin when is_binary(bin) -> bin
+      _ -> nil
+    end
+  rescue
+    _ -> nil
+  end
+
+  defp decode_seen_heads(bin) when is_binary(bin) do
+    case Jason.decode(bin) do
+      {:ok, %{"v" => 1, "heads" => list}} when is_list(list) ->
+        decoded =
+          Enum.reduce(list, %{}, fn
+            %{"pipeline_id" => pid, "branch" => branch, "sha" => sha}, acc
+            when is_binary(pid) and is_binary(branch) and is_binary(sha) and sha != "" ->
+              Map.put(acc, {pid, branch}, sha)
+
+            _, acc ->
+              acc
+          end)
+
+        {:ok, decoded}
+
+      {:ok, map} when is_map(map) ->
+        decoded =
+          Enum.reduce(map, %{}, fn
+            {composite, sha}, acc when is_binary(composite) and is_binary(sha) and sha != "" ->
+              case String.split(composite, ":", parts: 2) do
+                [pid, branch] when pid != "" and branch != "" ->
+                  Map.put(acc, {pid, branch}, sha)
+
+                _ ->
+                  acc
+              end
+
+            _, acc ->
+              acc
+          end)
+
+        {:ok, decoded}
+
+      _ ->
+        :error
+    end
   end
 
   defp fetch_head("github", repo, branch, etag) do

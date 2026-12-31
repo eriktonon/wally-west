@@ -1079,6 +1079,32 @@ defmodule WallyWest.Router do
     end)
   end
 
+  post "/api/v1/system/storage/migrate" do
+    with_iam_or_vault_manage(conn, fn ctx ->
+      case parse_storage_migrate_opts(map_body(conn)) do
+        {:ok, opts} ->
+          actor = WallyWest.Audit.actor_from_ctx(ctx)
+
+          case WallyWest.migrate_storage(opts, actor) do
+            {:ok, report} ->
+              send_json_no_store(conn, 200, report)
+
+            {:error, reason} when is_atom(reason) ->
+              send_error(conn, 422, reason)
+
+            {:error, detail} ->
+              send_json_no_store(conn, 422, %{
+                "error" => "STORAGE_MIGRATION_FAILED",
+                "detail" => format_migration_error(detail)
+              })
+          end
+
+        {:error, reason} ->
+          send_error(conn, 422, reason)
+      end
+    end)
+  end
+
   post "/api/v1/system/backup" do
     with_iam_or_vault_manage(conn, fn ctx ->
       conn = fetch_query_params(conn)
@@ -1215,9 +1241,27 @@ defmodule WallyWest.Router do
     end)
   end
 
+  post "/api/v1/runners/leases/:lease_id/artifacts/presign" do
+    with_verified_runner_lease(conn, lease_id, fn _runner, job, body ->
+      handle_lease_artifact_presign(conn, job, body)
+    end)
+  end
+
+  post "/api/v1/runners/leases/:lease_id/artifacts/commit" do
+    with_verified_runner_lease(conn, lease_id, fn _runner, job, body ->
+      handle_lease_artifact_commit(conn, job, body)
+    end)
+  end
+
   put "/api/v1/runners/leases/:lease_id/artifacts/:filename" do
     with_runner_auth(conn, fn runner ->
       handle_lease_artifact_upload(conn, runner, lease_id, filename)
+    end)
+  end
+
+  post "/api/v1/runners/leases/:lease_id/upstream-artifacts/presign" do
+    with_verified_runner_lease(conn, lease_id, fn _runner, job, body ->
+      handle_lease_upstream_artifact_presign(conn, job, body)
     end)
   end
 
@@ -1242,6 +1286,18 @@ defmodule WallyWest.Router do
               send_error(conn, 409, :stale_lease)
           end
       end
+    end)
+  end
+
+  post "/api/v1/runners/leases/:lease_id/cache/presign" do
+    with_verified_runner_lease(conn, lease_id, fn _runner, job, body ->
+      handle_lease_cache_presign(conn, job, body)
+    end)
+  end
+
+  post "/api/v1/runners/leases/:lease_id/cache/commit" do
+    with_verified_runner_lease(conn, lease_id, fn _runner, job, body ->
+      handle_lease_cache_commit(conn, job, body)
     end)
   end
 
@@ -1284,6 +1340,20 @@ defmodule WallyWest.Router do
   end
 
   # --- Runners Control Plane (Admin / Read Fleet API) ---
+
+  get "/api/v1/runners/autoscaler/demand" do
+    with_autoscaler_demand_auth(conn, fn ->
+      buckets = safe_queued_demand_by_tags()
+      total = compute_demand_total(buckets)
+      driver = Atom.to_string(safe_storage_driver_atom())
+
+      send_json_no_store(conn, 200, %{
+        "total_queued" => total,
+        "buckets" => sanitize_demand_buckets_for_json(buckets),
+        "storage_driver" => driver
+      })
+    end)
+  end
 
   get "/api/v1/runners" do
     with_permission(conn, :read, fn _ctx ->
@@ -2123,6 +2193,16 @@ defmodule WallyWest.Router do
     )
   end
 
+  defp permission_allowed?(%{method: method} = ctx, :runners_read)
+       when method in ["salus_session", "salus_bearer", "oidc_bearer"] do
+    permission_allowed?(ctx, :read)
+  end
+
+  defp permission_allowed?(%{method: "plugin_key"} = ctx, :runners_read) do
+    perms = Map.get(ctx, :obo_perms) || get_in(ctx, [:principal, "perms"]) || []
+    "runners:read" in perms
+  end
+
   defp permission_allowed?(%{method: "plugin_key"} = ctx, :runs_operate) do
     perms = Map.get(ctx, :obo_perms) || get_in(ctx, [:principal, "perms"]) || []
     is_map(Map.get(ctx, :obo_snapshot)) and "runs:trigger" in perms
@@ -2632,7 +2712,7 @@ defmodule WallyWest.Router do
   # (wally:* e iam:*). Scope desconhecido (ex.: `foo:admin`) nunca concede nada.
   @scope_role_allowlist ~w(
     wally:api wally:viewer wally:operator wally:release wally:admin
-    wally:pipelines:read wally:pipelines:write
+    wally:pipelines:read wally:pipelines:write wally:runners:read
     wally:runs:trigger wally:runs:approve wally:vault:manage
     iam:admin iam:authz:check iam:users:read iam:users:write
   )
@@ -3638,6 +3718,14 @@ defmodule WallyWest.Router do
       "job_id" => claimed.id,
       "pipeline_id" => claimed.pipeline_id,
       "trigger_id" => claimed.trigger_id,
+      "branch" => if(is_map(trigger), do: Map.get(trigger, :branch), else: nil),
+      "event" =>
+        if(is_map(trigger),
+          do:
+            Map.get(trigger, :event) ||
+              (is_map(Map.get(trigger, :env)) && Map.get(trigger.env, "WALLY_EVENT")),
+          else: nil
+        ),
       "step" => WallyWest.Contract.to_json(step),
       "scm_credentials" => resolve_bundle_scm_credentials(step),
       "env" => build_bundle_effective_env(pipeline, trigger, step),
@@ -3969,6 +4057,561 @@ defmodule WallyWest.Router do
   end
 
   defp normalize_finish_tests(_), do: :error
+
+  # --- Direct S3 Lease Artifacts, L2 Cache, Autoscaler Demand & Storage Migrate Helpers ---
+
+  defp with_verified_runner_lease(conn, lease_id, fun) when is_function(fun, 3) do
+    with_runner_auth(conn, fn runner ->
+      body = map_body(conn)
+
+      case extract_lease_epoch_from_body_or_conn(conn, body) do
+        {:ok, epoch} ->
+          case WallyWest.Queue.verify_lease(lease_id, runner.id, epoch) do
+            {:ok, job} ->
+              fun.(runner, job, body)
+
+            {:error, :lease_not_found} ->
+              send_error(conn, 404, :lease_not_found)
+
+            {:error, :runner_unauthorized} ->
+              send_error(conn, 401, :runner_unauthorized)
+
+            {:error, :stale_lease} ->
+              send_error(conn, 409, :stale_lease)
+          end
+
+        :error ->
+          send_error(conn, 422, :unprocessable)
+      end
+    end)
+  end
+
+  defp extract_lease_epoch_from_body_or_conn(conn, body) when is_map(body) do
+    case Map.get(body, "lease_epoch") do
+      n when is_integer(n) and n >= 1 ->
+        {:ok, n}
+
+      nil ->
+        conn = fetch_query_params(conn)
+        parse_required_lease_epoch(conn)
+
+      _ ->
+        :error
+    end
+  end
+
+  defp handle_lease_artifact_presign(conn, job, body) do
+    name = Map.get(body, "name") || Map.get(body, "filename")
+    size_bytes = Map.get(body, "size_bytes")
+    sha256 = Map.get(body, "sha256")
+
+    case WallyWest.Artifacts.presign_lease_upload(job, name, size_bytes, sha256) do
+      {:ok, payload} ->
+        send_json_no_store(conn, 200, payload)
+
+      {:error, :artifact_too_large} ->
+        send_error(conn, 413, :artifact_too_large)
+
+      {:error, :invalid_artifact_name} ->
+        send_error(conn, 422, :invalid_artifact_name)
+
+      {:error, :artifact_sha256_mismatch} ->
+        send_error(conn, 422, :artifact_sha256_mismatch)
+
+      {:error, reason} ->
+        send_error(conn, 422, reason)
+    end
+  end
+
+  defp handle_lease_artifact_commit(conn, job, body) do
+    name = Map.get(body, "name") || Map.get(body, "filename")
+    size_bytes = Map.get(body, "size_bytes")
+    sha256 = Map.get(body, "sha256")
+
+    case WallyWest.Artifacts.commit_lease_upload(job, name, size_bytes, sha256) do
+      {:ok, artifact_meta} ->
+        if fresh_job = WallyWest.get_job(job.id) do
+          WallyWest.Events.broadcast(
+            "job_updated",
+            WallyWest.Events.job_summary(fresh_job)
+          )
+        end
+
+        send_json_no_store(conn, 200, artifact_meta)
+
+      {:error, :not_found} ->
+        send_error(conn, 404, :not_found)
+
+      {:error, :artifact_too_large} ->
+        send_error(conn, 413, :artifact_too_large)
+
+      {:error, :invalid_artifact_name} ->
+        send_error(conn, 422, :invalid_artifact_name)
+
+      {:error, :artifact_sha256_mismatch} ->
+        send_error(conn, 422, :artifact_sha256_mismatch)
+
+      {:error, :service_unavailable} ->
+        send_error(conn, 503, :service_unavailable)
+
+      {:error, reason} ->
+        send_error(conn, 422, reason)
+    end
+  end
+
+  defp handle_lease_upstream_artifact_presign(conn, job, body) do
+    step_key = Map.get(body, "step_key")
+    name = Map.get(body, "name") || Map.get(body, "filename")
+
+    case WallyWest.Artifacts.presign_upstream_download(job.trigger_id, step_key, name) do
+      {:ok, payload} ->
+        send_json_no_store(conn, 200, payload)
+
+      {:error, :invalid_artifact_name} ->
+        send_error(conn, 422, :invalid_artifact_name)
+
+      {:error, :not_found} ->
+        send_error(conn, 404, :not_found)
+
+      {:error, reason} ->
+        send_error(conn, 422, reason)
+    end
+  end
+
+  defp handle_lease_cache_presign(conn, job, body) do
+    hash = normalize_hex64(Map.get(body, "hash"))
+    op = Map.get(body, "op")
+
+    if not WallyWest.Artifacts.safe_segment?(job.pipeline_id) or is_nil(hash) do
+      send_error(conn, 422, :unprocessable)
+    else
+      case op do
+        "restore" ->
+          case extract_cache_restore_scopes(body) do
+            {:ok, scope_ids} ->
+              if not WallyWest.ArtifactS3.enabled?() do
+                send_json_no_store(conn, 200, %{"direct_s3" => false, "hit" => false})
+              else
+                case find_first_s3_cache_hit(job.pipeline_id, scope_ids, hash) do
+                  {:ok, hit_payload} ->
+                    send_json_no_store(conn, 200, hit_payload)
+
+                  :miss ->
+                    send_json_no_store(conn, 200, %{"direct_s3" => true, "hit" => false})
+                end
+              end
+
+            :error ->
+              send_error(conn, 422, :unprocessable)
+          end
+
+        "save" ->
+          max_cache = WallyWest.Cache.max_bytes()
+          raw_size = Map.get(body, "size_bytes")
+          raw_sha = Map.get(body, "sha256")
+
+          cond do
+            lease_job_is_merge_request?(job, body) ->
+              send_error(conn, 403, :forbidden)
+
+            not is_nil(raw_size) and (not is_integer(raw_size) or raw_size < 0) ->
+              send_error(conn, 422, :unprocessable)
+
+            is_integer(raw_size) and raw_size > max_cache ->
+              send_error(conn, 413, :artifact_too_large)
+
+            not is_nil(raw_sha) and is_nil(normalize_hex64(raw_sha)) ->
+              send_error(conn, 422, :unprocessable)
+
+            true ->
+              case extract_single_cache_scope_id(body) do
+                {:ok, sid} ->
+                  if not WallyWest.ArtifactS3.enabled?() do
+                    send_json_no_store(conn, 200, %{"direct_s3" => false})
+                  else
+                    cache_key = WallyWest.Cache.s3_object_key(job.pipeline_id, sid, hash)
+
+                    case WallyWest.ArtifactS3.presign_url(:put, cache_key, expires_in: 300) do
+                      {:ok, %{"url" => up_url, "expires_in" => ttl}} ->
+                        send_json_no_store(conn, 200, %{
+                          "direct_s3" => true,
+                          "scope_id" => sid,
+                          "object_key" => cache_key,
+                          "upload_url" => up_url,
+                          "expires_in" => ttl,
+                          "max_bytes" => max_cache
+                        })
+
+                      _ ->
+                        send_json_no_store(conn, 200, %{"direct_s3" => false})
+                    end
+                  end
+
+                :error ->
+                  send_error(conn, 422, :unprocessable)
+              end
+          end
+
+        _ ->
+          send_error(conn, 422, :unprocessable)
+      end
+    end
+  end
+
+  defp handle_lease_cache_commit(conn, job, body) do
+    hash = normalize_hex64(Map.get(body, "hash"))
+    sha = normalize_hex64(Map.get(body, "sha256"))
+    raw_size = Map.get(body, "size_bytes")
+    max_cache = WallyWest.Cache.max_bytes()
+
+    cond do
+      lease_job_is_merge_request?(job, body) ->
+        send_error(conn, 403, :forbidden)
+
+      not WallyWest.Artifacts.safe_segment?(job.pipeline_id) or is_nil(hash) or is_nil(sha) ->
+        send_error(conn, 422, :unprocessable)
+
+      not is_nil(raw_size) and (not is_integer(raw_size) or raw_size < 0) ->
+        send_error(conn, 422, :unprocessable)
+
+      is_integer(raw_size) and raw_size > max_cache ->
+        send_error(conn, 413, :artifact_too_large)
+
+      not WallyWest.ArtifactS3.enabled?() ->
+        send_error(conn, 503, :service_unavailable)
+
+      true ->
+        case extract_single_cache_scope_id(body) do
+          {:ok, sid} ->
+            cache_key = WallyWest.Cache.s3_object_key(job.pipeline_id, sid, hash)
+
+            case WallyWest.ArtifactS3.head_object(cache_key) do
+              {:error, :not_found} ->
+                send_error(conn, 404, :not_found)
+
+              {:ok, %{size_bytes: actual_size}} when actual_size > max_cache ->
+                send_error(conn, 413, :artifact_too_large)
+
+              {:ok, %{size_bytes: actual_size}}
+              when is_integer(raw_size) and actual_size != raw_size ->
+                send_error(conn, 422, :unprocessable)
+
+              {:ok, %{size_bytes: actual_size}} ->
+                case WallyWest.ArtifactS3.put_binary(cache_key <> ".sha256", sha <> "\n") do
+                  {:error, _} ->
+                    send_error(conn, 503, :service_unavailable)
+
+                  _ ->
+                    send_json_no_store(conn, 200, %{
+                      "committed" => true,
+                      "scope_id" => sid,
+                      "hash" => hash,
+                      "object_key" => cache_key,
+                      "size_bytes" => actual_size,
+                      "sha256" => sha
+                    })
+                end
+
+              {:error, _} ->
+                send_error(conn, 503, :service_unavailable)
+            end
+
+          :error ->
+            send_error(conn, 422, :unprocessable)
+        end
+    end
+  end
+
+  defp find_first_s3_cache_hit(_pipeline_id, [], _hash), do: :miss
+
+  defp find_first_s3_cache_hit(pipeline_id, [sid | rest], hash) do
+    cache_key = WallyWest.Cache.s3_object_key(pipeline_id, sid, hash)
+    max_cache = WallyWest.Cache.max_bytes()
+
+    with {:ok, raw_sha} when is_binary(raw_sha) <-
+           WallyWest.ArtifactS3.get_object(cache_key <> ".sha256"),
+         sha when is_binary(sha) <- normalize_hex64(raw_sha),
+         {:ok, %{size_bytes: size}} when size <= max_cache <-
+           WallyWest.ArtifactS3.head_object(cache_key),
+         {:ok, %{"url" => dl_url, "expires_in" => ttl}} <-
+           WallyWest.ArtifactS3.presign_url(:get, cache_key, expires_in: 300) do
+      {:ok,
+       %{
+         "direct_s3" => true,
+         "hit" => true,
+         "scope_id" => sid,
+         "object_key" => cache_key,
+         "download_url" => dl_url,
+         "sha256" => sha,
+         "size_bytes" => size,
+         "expires_in" => ttl
+       }}
+    else
+      _ ->
+        find_first_s3_cache_hit(pipeline_id, rest, hash)
+    end
+  end
+
+  defp extract_cache_restore_scopes(body) when is_map(body) do
+    cond do
+      is_list(body["scopes"]) and body["scopes"] != [] and length(body["scopes"]) <= 8 ->
+        normalized =
+          Enum.reduce_while(body["scopes"], {:ok, []}, fn item, {:ok, acc} ->
+            case coerce_cache_scope_item(item) do
+              {:ok, sid} -> {:cont, {:ok, [sid | acc]}}
+              :error -> {:halt, :error}
+            end
+          end)
+
+        case normalized do
+          {:ok, rev} -> {:ok, rev |> Enum.reverse() |> Enum.uniq()}
+          :error -> :error
+        end
+
+      Map.has_key?(body, "scope_id") or Map.has_key?(body, "branch") ->
+        case extract_single_cache_scope_id(body) do
+          {:ok, sid} -> {:ok, [sid]}
+          :error -> :error
+        end
+
+      true ->
+        :error
+    end
+  end
+
+  defp extract_single_cache_scope_id(body) when is_map(body) do
+    cond do
+      Map.has_key?(body, "scope_id") ->
+        case body["scope_id"] do
+          s when is_binary(s) ->
+            if WallyWest.Cache.valid_scope_id?(s), do: {:ok, s}, else: :error
+
+          _ ->
+            :error
+        end
+
+      Map.has_key?(body, "scope") ->
+        coerce_cache_scope_item(body["scope"])
+
+      Map.has_key?(body, "branch") ->
+        case body["branch"] do
+          nil -> {:ok, "default"}
+          b when is_binary(b) -> {:ok, WallyWest.Cache.scope_id(b)}
+          _ -> :error
+        end
+
+      true ->
+        {:ok, "default"}
+    end
+  end
+
+  defp coerce_cache_scope_item(nil), do: {:ok, "default"}
+
+  defp coerce_cache_scope_item(item) when is_binary(item) do
+    if WallyWest.Cache.valid_scope_id?(item) do
+      {:ok, item}
+    else
+      {:ok, WallyWest.Cache.scope_id(item)}
+    end
+  end
+
+  defp coerce_cache_scope_item(_), do: :error
+
+  defp lease_job_is_merge_request?(job, body) do
+    trigger =
+      if is_binary(job.trigger_id) and Process.whereis(WallyWest.Queue) != nil do
+        WallyWest.Queue.get_trigger(job.trigger_id)
+      else
+        nil
+      end
+
+    trig_event =
+      if is_map(trigger) do
+        Map.get(trigger, :event) ||
+          (is_map(Map.get(trigger, :env)) && Map.get(trigger.env, "WALLY_EVENT"))
+      else
+        nil
+      end
+
+    trig_event == "merge_request" or Map.get(body, "event") == "merge_request"
+  end
+
+  defp normalize_hex64(val) when is_binary(val) do
+    clean = val |> String.trim() |> String.downcase()
+    if WallyWest.Cache.valid_hash?(clean), do: clean, else: nil
+  end
+
+  defp normalize_hex64(_), do: nil
+
+  defp with_autoscaler_demand_auth(conn, fun) when is_function(fun, 0) do
+    case bearer_token(req_header(conn, "authorization")) do
+      {:ok, provided} ->
+        metrics_tok = blank_env("WALLY_METRICS_TOKEN")
+
+        cond do
+          is_binary(metrics_tok) and secure_eq?(provided, metrics_tok) ->
+            fun.()
+
+          WallyWest.Runners.verify_bootstrap_token(provided) == :ok ->
+            fun.()
+
+          true ->
+            authorize_autoscaler_demand_via_ctx(conn, fun)
+        end
+
+      :error ->
+        authorize_autoscaler_demand_via_ctx(conn, fun)
+    end
+  end
+
+  defp authorize_autoscaler_demand_via_ctx(conn, fun) do
+    case resolve_auth_context(conn) do
+      {:ok, %{method: "plugin_key"} = ctx} ->
+        plugin_id = get_in(ctx, [:principal, "plugin_id"])
+        hdr_pid = blank_param(req_header(conn, "x-wally-plugin-id"))
+
+        cond do
+          is_binary(hdr_pid) and hdr_pid != plugin_id ->
+            send_plugin_error(
+              conn,
+              403,
+              "plugin_scope_denied",
+              "X-Wally-Plugin-Id diverge da API key"
+            )
+
+          permission_allowed?(ctx, :runners_read) ->
+            fun.()
+
+          true ->
+            send_plugin_error(
+              conn,
+              403,
+              "plugin_scope_denied",
+              "plugin não possui permissão runners:read"
+            )
+        end
+
+      {:ok, ctx} ->
+        if permission_allowed?(ctx, :runners_read) or permission_allowed?(ctx, :read) do
+          fun.()
+        else
+          send_error(conn, 403, :forbidden)
+        end
+
+      {:error, status, reason} ->
+        send_auth_error(conn, status, reason)
+    end
+  end
+
+  defp safe_queued_demand_by_tags do
+    if Process.whereis(WallyWest.Queue) != nil and
+         Code.ensure_loaded?(WallyWest.Queue) and
+         function_exported?(WallyWest.Queue, :queued_demand_by_tags, 0) do
+      apply(WallyWest.Queue, :queued_demand_by_tags, [])
+    else
+      WallyWest.list_jobs()
+      |> Enum.reduce(%{}, fn job, acc ->
+        if Map.get(job, :status) == "queued" and Map.get(job, :superseded, false) != true do
+          tags =
+            job
+            |> Map.get(:runs_on, [])
+            |> List.wrap()
+            |> Enum.map(&to_string/1)
+            |> Enum.reject(&(&1 == ""))
+            |> Enum.uniq()
+            |> Enum.sort()
+
+          key = if tags == [], do: "any", else: Enum.join(tags, ",")
+          Map.update(acc, key, 1, &(&1 + 1))
+        else
+          acc
+        end
+      end)
+    end
+  rescue
+    _ -> %{}
+  end
+
+  defp compute_demand_total(buckets) when is_map(buckets) do
+    Enum.reduce(buckets, 0, fn {_k, v}, acc ->
+      if is_integer(v) and v > 0, do: acc + v, else: acc
+    end)
+  end
+
+  defp compute_demand_total(buckets) when is_list(buckets) do
+    Enum.reduce(buckets, 0, fn
+      %{} = item, acc ->
+        cnt =
+          Map.get(item, :queued) || Map.get(item, "queued") ||
+            Map.get(item, :count) || Map.get(item, "count") || 0
+
+        if is_integer(cnt) and cnt > 0, do: acc + cnt, else: acc
+
+      _, acc ->
+        acc
+    end)
+  end
+
+  defp compute_demand_total(_), do: 0
+
+  defp sanitize_demand_buckets_for_json(buckets) when is_map(buckets) do
+    Map.new(buckets, fn
+      {[], v} ->
+        {"any", v}
+
+      {k, v} when is_list(k) ->
+        tags = k |> Enum.map(&to_string/1) |> Enum.reject(&(&1 == "")) |> Enum.sort()
+        {if(tags == [], do: "any", else: Enum.join(tags, ",")), v}
+
+      {k, v} ->
+        {to_string(k), v}
+    end)
+  end
+
+  defp sanitize_demand_buckets_for_json(buckets), do: buckets
+
+  defp safe_storage_driver_atom do
+    if Code.ensure_loaded?(WallyWest.Storage) and
+         function_exported?(WallyWest.Storage, :driver, 0) do
+      WallyWest.Storage.driver()
+    else
+      :dets
+    end
+  rescue
+    _ -> :dets
+  end
+
+  defp parse_storage_migrate_opts(body) when is_map(body) do
+    raw_from = Map.get(body, "from", "dets")
+    raw_to = Map.get(body, "to", "postgres")
+    has_db_url? = Map.has_key?(body, "database_url")
+    raw_db_url = Map.get(body, "database_url")
+
+    from_ok? = is_binary(raw_from) and String.downcase(String.trim(raw_from)) == "dets"
+
+    to_ok? =
+      is_binary(raw_to) and String.downcase(String.trim(raw_to)) in ["postgres", "postgresql"]
+
+    db_url_ok? = not has_db_url? or is_nil(raw_db_url) or is_binary(raw_db_url)
+
+    if from_ok? and to_ok? and db_url_ok? do
+      opts =
+        case blank_param(raw_db_url) do
+          url when is_binary(url) -> [database_url: url]
+          nil -> []
+        end
+
+      {:ok, opts}
+    else
+      {:error, :unprocessable}
+    end
+  end
+
+  defp parse_storage_migrate_opts(_), do: {:error, :unprocessable}
+
+  defp format_migration_error(detail) when is_binary(detail), do: detail
+  defp format_migration_error(detail) when is_atom(detail), do: Atom.to_string(detail)
+  defp format_migration_error(detail), do: inspect(detail)
 
   # --- Plugin SDK v0.8.0 Helpers ---
 

@@ -1635,10 +1635,14 @@ defmodule WallyWest.Sandbox do
       {:ok, [], :skip}
     else
       pipeline_id = pipeline_id_of(step, job_id, opts)
-      %{branch: branch, event: event} = cache_trigger_context(step, job_id)
+      %{branch: branch, event: event} = cache_trigger_context(step, job_id, opts)
       save_mode = if event == "merge_request", do: :nosave, else: {:save, branch, event}
 
-      case WallyWest.Cache.restore(step, dir, pipeline_id, branch: branch) do
+      restore_opts =
+        [branch: branch]
+        |> maybe_put_cache_presigner(opts)
+
+      case WallyWest.Cache.restore(step, dir, pipeline_id, restore_opts) do
         :skip ->
           {:ok, [], :skip}
 
@@ -1665,7 +1669,9 @@ defmodule WallyWest.Sandbox do
 
   defp finish_cache({:save, branch, event}, step, dir, job_id, opts)
        when event != "merge_request" do
-    cache_opts = [branch: branch, event: event]
+    cache_opts =
+      [branch: branch, event: event]
+      |> maybe_put_cache_presigner(opts)
 
     case WallyWest.Cache.save(step, dir, pipeline_id_of(step, job_id, opts), cache_opts) do
       :ok -> ["[cache] gravado"]
@@ -1677,7 +1683,14 @@ defmodule WallyWest.Sandbox do
 
   defp finish_cache(_, _, _, _, _), do: []
 
-  defp cache_trigger_context(step, job_id) do
+  defp maybe_put_cache_presigner(cache_opts, opts) do
+    case Keyword.get(opts, :cache_presigner) do
+      fun when is_function(fun, 1) -> Keyword.put(cache_opts, :cache_presigner, fun)
+      _ -> cache_opts
+    end
+  end
+
+  defp cache_trigger_context(step, job_id, opts) do
     trigger =
       if is_binary(job_id) and Process.whereis(WallyWest.Queue) != nil do
         case WallyWest.Queue.get_job(job_id) do
@@ -1689,12 +1702,21 @@ defmodule WallyWest.Sandbox do
       end
 
     raw_branch =
-      (trigger && Map.get(trigger, :branch)) ||
+      Keyword.get(opts, :cache_branch) ||
+        (trigger && Map.get(trigger, :branch)) ||
         Map.get(step, :branch)
 
+    trigger_opt_event =
+      case Keyword.get(opts, :trigger_env) do
+        m when is_map(m) -> Map.get(m, "WALLY_EVENT")
+        _ -> nil
+      end
+
     event =
-      (trigger && Map.get(trigger, :event)) ||
+      Keyword.get(opts, :cache_event) ||
+        (trigger && Map.get(trigger, :event)) ||
         (trigger && is_map(Map.get(trigger, :env)) && Map.get(trigger.env, "WALLY_EVENT")) ||
+        trigger_opt_event ||
         Map.get(step, :event)
 
     %{

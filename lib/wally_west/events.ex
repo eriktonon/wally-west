@@ -21,6 +21,15 @@ defmodule WallyWest.Events do
   end
 
   def broadcast(event_type, payload) when is_binary(event_type) do
+    if Code.ensure_loaded?(WallyWest.PubSub) and
+         function_exported?(WallyWest.PubSub, :broadcast_event, 2) do
+      WallyWest.PubSub.broadcast_event(event_type, payload)
+    else
+      dispatch_local(event_type, payload)
+    end
+  end
+
+  def dispatch_local(event_type, payload) when is_binary(event_type) do
     if Process.whereis(@registry) do
       Registry.dispatch(@registry, @topic, fn entries ->
         msg = {:wally_event, event_type, payload}
@@ -39,10 +48,21 @@ defmodule WallyWest.Events do
 
     {hydrated_log, log_bytes, log_lines} =
       if hydrate? do
-        raw_log = WallyWest.LogStore.resolve_log(job)
+        raw_log = resolve_job_log(job)
         {raw_log, byte_size(raw_log), count_lines(raw_log)}
       else
-        inline = Map.get(job, :log)
+        inline =
+          case Map.get(job, :log) do
+            bin when is_binary(bin) and bin != "" ->
+              bin
+
+            _ ->
+              if Map.get(job, :status) == "running" do
+                live_log_for_job(Map.get(job, :id))
+              else
+                Map.get(job, :log)
+              end
+          end
 
         bytes =
           case Map.get(job, :log_bytes) do
@@ -83,6 +103,30 @@ defmodule WallyWest.Events do
   def job_summary(%{} = job) do
     enrich_job(job, hydrate_log: false)
   end
+
+  defp resolve_job_log(%{} = job) do
+    case Map.get(job, :log) do
+      bin when is_binary(bin) and bin != "" ->
+        bin
+
+      _ ->
+        live_log_for_job(Map.get(job, :id)) || WallyWest.LogStore.resolve_log(job)
+    end
+  end
+
+  defp live_log_for_job(job_id) when is_binary(job_id) and job_id != "" do
+    if Code.ensure_loaded?(WallyWest.PubSub) and
+         function_exported?(WallyWest.PubSub, :get_live_log, 1) do
+      case WallyWest.PubSub.get_live_log(job_id) do
+        bin when is_binary(bin) and bin != "" -> bin
+        _ -> nil
+      end
+    else
+      nil
+    end
+  end
+
+  defp live_log_for_job(_), do: nil
 
   def count_lines(nil), do: 0
   def count_lines(""), do: 0

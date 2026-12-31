@@ -157,7 +157,10 @@ defmodule WallyWest.Audit do
 
   @impl true
   def init(:ok) do
-    ensure_file()
+    unless WallyWest.Storage.postgres?() do
+      ensure_file()
+    end
+
     {:ok, %{}}
   end
 
@@ -177,21 +180,64 @@ defmodule WallyWest.Audit do
       "after_hash" => hash_or_nil(after_hash)
     }
 
-    :ok = append_line(event)
+    if WallyWest.Storage.postgres?() do
+      _ = WallyWest.Storage.Postgres.insert_audit_event(event)
+    else
+      :ok = append_line(event)
+    end
+
     {:reply, :ok, state}
   end
 
   def handle_call({:list, params, opts}, _from, state) do
-    {:reply, {:ok, read_filtered(params, opts)}, state}
+    events =
+      if WallyWest.Storage.postgres?() do
+        read_filtered_postgres(params, opts)
+      else
+        read_filtered(params, opts)
+      end
+
+    {:reply, {:ok, events}, state}
   end
 
   def handle_call(:reset, _from, state) do
-    file = path()
-    _ = File.rm(file)
-    _ = File.rm(rotated_path(file))
-    _ = WallyWest.ColdArchive.reset()
-    ensure_file()
-    {:reply, :ok, state}
+    if WallyWest.Storage.postgres?() do
+      if Code.ensure_loaded?(WallyWest.Storage.Postgres) and
+           function_exported?(WallyWest.Storage.Postgres, :clear_audit_events, 0) do
+        _ = apply(WallyWest.Storage.Postgres, :clear_audit_events, [])
+      end
+
+      _ = WallyWest.ColdArchive.reset()
+      {:reply, :ok, state}
+    else
+      file = path()
+      _ = File.rm(file)
+      _ = File.rm(rotated_path(file))
+      _ = WallyWest.ColdArchive.reset()
+      ensure_file()
+      {:reply, :ok, state}
+    end
+  end
+
+  defp read_filtered_postgres(params, opts) do
+    limit = parse_limit(param(params, "limit"))
+
+    auth_filter =
+      case Keyword.get(opts, :filter) do
+        fun when is_function(fun, 1) -> fun
+        _ -> fn _ -> true end
+      end
+
+    rows =
+      case WallyWest.Storage.Postgres.list_audit_events(params, opts) do
+        {:ok, list} when is_list(list) -> list
+        list when is_list(list) -> list
+        _ -> []
+      end
+
+    rows
+    |> Enum.filter(auth_filter)
+    |> Enum.take(limit)
   end
 
   defp append_line(event) do

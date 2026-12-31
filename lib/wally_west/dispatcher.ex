@@ -31,7 +31,12 @@ defmodule WallyWest.Dispatcher do
 
   @impl true
   def init(:ok) do
-    expire_due_gates(WallyWest.Clock.utc_now())
+    _ =
+      with_housekeeping_lease(fn _epoch ->
+        expire_due_gates(WallyWest.Clock.utc_now())
+        :ok
+      end)
+
     schedule_tick()
     {:ok, %{}}
   end
@@ -146,17 +151,31 @@ defmodule WallyWest.Dispatcher do
 
   @impl true
   def handle_info(:tick, state) do
-    fire_rules(System.monotonic_time(:millisecond))
-    expire_due_gates(WallyWest.Clock.utc_now())
-    expire_due_leases(System.system_time(:millisecond))
+    _ =
+      with_housekeeping_lease(fn _epoch ->
+        fire_rules(System.monotonic_time(:millisecond))
+        expire_due_gates(WallyWest.Clock.utc_now())
+        expire_due_leases(System.system_time(:millisecond))
 
-    if Process.whereis(WallyWest.Runners) do
-      _ = WallyWest.Runners.prune_expired_ephemeral(System.system_time(:millisecond))
-    end
+        if Process.whereis(WallyWest.Runners) do
+          _ = WallyWest.Runners.prune_expired_ephemeral(System.system_time(:millisecond))
+        end
+
+        :ok
+      end)
 
     pump()
     schedule_tick()
     {:noreply, state}
+  end
+
+  defp with_housekeeping_lease(fun) when is_function(fun, 1) do
+    if Code.ensure_loaded?(WallyWest.ClusterLease) and
+         function_exported?(WallyWest.ClusterLease, :with_lease, 3) do
+      WallyWest.ClusterLease.with_lease("dispatcher_housekeeping", 5_000, fun)
+    else
+      fun.(1)
+    end
   end
 
   defp expire_due_gates(now) do
@@ -417,9 +436,10 @@ defmodule WallyWest.Dispatcher do
   end
 
   defp active_jobs(trigger_id) do
-    WallyWest.Queue.list_jobs()
+    trigger_id
+    |> WallyWest.Queue.list_jobs_for_trigger()
     |> Enum.filter(fn job ->
-      job.trigger_id == trigger_id and not Map.get(job, :superseded, false) and
+      not Map.get(job, :superseded, false) and
         job.status in @active_job_statuses
     end)
   end
@@ -428,8 +448,9 @@ defmodule WallyWest.Dispatcher do
     steps = graph_steps(trigger, pipeline)
 
     jobs =
-      WallyWest.Queue.list_jobs()
-      |> Enum.filter(&(&1.trigger_id == trigger.id and not Map.get(&1, :superseded, false)))
+      trigger.id
+      |> WallyWest.Queue.list_jobs_for_trigger()
+      |> Enum.reject(&Map.get(&1, :superseded, false))
 
     continued =
       MapSet.new(
@@ -515,8 +536,9 @@ defmodule WallyWest.Dispatcher do
 
       true ->
         jobs =
-          WallyWest.Queue.list_jobs()
-          |> Enum.filter(&(&1.trigger_id == trigger_id and not Map.get(&1, :superseded, false)))
+          trigger_id
+          |> WallyWest.Queue.list_jobs_for_trigger()
+          |> Enum.reject(&Map.get(&1, :superseded, false))
 
         steps =
           if is_map(pipeline) do
@@ -543,9 +565,7 @@ defmodule WallyWest.Dispatcher do
 
     if is_map(trigger) and is_map(pipeline) and trigger.rule != true and
          Map.get(trigger, :downstream_fired) != true do
-      jobs =
-        WallyWest.Queue.list_jobs()
-        |> Enum.filter(&(&1.trigger_id == trigger_id))
+      jobs = WallyWest.Queue.list_jobs_for_trigger(trigger_id)
 
       status = WallyWest.Run.derive(%{steps: graph_steps(trigger, pipeline)}, jobs)
 
@@ -659,8 +679,9 @@ defmodule WallyWest.Dispatcher do
   defp consumer_label(_), do: "pipeline"
 
   defp parent_log_job(trigger_id) when is_binary(trigger_id) do
-    WallyWest.Queue.list_jobs()
-    |> Enum.filter(&(&1.trigger_id == trigger_id and not Map.get(&1, :superseded, false)))
+    trigger_id
+    |> WallyWest.Queue.list_jobs_for_trigger()
+    |> Enum.reject(&Map.get(&1, :superseded, false))
     |> Enum.sort_by(
       fn job ->
         case Map.get(job, :finished_at) do
@@ -745,9 +766,11 @@ defmodule WallyWest.Dispatcher do
     end
   end
 
-  defp find_trigger(id) do
-    Enum.find(WallyWest.Queue.list_triggers(), &(&1.id == id))
+  defp find_trigger(id) when is_binary(id) do
+    WallyWest.Queue.get_trigger(id)
   end
+
+  defp find_trigger(_), do: nil
 
   defp schedule_tick do
     Process.send_after(self(), :tick, Application.get_env(:wally_west, :tick_ms, 1_000))
