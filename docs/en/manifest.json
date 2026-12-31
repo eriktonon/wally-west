@@ -107,16 +107,28 @@
       "tags": ["backup", "restore", "upgrade", "rollback", "rotation"]
     },
     {
-      "slug": "roadmap-limites-e-features",
-      "title": "Roadmap, limits and features that are not supported yet",
-      "summary": "Matrix of capabilities delivered in v0.9.0 (CI/CD-First Plugin SDK #/plugins, 3 bundled Layer 1 plugins, strict :verify_peer TLS + PQC, fail-closed RBAC hardening, 14-tool MCP Server, Studio Templates & Actions, outbound ScmPoller, k8s, vault rekey) versus the v1.0.0+ roadmap.",
+      "slug": "modo-cluster-ha-postgres-s3-e-migracao",
+      "title": "Stateless Cluster HA Mode, PostgreSQL 16, Direct S3 and Migration",
+      "summary": "Decision matrix across the 3 operational modes, active-active Cluster HA with PostgreSQL 16 + PgBouncer, lossless wally storage migrate (DETS -> Postgres), direct 5-minute SigV4 Pre-Signed S3, L1/L2 .tar.gz build cache, and KEDA ScaledJob ephemeral runners.",
       "category": "operacao-e-deploy",
       "order": 6,
+      "file": "02-operacao-e-deploy/modo-cluster-ha-postgres-s3-e-migracao.md",
+      "reading_minutes": 10,
+      "related_route": "#/integracoes",
+      "related_label": "Inspect Storage & Cluster",
+      "tags": ["cluster-ha", "postgres", "pgbouncer", "s3-presigned", "keda"]
+    },
+    {
+      "slug": "roadmap-limites-e-features",
+      "title": "Roadmap, limits and features that are not supported yet",
+      "summary": "Matrix of delivered capabilities (Stateless Cluster HA PostgreSQL 16 + PgBouncer + Pre-Signed S3 + L1/L2 Cache + KEDA ScaledJob, CI/CD-First Plugin SDK #/plugins, strict :verify_peer TLS + PQC, fail-closed RBAC, 14-tool MCP Server) versus the v1.1.0+ roadmap.",
+      "category": "operacao-e-deploy",
+      "order": 7,
       "file": "02-operacao-e-deploy/roadmap-limites-e-features.md",
       "reading_minutes": 5,
       "related_route": "#/docs/backup-restore-upgrade-e-rotacao",
       "related_label": "Open the backup runbook",
-      "tags": ["roadmap", "feature", "limits", "kubernetes", "v0.9.0"]
+      "tags": ["roadmap", "feature", "limits", "kubernetes", "cluster-ha"]
     },
     {
       "slug": "criando-pipeline-e-step-shell",

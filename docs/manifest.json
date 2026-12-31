@@ -143,11 +143,29 @@
       ]
     },
     {
-      "slug": "roadmap-limites-e-features",
-      "title": "Roadmap, limites e features ainda não suportadas",
-      "summary": "Matriz do que já está entregue na v0.9.0 (SDK de Plugins CI/CD-First #/plugins, 3 plugins nativos Camada 1, TLS :verify_peer + PQC, hardening RBAC fail-closed, Servidor MCP 14 tools, Modelos & Actions, ScmPoller, k8s e rekey) versus o roadmap v1.0.0+.",
+      "slug": "modo-cluster-ha-postgres-s3-e-migracao",
+      "title": "Modo Cluster HA Stateless, PostgreSQL 16, S3 Direto e Migração",
+      "summary": "Matriz dos 3 modos operacionais, subida do Cluster HA ativo-ativo com PostgreSQL 16 + PgBouncer, migração lossless wally storage migrate (DETS -> Postgres), S3 SigV4 pré-assinado, cache L1/L2 .tar.gz e runners efêmeros KEDA ScaledJob.",
       "category": "operacao-e-deploy",
       "order": 6,
+      "file": "02-operacao-e-deploy/modo-cluster-ha-postgres-s3-e-migracao.md",
+      "reading_minutes": 10,
+      "related_route": "#/integracoes",
+      "related_label": "Inspecionar Armazenamento e Cluster",
+      "tags": [
+        "cluster-ha",
+        "postgres",
+        "pgbouncer",
+        "s3-presigned",
+        "keda"
+      ]
+    },
+    {
+      "slug": "roadmap-limites-e-features",
+      "title": "Roadmap, limites e features ainda não suportadas",
+      "summary": "Matriz do que já está entregue (Cluster HA Stateless PostgreSQL 16 + PgBouncer + S3 pré-assinado + Cache L1/L2 + KEDA ScaledJob, SDK de Plugins #/plugins, TLS :verify_peer + PQC, RBAC fail-closed e MCP 14 tools) versus o roadmap v1.1.0+.",
+      "category": "operacao-e-deploy",
+      "order": 7,
       "file": "02-operacao-e-deploy/roadmap-limites-e-features.md",
       "reading_minutes": 5,
       "related_route": "#/docs/backup-restore-upgrade-e-rotacao",
@@ -157,7 +175,7 @@
         "feature",
         "limites",
         "kubernetes",
-        "v0.9.0"
+        "cluster-ha"
       ]
     },
     {
