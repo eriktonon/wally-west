@@ -6,6 +6,31 @@ Na versão `v0.9.0`, o mesmo artefato OCI assume três papéis operacionais dist
 
 ---
 
+## Mapa Visual das Topologias de Implantação (`Single` ➔ `Single + Salus PQC` ➔ `Cluster HA`)
+
+Os três diagramas animados abaixo mostram os componentes isolados e o fluxo de dados em tempo real em cada estágio de evolução da plataforma:
+
+### Modo 1 — Single-Node Zero-SQL (`✅ Suportado na v0.9.0` · `WALLY_ROLE=all`)
+
+Operação autocontida em um único container com autenticação local (`LocalBearer`), fila viva `ETS` (`< 70 ms`), cofre `AES-256-GCM`, runner embutido e persistência local `DETS` sem nenhum banco externo:
+
+![Arquitetura 1 — Modo Single-Node Zero-SQL](../.github/assets/architecture/wally-diagrama-01-single.gif)
+
+### Modo 2 — Single-Node + Salus IAM Pós-Quântico (`✅ Suportado na v0.9.0`)
+
+O plano de controle do Wally West permanece Zero-SQL em nó único (`replicas: 1`), delegando autenticação corporativa pós-quântica (`TLS 1.3 X25519MLKEM768`, `ML-DSA-65` / `RFC 10073`, `OAuth 2.1 DPoP`, `Zanzibar ReBAC` e trilha `WORM SLH-DSA`) ao **Salus IAM Auth** e despachando builds para uma frota distribuída de runners remotos (`WALLY_ROLE=runner`):
+
+![Arquitetura 2 — Modo Single + Salus IAM Pós-Quântico](../.github/assets/architecture/wally-diagrama-02-single-salus.gif)
+
+### Modo 3 — Cluster Ultraescalável Ativo-Ativo HA (`🚀 Feature Planejada — Roadmap v1.0.0+`)
+
+> [!IMPORTANT]
+> **Status — Feature Planejada (`Roadmap v1.0.0+`, rastreada nas Issues [#13](https://github.com/eriktonon/wally-west/issues/13), [#2](https://github.com/eriktonon/wally-west/issues/2), [#3](https://github.com/eriktonon/wally-west/issues/3) e [#4](https://github.com/eriktonon/wally-west/issues/4))**: na `v0.9.0` atual, o controlador opera em `replicas: 1` sobre `DETS`. Esta feature adiciona a porta `WALLY_STORAGE_DRIVER=dets | postgres` (`Postgrex` `FOR UPDATE SKIP LOCKED` + `PgBouncer` + `LISTEN/NOTIFY` multi-pod + migração `./bin/wally storage migrate`), runners efêmeros KEDA (`--once` `scale-to-zero`) e transferência direta `Runner <-> S3/MinIO` via URLs pré-assinadas de `5 min` (`0 MB` de artefato na RAM do controlador):
+
+![Arquitetura 3 [FEATURE v1.0+] — Modo Cluster Ultraescalável Ativo-Ativo HA](../.github/assets/architecture/wally-diagrama-03-cluster.gif)
+
+---
+
 ## 1. Visão Arquitetural e Princípios do Motor BEAM/OTP 27
 
 ### 1.1 Binário OTP Polimórfico (`WALLY_ROLE`)
