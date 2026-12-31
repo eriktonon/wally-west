@@ -115,7 +115,7 @@ defmodule WallyWest.DispatchTest do
     refute WallyWest.RedisQueue in names
     assert WallyWest.health().queue == "ets"
     assert WallyWest.health().redis == false
-    refute WallyWest.RedisQueue.enabled?()
+    assert WallyWest.Storage.driver() in [:dets, :postgres]
   end
 
   defp without_forge_env(fun) do

@@ -61,6 +61,7 @@ RUN apk upgrade --no-cache \
       tar \
       bash \
       docker-cli \
+      'sqlite-libs>=3.54.1-r2' \
     && git config --system --add safe.directory '*' \
     && addgroup -g 1000 wally \
     && adduser -D -H -u 1000 -G wally -h /app -s /bin/sh wally \

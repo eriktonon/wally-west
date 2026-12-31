@@ -1,0 +1,42 @@
+# ==============================================================================
+# Wally West v1.0.0 — Controller PodDisruptionBudget & ClusterIP Service
+# ==============================================================================
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: wally-controller-pdb
+  namespace: wally-system
+  labels:
+    app.kubernetes.io/name: wally-west
+    app.kubernetes.io/component: controller
+    app.kubernetes.io/version: "1.0.0"
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: wally-west
+      app.kubernetes.io/component: controller
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: wally-controller
+  namespace: wally-system
+  labels:
+    app.kubernetes.io/name: wally-west
+    app.kubernetes.io/component: controller
+    app.kubernetes.io/version: "1.0.0"
+  annotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/port: "8390"
+    prometheus.io/path: "/metrics"
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: wally-west
+    app.kubernetes.io/component: controller
+  ports:
+    - name: http
+      port: 8390
+      targetPort: http
+      protocol: TCP

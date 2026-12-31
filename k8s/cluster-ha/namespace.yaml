@@ -1,0 +1,17 @@
+# ==============================================================================
+# Wally West v1.0.0 — Cluster HA Namespace (Kubernetes PodSecurity: restricted)
+# ==============================================================================
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: wally-system
+  labels:
+    app.kubernetes.io/name: wally-west
+    app.kubernetes.io/part-of: wally-west
+    app.kubernetes.io/version: "1.0.0"
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/audit-version: latest
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/warn-version: latest
