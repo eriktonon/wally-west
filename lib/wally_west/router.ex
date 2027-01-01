@@ -4868,12 +4868,14 @@ defmodule WallyWest.Router do
     exit_code = Map.get(body, "exit_code")
     error = Map.get(body, "error")
     log = Map.get(body, "log")
+    full_log = Map.get(body, "full_log")
     source_status = Map.get(body, "source_status")
     raw_tests = Map.get(body, "tests")
 
     with true <- is_nil(exit_code) or is_integer(exit_code),
          true <- is_nil(error) or (is_binary(error) and byte_size(error) <= 128),
          true <- is_nil(log) or is_binary(log),
+         true <- is_nil(full_log) or is_binary(full_log),
          true <-
            is_nil(source_status) or source_status in ["open", "pending", "cloned", "failed"],
          {:ok, clean_tests} <- normalize_finish_tests(raw_tests) do
@@ -4884,6 +4886,7 @@ defmodule WallyWest.Router do
           error: error,
           log: log
         }
+        |> maybe_put_outcome(:full_log, full_log)
         |> maybe_put_outcome(:source_status, source_status)
         |> maybe_put_outcome(:tests, clean_tests)
 

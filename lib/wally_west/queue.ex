@@ -1164,12 +1164,21 @@ defmodule WallyWest.Queue do
 
       job ->
         trailing_chunk = Map.get(outcome, :log)
+        full_log = Map.get(outcome, :full_log)
+        limit = job_log_limit(job)
 
-        next_log =
+        base_next =
           if is_binary(trailing_chunk) and trailing_chunk != "" do
-            append_incremental_log(job.log, trailing_chunk, job_log_limit(job))
+            append_incremental_log(job.log, trailing_chunk, limit)
           else
             job.log || ""
+          end
+
+        next_log =
+          if is_binary(full_log) and byte_size(full_log) > byte_size(base_next) do
+            append_incremental_log("", full_log, limit)
+          else
+            base_next
           end
 
         delta = compute_log_delta(job.log, next_log)
@@ -4464,12 +4473,21 @@ defmodule WallyWest.Queue do
       job ->
         live_log = WallyWest.PubSub.get_live_log(job.id) || job.log || ""
         trailing_chunk = Map.get(outcome, :log)
+        full_log = Map.get(outcome, :full_log)
+        limit = job_log_limit(job)
 
-        next_log =
+        base_next =
           if is_binary(trailing_chunk) and trailing_chunk != "" do
-            append_incremental_log(live_log, trailing_chunk, job_log_limit(job))
+            append_incremental_log(live_log, trailing_chunk, limit)
           else
             live_log
+          end
+
+        next_log =
+          if is_binary(full_log) and byte_size(full_log) > byte_size(base_next) do
+            append_incremental_log("", full_log, limit)
+          else
+            base_next
           end
 
         delta = compute_log_delta(live_log, next_log)

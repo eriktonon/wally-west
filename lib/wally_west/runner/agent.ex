@@ -982,6 +982,8 @@ defmodule WallyWest.Runner.Agent do
             unsent_delta = compute_unsent_delta(lease_id, Map.get(outcome, :log) || "")
             trailing = combine_log_parts(flushed_ws_buf, unsent_delta)
 
+            full_log = Map.get(outcome, :log)
+
             finish_payload =
               %{
                 "lease_epoch" => lease_epoch,
@@ -990,7 +992,8 @@ defmodule WallyWest.Runner.Agent do
                 "error" => Map.get(outcome, :error),
                 "source_status" => Map.get(outcome, :source_status),
                 "tests" => Map.get(outcome, :tests),
-                "log" => if(trailing == "", do: nil, else: trailing)
+                "log" => if(trailing == "", do: nil, else: trailing),
+                "full_log" => if(is_binary(full_log) and full_log != "", do: full_log, else: nil)
               }
               |> maybe_put_dynamic_child_json(outcome)
 

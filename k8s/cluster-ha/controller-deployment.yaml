@@ -60,6 +60,10 @@ spec:
     spec:
       serviceAccountName: wally-controller-sa
       automountServiceAccountToken: false
+      dnsConfig:
+        options:
+          - name: ndots
+            value: "2"
       terminationGracePeriodSeconds: 60
       topologySpreadConstraints:
         - maxSkew: 1

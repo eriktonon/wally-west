@@ -57,6 +57,10 @@ spec:
       spec:
         serviceAccountName: wally-runner-sa
         automountServiceAccountToken: false
+        dnsConfig:
+          options:
+            - name: ndots
+              value: "2"
         restartPolicy: Never
         terminationGracePeriodSeconds: 60
         securityContext:
