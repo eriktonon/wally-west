@@ -13,6 +13,27 @@ wally_role =
     other -> raise "invalid WALLY_ROLE: #{inspect(other)} (expected all, controller, or runner)"
   end
 
+raw_storage_driver =
+  case System.get_env("WALLY_STORAGE_DRIVER") do
+    val when is_binary(val) -> String.downcase(String.trim(val))
+    _ -> ""
+  end
+
+storage_driver =
+  case raw_storage_driver do
+    "" ->
+      :dets
+
+    "dets" ->
+      :dets
+
+    pg when pg in ["postgres", "postgresql"] ->
+      :postgres
+
+    other ->
+      raise "invalid WALLY_STORAGE_DRIVER: #{inspect(other)} (expected dets or postgres)"
+  end
+
 if config_env() == :prod and wally_role != "runner" do
   master_key =
     case System.get_env("WALLY_MASTER_KEY") do
@@ -22,6 +43,24 @@ if config_env() == :prod and wally_role != "runner" do
 
   if byte_size(master_key) < 16 do
     raise "WALLY_MASTER_KEY obrigatoria em producao (minimo 16 bytes; gere com: openssl rand -hex 32)"
+  end
+
+  if storage_driver == :postgres do
+    db_url =
+      case System.get_env("WALLY_DATABASE_URL") do
+        val when is_binary(val) -> String.trim(val)
+        _ -> ""
+      end
+
+    pg_host =
+      case System.get_env("WALLY_PG_HOST") do
+        val when is_binary(val) -> String.trim(val)
+        _ -> ""
+      end
+
+    if db_url == "" and pg_host == "" do
+      raise "WALLY_DATABASE_URL (ou WALLY_PG_HOST) obrigatoria em producao quando WALLY_STORAGE_DRIVER=postgres"
+    end
   end
 end
 
@@ -187,6 +226,7 @@ if config_env() != :test do
 
   config :wally_west,
     role: wally_role,
+    storage_driver: storage_driver,
     store_path: store_path,
     integrations_store_path: integrations_store_path,
     runners_store_path: runners_store_path,
@@ -194,6 +234,65 @@ if config_env() != :test do
     cache_dir: cache_dir,
     cache_max_bytes: cache_max_bytes,
     scm_object_dir: scm_object_dir
+
+  if db_url = System.get_env("WALLY_DATABASE_URL") do
+    trimmed_db_url = String.trim(db_url)
+    if trimmed_db_url != "", do: config(:wally_west, database_url: trimmed_db_url)
+  end
+
+  if db_pool = System.get_env("WALLY_DATABASE_POOL_SIZE") do
+    case Integer.parse(String.trim(db_pool)) do
+      {n, ""} when n >= 1 and n <= 256 -> config :wally_west, database_pool_size: n
+      _ -> :ok
+    end
+  end
+
+  if db_prepare = System.get_env("WALLY_DATABASE_PREPARE") do
+    case String.downcase(String.trim(db_prepare)) do
+      "" ->
+        :ok
+
+      "unnamed" ->
+        config :wally_west, database_prepare: :unnamed
+
+      "named" ->
+        config :wally_west, database_prepare: :named
+
+      other ->
+        raise "invalid WALLY_DATABASE_PREPARE: #{inspect(other)} (expected unnamed or named)"
+    end
+  end
+
+  if db_ssl = System.get_env("WALLY_DATABASE_SSL") do
+    case String.downcase(String.trim(db_ssl)) do
+      v when v in ["true", "1", "yes", "require"] -> config :wally_west, database_ssl: true
+      v when v in ["false", "0", "no", "disable"] -> config :wally_west, database_ssl: false
+      _ -> :ok
+    end
+  end
+
+  if runner_once = System.get_env("WALLY_RUNNER_ONCE") do
+    case String.downcase(String.trim(runner_once)) do
+      v when v in ["true", "1", "yes"] -> config :wally_west, runner_once: true
+      v when v in ["false", "0", "no"] -> config :wally_west, runner_once: false
+      _ -> :ok
+    end
+  end
+
+  if runner_idle = System.get_env("WALLY_RUNNER_IDLE_TIMEOUT_MS") do
+    case Integer.parse(String.trim(runner_idle)) do
+      {ms, ""} when ms >= 10 -> config :wally_west, runner_idle_timeout_ms: ms
+      _ -> :ok
+    end
+  end
+
+  if s3_pub_ep = System.get_env("WALLY_ARTIFACT_S3_PUBLIC_ENDPOINT") do
+    trimmed_pub_ep = String.trim(s3_pub_ep)
+
+    if trimmed_pub_ep != "" do
+      config(:wally_west, artifact_s3_public_endpoint: trimmed_pub_ep)
+    end
+  end
 
   if controller_url = System.get_env("WALLY_CONTROLLER_URL") do
     trimmed_url = String.trim(controller_url)

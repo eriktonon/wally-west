@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "feat/**"]
     tags: ["v*"]
   pull_request:
     branches: [main]
@@ -30,6 +30,20 @@ jobs:
     name: Lint (C, JS & Elixir) and ExUnit
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16.16-alpine3.25
+        env:
+          POSTGRES_USER: wally
+          POSTGRES_PASSWORD: wally_ci_test_password
+          POSTGRES_DB: wally_west_test
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd="pg_isready -U wally -d wally_west_test"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -54,7 +68,9 @@ jobs:
       - name: Check C helper and Elixir formatting, then run ExUnit
         run: |
           docker run --rm \
+            --network host \
             -e MIX_ENV=test \
+            -e WALLY_TEST_POSTGRES_URL="postgres://wally:wally_ci_test_password@127.0.0.1:5432/wally_west_test" \
             -e HEX_HTTP_CONCURRENCY \
             -e HEX_HTTP_TIMEOUT \
             -v "${GITHUB_WORKSPACE}:/src:ro" \

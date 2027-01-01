@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# wally — Official CLI for Wally West v0.9.0 (Elixir/OTP Zero-SQL CI/CD Engine)
+# wally — Official CLI for Wally West v1.2.0 (Elixir/OTP Zero-SQL & Cluster HA CI/CD Engine)
 # Requires: bash, curl, jq, sha256sum (or shasum)
 # ==============================================================================
 set -euo pipefail
 
-WALLY_CLI_VERSION="0.9.0"
+WALLY_CLI_VERSION="1.2.0"
 WALLY_URL="${WALLY_URL:-http://127.0.0.1:8390}"
 WALLY_URL="${WALLY_URL%/}"
 
@@ -144,7 +144,8 @@ Uso:
   wally logs <run-id-ou-job-id> [--follow]
   wally plugins|actions list [--category <cat>] [--source all|builtin|custom]           # Step Actions
   wally plugins|actions get <nome@versao | nome> [versao]                               # Step Actions
-  wally plugin-packages install <arquivo.tgz> --sha256 <hex> [--actor <nome>] [--force-downgrade]  # SDK v1
+  wally plugin-packages install <arquivo.tgz> --sha256 <hex> [--signature <sig>] [--key-id <id>] [--actor <nome>] [--force-downgrade]  # SDK v1
+  wally plugin-packages install-oci <oci://registry/repo@sha256:...> [--signature <sig>] [--key-id <id>] [--actor <nome>] [--force-downgrade]
   wally plugin-packages catalog
   wally plugin-packages install-bundled <id> [--actor <nome>] [--force-downgrade]
   wally plugin-packages list
@@ -159,6 +160,8 @@ Uso:
   wally marketplace show <slug> [--lang pt-BR|en]
   wally marketplace init <slug> [-o <arquivo=.wally.json>] [--name <nome>] [--lang pt-BR|en] [--force] [--apply]
   wally mcp [--url <url>]
+  wally storage status
+  wally storage migrate [--from dets] [--to postgres] [--database-url <url>] [--offline]
   wally backup [destino.tgz]
   wally help | --help | --version
 
@@ -320,7 +323,7 @@ offline_lint_file() {
       def known_pipe_key($k):
         (["$schema","name","env","steps","branches","every_seconds","schedule","concurrency","on","parameters","keep_runs","keep_days","acl","runs_on","id","inserted_at","created_at","updated_at","schema_version","definition_hash","origin","provider","repo","file_path","last_run","next_fire_at","action"] | index($k) != null) or ($k | startswith("x_"));
       def known_step_key($k):
-        (["key","name","commands","uses","with","approval","needs","timeout_seconds","max_log_bytes","image","network","services","if","continue_on_error","paths","cache","retry","reports","runs_on","env","source"] | index($k) != null) or ($k | startswith("x_"));
+        (["key","name","commands","uses","with","approval","needs","timeout_seconds","max_log_bytes","image","network","services","if","continue_on_error","paths","cache","retry","reports","runs_on","env","source","strategy","allow_dynamic_steps","id_token","permissions","environment","secrets"] | index($k) != null) or ($k | startswith("x_"));
       def step_hint($k):
         if (["artifacts","artifact","artifact_paths","outputs"] | index($k) != null) then " Para arquivar artefatos entre steps, use \"paths\"."
         elif (["script","run","cmd","command"] | index($k) != null) then " Para declarar comandos shell, use \"commands\"."
@@ -379,8 +382,8 @@ offline_lint_file() {
                   | (if (($s.name | type) != "string") or (($s.name | trim | length) == 0) or (($s.name | trim | length) > 80) then
                       . + [err("INVALID_PIPELINE"; "\($loc): \"name\" obrigatorio (1..80 caracteres).")]
                     else . end)
-                  | (if ($s | has("uses")) and ($s.uses != null) and ((($s.uses | type) != "string") or (($s.uses | trim | test("^[a-z][a-z0-9-]{0,63}@[1-9][0-9]*$")) | not)) then
-                      . + [err("INVALID_USES"; "\($loc): \"uses\" deve seguir nome@versao.")]
+                  | (if ($s | has("uses")) and ($s.uses != null) and ((($s.uses | type) != "string") or ((($s.uses | trim | test("^[a-z][a-z0-9-]{0,63}@[1-9][0-9]*$")) or ($s.uses | trim | test("^(github|gitlab|azure_devops|azuredevops|bitbucket):[A-Za-z0-9._/-]+@([0-9a-fA-F]{40}|v?[0-9]+\\.[0-9]+(\\.[0-9]+)?(-[A-Za-z0-9._-]+)?)$"))) | not)) then
+                      . + [err("INVALID_USES"; "\($loc): \"uses\" deve seguir nome@versao ou <provider>:<repo>/<path>@<sha-ou-tag>.")]
                     else . end)
                   | (
                       (($s.approval == true) or (($s.approval | type) == "object") or (($s.uses | type) == "string" and ($s.uses | trim | length) > 0)) as $exempt
@@ -1507,11 +1510,15 @@ cmd_plugin_packages() {
 
   case "${action}" in
     install)
-      local tgz_file="" sha256="" actor="" force_downgrade="0"
+      local tgz_file="" sha256="" sig="" key_id="" actor="" force_downgrade="0"
       while [ $# -gt 0 ]; do
         case "$1" in
           --sha256)
             shift; sha256="${1:-}" ;;
+          --signature)
+            shift; sig="${1:-}" ;;
+          --key-id)
+            shift; key_id="${1:-}" ;;
           --actor)
             shift; actor="${1:-}" ;;
           --force-downgrade)
@@ -1544,6 +1551,12 @@ cmd_plugin_packages() {
         -H "X-Wally-Package-Sha256: ${sha256}"
         --data-binary "@${tgz_file}"
       )
+      if [ -n "${sig}" ]; then
+        curl_args+=(-H "X-Wally-Package-Signature: ${sig}")
+      fi
+      if [ -n "${key_id}" ]; then
+        curl_args+=(-H "X-Wally-Package-Key-Id: ${key_id}")
+      fi
       if [ -n "${actor}" ]; then
         curl_args+=(-H "X-Wally-Actor: ${actor}")
       fi
@@ -1557,6 +1570,46 @@ cmd_plugin_packages() {
       fi
       if [ "${HTTP_CODE}" != "200" ] && [ "${HTTP_CODE}" != "201" ]; then
         die "POST /api/v1/plugin-packages retornou HTTP ${HTTP_CODE}: $(cat "${WALLY_CLI_TMP}/resp.body")"
+      fi
+      jq . "${WALLY_CLI_TMP}/resp.body"
+      ;;
+
+    install-oci)
+      local oci_ref="" sig="" key_id="" actor="" force_downgrade="false"
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --signature)
+            shift; sig="${1:-}" ;;
+          --key-id)
+            shift; key_id="${1:-}" ;;
+          --actor)
+            shift; actor="${1:-}" ;;
+          --force-downgrade)
+            force_downgrade="true" ;;
+          -*)
+            die "opcao desconhecida em plugin-packages install-oci: $1" ;;
+          *)
+            if [ -z "${oci_ref}" ]; then oci_ref="$1"; else die "argumento extra: $1"; fi ;;
+        esac
+        shift || true
+      done
+
+      [ -n "${oci_ref}" ] || die "uso: wally plugin-packages install-oci <oci://registry/repo@sha256:...>"
+      jq -n \
+        --arg oci_ref "${oci_ref}" \
+        --arg sig "${sig}" \
+        --arg kid "${key_id}" \
+        --arg actor "${actor}" \
+        --argjson fd "${force_downgrade}" \
+        '{oci_ref: $oci_ref, force_downgrade: $fd}
+         | if ($sig | length) > 0 then . + {signature: $sig} else . end
+         | if ($kid | length) > 0 then . + {signer_key_id: $kid} else . end
+         | if ($actor | length) > 0 then . + {actor: $actor} else . end' \
+        > "${WALLY_CLI_TMP}/oci_install.json"
+
+      api_call POST "/api/v1/plugin-packages/oci" "${WALLY_CLI_TMP}/oci_install.json"
+      if [ "${HTTP_CODE}" != "200" ] && [ "${HTTP_CODE}" != "201" ]; then
+        die "POST /api/v1/plugin-packages/oci retornou HTTP ${HTTP_CODE}: $(cat "${WALLY_CLI_TMP}/resp.body")"
       fi
       jq . "${WALLY_CLI_TMP}/resp.body"
       ;;
@@ -1747,6 +1800,112 @@ cmd_plugin_packages() {
   esac
 }
 
+cmd_storage() {
+  local action="${1:-status}"
+  if [ $# -gt 0 ]; then
+    shift
+  fi
+
+  case "${action}" in
+    status)
+      require_bins
+      api_call GET "/api/v1/system/storage"
+      if [ "${HTTP_CODE}" != "200" ]; then
+        die "GET /api/v1/system/storage retornou HTTP ${HTTP_CODE}: $(cat "${WALLY_CLI_TMP}/resp.body")"
+      fi
+      jq . "${WALLY_CLI_TMP}/resp.body"
+      ;;
+
+    migrate)
+      local from_drv="dets"
+      local to_drv="postgres"
+      local db_url=""
+      local offline=0
+
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --from)
+            [ $# -ge 2 ] || die "flag $1 requer valor (dets)"
+            from_drv="$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')"
+            shift 2
+            ;;
+          --to)
+            [ $# -ge 2 ] || die "flag $1 requer valor (postgres)"
+            to_drv="$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')"
+            shift 2
+            ;;
+          --database-url)
+            [ $# -ge 2 ] || die "flag $1 requer a URL PostgreSQL"
+            db_url="$2"
+            shift 2
+            ;;
+          --offline)
+            offline=1
+            shift
+            ;;
+          -h|--help)
+            usage
+            return 0
+            ;;
+          *)
+            die "opcao desconhecida em storage migrate: $1"
+            ;;
+        esac
+      done
+
+      [ "${from_drv}" = "dets" ] || die "origem invalida em storage migrate: '${from_drv}' (esperado: dets)"
+      case "${to_drv}" in
+        postgres|postgresql) to_drv="postgres" ;;
+        *) die "destino invalido em storage migrate: '${to_drv}' (esperado: postgres)" ;;
+      esac
+
+      if [ "${offline}" -eq 1 ]; then
+        local effective_db_url="${db_url:-${WALLY_DATABASE_URL:-}}"
+        local release_bin="${WALLY_RELEASE_BIN:-/app/bin/wally_west}"
+        if [ -x "${release_bin}" ]; then
+          if [ -n "${effective_db_url}" ]; then
+            WALLY_DATABASE_URL="${effective_db_url}" "${release_bin}" eval 'WallyWest.Storage.Migrator.cli_main()'
+          else
+            "${release_bin}" eval 'WallyWest.Storage.Migrator.cli_main()'
+          fi
+          return $?
+        elif command -v mix >/dev/null 2>&1 && [ -f "./mix.exs" ]; then
+          if [ -n "${effective_db_url}" ]; then
+            WALLY_DATABASE_URL="${effective_db_url}" mix run --no-start -e 'WallyWest.Storage.Migrator.cli_main()'
+          else
+            mix run --no-start -e 'WallyWest.Storage.Migrator.cli_main()'
+          fi
+          return $?
+        else
+          die "binario /app/bin/wally_west nao encontrado para migracao --offline"
+        fi
+      fi
+
+      require_bins
+      jq -n \
+        --arg from "${from_drv}" \
+        --arg to "${to_drv}" \
+        --arg db_url "${db_url}" \
+        '{from: $from, to: $to}
+         | if ($db_url | length) > 0 then . + {database_url: $db_url} else . end' \
+        > "${WALLY_CLI_TMP}/storage_migrate.json"
+
+      api_call POST "/api/v1/system/storage/migrate" "${WALLY_CLI_TMP}/storage_migrate.json"
+      if [ "${HTTP_CODE}" != "200" ]; then
+        die "POST /api/v1/system/storage/migrate retornou HTTP ${HTTP_CODE}: $(cat "${WALLY_CLI_TMP}/resp.body")"
+      fi
+      jq . "${WALLY_CLI_TMP}/resp.body"
+      ;;
+
+    -h|--help|help)
+      usage
+      ;;
+    *)
+      die "subcomando desconhecido em storage: '${action}' (esperado: status | migrate)"
+      ;;
+  esac
+}
+
 main() {
   local sub="${1:-help}"
   if [ $# -gt 0 ]; then
@@ -1780,6 +1939,9 @@ main() {
       ;;
     mcp)
       cmd_mcp "$@"
+      ;;
+    storage)
+      cmd_storage "$@"
       ;;
     backup)
       cmd_backup "$@"

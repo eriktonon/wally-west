@@ -14,7 +14,8 @@ defmodule WallyWest.PluginsMcpMarketplaceV060Test do
     "oci-hardened-build@1",
     "eks-rollout@1",
     "aks-rollout@1",
-    "node-ci-guard@1"
+    "node-ci-guard@1",
+    "cosign-attest@1"
   ]
 
   @marketplace_slugs [
@@ -40,7 +41,8 @@ defmodule WallyWest.PluginsMcpMarketplaceV060Test do
     "wally_list_runs",
     "wally_trigger_run",
     "wally_cancel_run",
-    "wally_decide_approval"
+    "wally_decide_approval",
+    "wally_simulate_dag"
   ]
 
   @env_vars ~w(
@@ -881,7 +883,7 @@ defmodule WallyWest.PluginsMcpMarketplaceV060Test do
       # tools/list (14 tools)
       tools_resp = mcp_rpc!(%{"jsonrpc" => "2.0", "id" => 3, "method" => "tools/list"})
       tools = tools_resp["result"]["tools"]
-      assert length(tools) == 14
+      assert length(tools) == 15
       assert Enum.map(tools, & &1["name"]) == @expected_mcp_tools
 
       # resources/list + resources/templates/list + resources/read nas 4 URIs

@@ -4,7 +4,7 @@ defmodule WallyWest.MixProject do
   def project do
     [
       app: :wally_west,
-      version: "0.9.0",
+      version: "1.2.0",
       elixir: "~> 1.17",
       start_permanent: Mix.env() == :prod,
       source_url: "https://github.com/eriktonon/wally-west",
@@ -19,7 +19,7 @@ defmodule WallyWest.MixProject do
 
   def application do
     [
-      extra_applications: [:logger, :crypto, :inets, :ssl, :xmerl],
+      extra_applications: [:logger, :crypto, :public_key, :inets, :ssl, :xmerl],
       mod: {WallyWest.Application, []}
     ]
   end
@@ -30,6 +30,9 @@ defmodule WallyWest.MixProject do
       {:plug, "~> 1.16"},
       {:jason, "~> 1.4"},
       {:telemetry, "~> 1.0"},
+      {:postgrex, "~> 0.23.1"},
+      {:db_connection, "~> 2.10.3"},
+      {:decimal, "~> 3.2.1"},
       {:sobelow, "~> 0.13", only: [:dev, :test], runtime: false}
     ]
   end

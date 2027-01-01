@@ -96,15 +96,32 @@ defmodule WallyWest.Integrations do
   def reload, do: GenServer.call(__MODULE__, :reload)
   def rekey, do: GenServer.call(__MODULE__, :rekey)
 
+  def reload_cache_from_storage do
+    if Process.whereis(__MODULE__) && Process.whereis(__MODULE__) != self() do
+      GenServer.call(__MODULE__, :reload_cache_from_storage)
+    else
+      :ok
+    end
+  end
+
   def dets_healthy? do
-    not dets_enabled?() or dets_open?()
+    if WallyWest.Storage.postgres?() do
+      WallyWest.Storage.Postgres.healthy?()
+    else
+      not dets_enabled?() or dets_open?()
+    end
   end
 
   def snapshot(dest_path) when is_binary(dest_path) and dest_path != "" do
-    if Process.whereis(__MODULE__) do
-      GenServer.call(__MODULE__, {:snapshot, dest_path})
-    else
-      if dets_enabled?(), do: {:error, :store_not_open}, else: :disabled
+    cond do
+      WallyWest.Storage.postgres?() ->
+        :disabled
+
+      Process.whereis(__MODULE__) != nil ->
+        GenServer.call(__MODULE__, {:snapshot, dest_path})
+
+      true ->
+        if dets_enabled?(), do: {:error, :store_not_open}, else: :disabled
     end
   end
 
@@ -263,26 +280,46 @@ defmodule WallyWest.Integrations do
   def list_refs(_provider, _repo, _env), do: {:error, :invalid_source}
 
   def list_secrets(env \\ System.get_env()) when is_map(env) do
-    GenServer.call(__MODULE__, {:list_secrets, pack_env_for_call(env)})
+    list_workspace_secrets("default", env)
+  end
+
+  def list_workspace_secrets(workspace_id, env \\ System.get_env())
+      when is_binary(workspace_id) and is_map(env) do
+    ws = WallyWest.Workspaces.normalize_workspace_id(workspace_id)
+    GenServer.call(__MODULE__, {:list_secrets, ws, pack_env_for_call(env)})
   end
 
   def put_secret(name, value, scope \\ %{}) do
     attrs = if is_map(scope) and not is_struct(scope), do: scope, else: %{}
+    raw_ws = Map.get(attrs, "workspace_id", Map.get(attrs, :workspace_id, "default"))
+    put_workspace_secret(raw_ws, name, value, attrs)
+  end
 
-    with {:ok, clean_val} <- normalize_secret_value(value),
+  def put_workspace_secret(workspace_id, name, value, scope \\ %{}) do
+    attrs = if is_map(scope) and not is_struct(scope), do: scope, else: %{}
+
+    with {:ok, ws} <- WallyWest.Workspaces.validate_workspace_id(workspace_id),
+         {:ok, clean_val} <- normalize_secret_value(value),
          {:ok, norm_scope} <- normalize_secret_scope(attrs),
          {:ok, requested_type} <- parse_requested_secret_type(attrs),
          {:ok, known_hosts} <- parse_known_hosts_attr(attrs) do
       GenServer.call(
         __MODULE__,
-        {:put_secret, name, clean_val, norm_scope, requested_type, known_hosts}
+        {:put_secret, ws, name, clean_val, norm_scope, requested_type, known_hosts}
       )
     end
   end
 
   def delete_secret(name) do
-    with {:ok, clean_name} <- normalize_secret_name_format(name) do
-      GenServer.call(__MODULE__, {:delete_secret, clean_name})
+    with {:ok, meta} <- delete_workspace_secret("default", name) do
+      {:ok, Map.delete(meta, "workspace_id")}
+    end
+  end
+
+  def delete_workspace_secret(workspace_id, name) do
+    with {:ok, ws} <- WallyWest.Workspaces.validate_workspace_id(workspace_id),
+         {:ok, clean_name} <- normalize_secret_name_format(name) do
+      GenServer.call(__MODULE__, {:delete_secret, ws, clean_name})
     end
   end
 
@@ -1499,31 +1536,48 @@ defmodule WallyWest.Integrations do
   def init(:ok) do
     Process.flag(:trap_exit, true)
 
-    case open_dets() do
-      {:error, reason} ->
-        {:stop, {:dets_open_failed, @dets_table, reason}}
+    if WallyWest.Storage.postgres?() do
+      table = :ets.new(:wally_west_integrations_ets, [:set, :private])
+      volatile_key = :crypto.strong_rand_bytes(32)
+      load_postgres_into(table)
+      sync_system_ui_cache(table)
+      sync_system_storage_cache(table)
+      sync_system_mcp_cache(table)
+      {:ok, %{table: table, volatile_key: volatile_key}}
+    else
+      case open_dets() do
+        {:error, reason} ->
+          {:stop, {:dets_open_failed, @dets_table, reason}}
 
-      status when status in [:ok, :disabled] ->
-        table = :ets.new(:wally_west_integrations_ets, [:set, :private])
-        volatile_key = :crypto.strong_rand_bytes(32)
-        load_dets_into(table)
-        sync_system_ui_cache(table)
-        sync_system_storage_cache(table)
-        sync_system_mcp_cache(table)
-        {:ok, %{table: table, volatile_key: volatile_key}}
+        status when status in [:ok, :disabled] ->
+          table = :ets.new(:wally_west_integrations_ets, [:set, :private])
+          volatile_key = :crypto.strong_rand_bytes(32)
+          load_dets_into(table)
+          sync_system_ui_cache(table)
+          sync_system_storage_cache(table)
+          sync_system_mcp_cache(table)
+          {:ok, %{table: table, volatile_key: volatile_key}}
+      end
     end
   end
 
   @impl true
   def terminate(_reason, _state) do
-    if dets_open?(), do: :dets.close(@dets_table)
+    if not WallyWest.Storage.postgres?() and dets_open?(), do: :dets.close(@dets_table)
     :ok
   end
 
   @impl true
   def handle_call(:reset, _from, state) do
-    :ets.delete_all_objects(state.table)
-    clear_dets()
+    if WallyWest.Storage.postgres?() do
+      clear_postgres_vault(state.table)
+      :ets.delete_all_objects(state.table)
+      broadcast_vault_invalidation(:all)
+    else
+      :ets.delete_all_objects(state.table)
+      clear_dets()
+    end
+
     sync_system_ui_cache(state.table)
     sync_system_storage_cache(state.table)
     sync_system_mcp_cache(state.table)
@@ -1543,26 +1597,18 @@ defmodule WallyWest.Integrations do
 
   @impl true
   def handle_call(:reload, _from, state) do
-    :ets.delete_all_objects(state.table)
+    do_reload_storage(state)
+  end
 
-    case open_dets() do
-      {:error, reason} ->
-        {:reply, {:error, reason}, state}
-
-      _ ->
-        load_dets_into(state.table)
-        sync_system_ui_cache(state.table)
-        sync_system_storage_cache(state.table)
-        sync_system_mcp_cache(state.table)
-        _ = WallyWest.Auth.Provider.reset_all_caches()
-        {:reply, :ok, state}
-    end
+  @impl true
+  def handle_call(:reload_cache_from_storage, _from, state) do
+    do_reload_storage(state)
   end
 
   def handle_call({:snapshot, dest_path}, _from, state) do
     reply =
       cond do
-        not dets_enabled?() ->
+        WallyWest.Storage.postgres?() or not dets_enabled?() ->
           :disabled
 
         dets_open?() ->
@@ -1602,7 +1648,14 @@ defmodule WallyWest.Integrations do
         {:ok, next_rows, rekeyed_records, rekeyed_envelopes} ->
           Enum.each(next_rows, &:ets.insert(state.table, &1))
 
-          case persist_dets(state.table, mode) do
+          persist_res =
+            if WallyWest.Storage.postgres?() do
+              persist_postgres_rows(next_rows)
+            else
+              persist_dets(state.table, mode)
+            end
+
+          case persist_res do
             :ok ->
               _ = WallyWest.Auth.Provider.reset_all_caches()
 
@@ -1706,8 +1759,7 @@ defmodule WallyWest.Integrations do
         updated_at: DateTime.utc_now()
       }
 
-      :ets.insert(state.table, {{:scm, provider}, record})
-      persist_dets(state.table, mode)
+      persist_vault_put(state.table, mode, {:scm, provider}, record)
 
       {:reply, {:ok, build_provider_meta(state.table, key, provider, env)}, state}
     else
@@ -1719,8 +1771,7 @@ defmodule WallyWest.Integrations do
   def handle_call({:delete_integration, provider, raw_env}, _from, state) do
     env = unpack_env_from_call(raw_env)
     {mode, key} = active_keyring(state)
-    :ets.delete(state.table, {:scm, provider})
-    persist_dets(state.table, mode)
+    persist_vault_delete(state.table, mode, {:scm, provider})
     {:reply, {:ok, build_provider_meta(state.table, key, provider, env)}, state}
   end
 
@@ -1736,17 +1787,18 @@ defmodule WallyWest.Integrations do
     {:reply, resolve_webhook_with_table(state.table, key, provider, env), state}
   end
 
-  def handle_call({:list_secrets, raw_env}, _from, state) do
+  def handle_call({:list_secrets, ws, raw_env}, _from, state) do
     env = unpack_env_from_call(raw_env)
     {_mode, key} = active_keyring(state)
-    env_map = env_secret_map(env)
-    ui_records = decrypted_ui_secrets(state.table, key)
+    env_map = if ws == "default", do: env_secret_map(env), else: %{}
+    ui_records = decrypted_workspace_ui_secrets(state.table, key, ws)
     ui_names = MapSet.new(Map.keys(ui_records))
 
     ui_items =
       Enum.map(ui_records, fn {name, rec} ->
         %{
           "name" => name,
+          "workspace_id" => ws,
           "source" => "ui",
           "type" => rec.type,
           "known_hosts_configured" => is_binary(rec.known_hosts) and rec.known_hosts != "",
@@ -1763,6 +1815,7 @@ defmodule WallyWest.Integrations do
       |> Enum.map(fn {name, value} ->
         %{
           "name" => name,
+          "workspace_id" => "default",
           "source" => "env",
           "type" => "env",
           "known_hosts_configured" => false,
@@ -1778,13 +1831,13 @@ defmodule WallyWest.Integrations do
   end
 
   def handle_call(
-        {:put_secret, raw_name, value, %{pipelines: pipelines, branches: branches},
+        {:put_secret, ws, raw_name, value, %{pipelines: pipelines, branches: branches},
          requested_type, known_hosts_attr},
         _from,
         state
       ) do
     {mode, key} = active_keyring(state)
-    existing = lookup_ui_secret(state.table, key, raw_name)
+    existing = lookup_workspace_ui_secret(state.table, key, ws, raw_name)
 
     type_result =
       case requested_type do
@@ -1800,18 +1853,20 @@ defmodule WallyWest.Integrations do
          {:ok, known_hosts} <-
            resolve_known_hosts_for_put(type, known_hosts_attr, existing) do
       now = DateTime.utc_now()
-      aad = secret_aad_v3(name, type, pipelines, branches)
+      suffix = WallyWest.Workspaces.scoped_aad_suffix(ws)
+      aad = secret_aad_v3(name, type, pipelines, branches) <> suffix
       envelope = encrypt_envelope(key, value, aad)
 
       known_hosts_env =
         if type == "ssh_key" and is_binary(known_hosts) and known_hosts != "" do
-          encrypt_envelope(key, known_hosts, known_hosts_aad(name))
+          encrypt_envelope(key, known_hosts, known_hosts_aad(name) <> suffix)
         else
           nil
         end
 
       record = %{
         name: name,
+        workspace_id: ws,
         value_env: envelope,
         known_hosts_env: known_hosts_env,
         scope_v: 3,
@@ -1821,11 +1876,12 @@ defmodule WallyWest.Integrations do
         updated_at: now
       }
 
-      :ets.insert(state.table, {{:secret, name}, record})
-      persist_dets(state.table, mode)
+      vault_key = if ws == "default", do: {:secret, name}, else: {:ws_secret, ws, name}
+      persist_vault_put(state.table, mode, vault_key, record)
 
       meta = %{
         "name" => name,
+        "workspace_id" => ws,
         "source" => "ui",
         "type" => type,
         "known_hosts_configured" => is_binary(known_hosts) and known_hosts != "",
@@ -1842,11 +1898,11 @@ defmodule WallyWest.Integrations do
     end
   end
 
-  def handle_call({:delete_secret, name}, _from, state) do
+  def handle_call({:delete_secret, ws, name}, _from, state) do
     {mode, _key} = active_keyring(state)
-    :ets.delete(state.table, {:secret, name})
-    persist_dets(state.table, mode)
-    {:reply, {:ok, %{"deleted" => true, "name" => name}}, state}
+    vault_key = if ws == "default", do: {:secret, name}, else: {:ws_secret, ws, name}
+    persist_vault_delete(state.table, mode, vault_key)
+    {:reply, {:ok, %{"deleted" => true, "name" => name, "workspace_id" => ws}}, state}
   end
 
   def handle_call({:secret_pairs, raw_env}, _from, state) do
@@ -1865,8 +1921,15 @@ defmodule WallyWest.Integrations do
   def handle_call({:secret_pairs_for, context, raw_env}, _from, state) do
     env = unpack_env_from_call(raw_env)
     {_mode, key} = active_keyring(state)
-    ui_records = decrypted_ui_secrets(state.table, key)
-    env_without_ui = Map.drop(env_secret_map(env), Map.keys(ui_records))
+
+    ws =
+      WallyWest.Workspaces.normalize_workspace_id(
+        Map.get(context, :workspace_id) || Map.get(context, "workspace_id")
+      )
+
+    ui_records = decrypted_workspace_ui_secrets(state.table, key, ws)
+    base_env = if ws == "default", do: env_secret_map(env), else: %{}
+    env_without_ui = Map.drop(base_env, Map.keys(ui_records))
 
     matching_ui =
       ui_records
@@ -1880,8 +1943,15 @@ defmodule WallyWest.Integrations do
   def handle_call({:secret_records_for, context, raw_env}, _from, state) do
     env = unpack_env_from_call(raw_env)
     {_mode, key} = active_keyring(state)
-    ui_records = decrypted_ui_secrets(state.table, key)
-    env_without_ui = Map.drop(env_secret_map(env), Map.keys(ui_records))
+
+    ws =
+      WallyWest.Workspaces.normalize_workspace_id(
+        Map.get(context, :workspace_id) || Map.get(context, "workspace_id")
+      )
+
+    ui_records = decrypted_workspace_ui_secrets(state.table, key, ws)
+    base_env = if ws == "default", do: env_secret_map(env), else: %{}
+    env_without_ui = Map.drop(base_env, Map.keys(ui_records))
 
     matching_ui =
       ui_records
@@ -1983,8 +2053,7 @@ defmodule WallyWest.Integrations do
         updated_at: DateTime.utc_now()
       }
 
-      :ets.insert(state.table, {{:notification, "default"}, record})
-      persist_dets(state.table, mode)
+      persist_vault_put(state.table, mode, {:notification, "default"}, record)
       {:reply, {:ok, build_notification_meta(state.table, key)}, state}
     else
       {:error, _} = err ->
@@ -1994,8 +2063,7 @@ defmodule WallyWest.Integrations do
 
   def handle_call(:delete_notification, _from, state) do
     {mode, key} = active_keyring(state)
-    :ets.delete(state.table, {:notification, "default"})
-    persist_dets(state.table, mode)
+    persist_vault_delete(state.table, mode, {:notification, "default"})
     {:reply, {:ok, build_notification_meta(state.table, key)}, state}
   end
 
@@ -2049,16 +2117,14 @@ defmodule WallyWest.Integrations do
       updated_at: DateTime.utc_now()
     }
 
-    :ets.insert(state.table, {{:iam, :primary}, record})
-    persist_dets(state.table, mode)
+    persist_vault_put(state.table, mode, {:iam, :primary}, record)
     {:reply, {:ok, build_iam_meta(state.table, key, env)}, state}
   end
 
   def handle_call({:delete_iam, raw_env}, _from, state) do
     env = unpack_env_from_call(raw_env)
     {mode, key} = active_keyring(state)
-    :ets.delete(state.table, {:iam, :primary})
-    persist_dets(state.table, mode)
+    persist_vault_delete(state.table, mode, {:iam, :primary})
     {:reply, {:ok, build_iam_meta(state.table, key, env)}, state}
   end
 
@@ -2078,16 +2144,14 @@ defmodule WallyWest.Integrations do
       updated_at: DateTime.utc_now()
     }
 
-    :ets.insert(state.table, {{:system, :ui_config}, rec})
-    persist_dets(state.table, mode)
+    persist_vault_put(state.table, mode, {:system, :ui_config}, rec)
     sync_system_ui_cache(state.table)
     {:reply, {:ok, rec}, state}
   end
 
   def handle_call(:clear_system_ui_override, _from, state) do
     {mode, _key} = active_keyring(state)
-    :ets.delete(state.table, {:system, :ui_config})
-    persist_dets(state.table, mode)
+    persist_vault_delete(state.table, mode, {:system, :ui_config})
     sync_system_ui_cache(state.table)
     {:reply, :ok, state}
   end
@@ -2107,16 +2171,14 @@ defmodule WallyWest.Integrations do
       updated_at: DateTime.utc_now()
     }
 
-    :ets.insert(state.table, {{:system, :storage_config}, rec})
-    persist_dets(state.table, mode)
+    persist_vault_put(state.table, mode, {:system, :storage_config}, rec)
     sync_system_storage_cache(state.table)
     {:reply, {:ok, rec}, state}
   end
 
   def handle_call(:clear_system_storage_override, _from, state) do
     {mode, _key} = active_keyring(state)
-    :ets.delete(state.table, {:system, :storage_config})
-    persist_dets(state.table, mode)
+    persist_vault_delete(state.table, mode, {:system, :storage_config})
     sync_system_storage_cache(state.table)
     {:reply, :ok, state}
   end
@@ -2129,16 +2191,14 @@ defmodule WallyWest.Integrations do
       updated_at: DateTime.utc_now()
     }
 
-    :ets.insert(state.table, {{:system, :mcp_config}, rec})
-    persist_dets(state.table, mode)
+    persist_vault_put(state.table, mode, {:system, :mcp_config}, rec)
     sync_system_mcp_cache(state.table)
     {:reply, {:ok, rec}, state}
   end
 
   def handle_call(:clear_system_mcp_override, _from, state) do
     {mode, _key} = active_keyring(state)
-    :ets.delete(state.table, {:system, :mcp_config})
-    persist_dets(state.table, mode)
+    persist_vault_delete(state.table, mode, {:system, :mcp_config})
     sync_system_mcp_cache(state.table)
     {:reply, :ok, state}
   end
@@ -2549,6 +2609,21 @@ defmodule WallyWest.Integrations do
   end
 
   defp decrypted_ui_secrets(table, key32) do
+    decrypted_workspace_ui_secrets(table, key32, "default")
+  end
+
+  defp lookup_workspace_ui_secret(table, key32, "default", raw_name) do
+    lookup_ui_secret(table, key32, raw_name)
+  end
+
+  defp lookup_workspace_ui_secret(table, key32, ws, raw_name) when is_binary(ws) do
+    case normalize_secret_name_format(raw_name) do
+      {:ok, clean} -> Map.get(decrypted_workspace_ui_secrets(table, key32, ws), clean)
+      _ -> nil
+    end
+  end
+
+  defp decrypted_workspace_ui_secrets(table, key32, "default") do
     :ets.tab2list(table)
     |> Enum.reduce(%{}, fn
       {{:secret, name}, %{value_env: env_box, updated_at: updated_at} = rec}, acc ->
@@ -2562,6 +2637,56 @@ defmodule WallyWest.Integrations do
             value: plaintext,
             type: type,
             known_hosts: known_hosts,
+            pipelines: pipelines,
+            branches: branches,
+            updated_at: updated_at
+          })
+        else
+          _ -> acc
+        end
+
+      _, acc ->
+        acc
+    end)
+  end
+
+  defp decrypted_workspace_ui_secrets(table, key32, ws) when is_binary(ws) do
+    suffix = WallyWest.Workspaces.scoped_aad_suffix(ws)
+
+    :ets.tab2list(table)
+    |> Enum.reduce(%{}, fn
+      {{:ws_secret, ^ws, name}, %{value_env: env_box, updated_at: updated_at} = rec}, acc ->
+        pipelines = Map.get(rec, :pipelines, [])
+        branches = Map.get(rec, :branches, [])
+        type = Map.get(rec, :type, "env")
+
+        with {:ok, ^name} <- normalize_secret_name_format(name),
+             true <- is_list(pipelines) and is_list(branches) and is_binary(type),
+             {:ok, plaintext} <-
+               decrypt_envelope(
+                 key32,
+                 env_box,
+                 secret_aad_v3(name, type, pipelines, branches) <> suffix
+               ),
+             {:ok, ^type} <- normalize_secret_type(type),
+             {:ok, ^name} <- normalize_secret_name(name, type),
+             true <- plaintext != "" do
+          kh =
+            case {type, Map.get(rec, :known_hosts_env)} do
+              {"ssh_key", kh_box} when is_map(kh_box) ->
+                case decrypt_envelope(key32, kh_box, known_hosts_aad(name) <> suffix) do
+                  {:ok, txt} -> txt
+                  _ -> nil
+                end
+
+              _ ->
+                nil
+            end
+
+          Map.put(acc, name, %{
+            value: plaintext,
+            type: type,
+            known_hosts: kh,
             pipelines: pipelines,
             branches: branches,
             updated_at: updated_at
@@ -4204,7 +4329,160 @@ defmodule WallyWest.Integrations do
   defp env_token_key(provider), do: "WALLY_#{String.upcase(provider)}_TOKEN"
   defp env_webhook_key(provider), do: "WALLY_#{String.upcase(provider)}_WEBHOOK_SECRET"
 
-  # --- DETS Persistence ---
+  # --- DETS & PostgreSQL Dual-Mode Persistence ---
+
+  defp do_reload_storage(state) do
+    :ets.delete_all_objects(state.table)
+
+    if WallyWest.Storage.postgres?() do
+      load_postgres_into(state.table)
+      sync_system_ui_cache(state.table)
+      sync_system_storage_cache(state.table)
+      sync_system_mcp_cache(state.table)
+      _ = WallyWest.Auth.Provider.reset_all_caches()
+      {:reply, :ok, state}
+    else
+      case open_dets() do
+        {:error, reason} ->
+          {:reply, {:error, reason}, state}
+
+        _ ->
+          load_dets_into(state.table)
+          sync_system_ui_cache(state.table)
+          sync_system_storage_cache(state.table)
+          sync_system_mcp_cache(state.table)
+          _ = WallyWest.Auth.Provider.reset_all_caches()
+          {:reply, :ok, state}
+      end
+    end
+  end
+
+  defp persist_vault_put(table, mode, key, record) do
+    :ets.insert(table, {key, record})
+
+    cond do
+      mode == "aes_256_gcm_volatile_ram" ->
+        :ok
+
+      WallyWest.Storage.postgres?() ->
+        _ = WallyWest.Storage.Postgres.put_vault_entry(key, record)
+        broadcast_vault_invalidation(key)
+        :ok
+
+      true ->
+        persist_dets(table, mode)
+    end
+  end
+
+  defp persist_vault_delete(table, mode, key) do
+    :ets.delete(table, key)
+
+    cond do
+      mode == "aes_256_gcm_volatile_ram" ->
+        :ok
+
+      WallyWest.Storage.postgres?() ->
+        _ = WallyWest.Storage.Postgres.delete_vault_entry(key)
+        broadcast_vault_invalidation(key)
+        :ok
+
+      true ->
+        persist_dets(table, mode)
+    end
+  end
+
+  defp persist_postgres_rows(rows) when is_list(rows) do
+    Enum.each(rows, fn {k, v} ->
+      _ = WallyWest.Storage.Postgres.put_vault_entry(k, v)
+    end)
+
+    broadcast_vault_invalidation(:all)
+    :ok
+  rescue
+    error -> {:error, Exception.message(error)}
+  end
+
+  defp load_postgres_into(table) do
+    entries =
+      case WallyWest.Storage.Postgres.list_vault_entries() do
+        {:ok, list} when is_list(list) -> list
+        list when is_list(list) -> list
+        _ -> []
+      end
+
+    Enum.each(entries, fn
+      {k, v} -> :ets.insert(table, {k, v})
+      %{key: k, value: v} -> :ets.insert(table, {k, v})
+      _ -> :ok
+    end)
+
+    :ok
+  end
+
+  defp clear_postgres_vault(table) do
+    if Code.ensure_loaded?(WallyWest.Storage.Postgres) and
+         function_exported?(WallyWest.Storage.Postgres, :clear_vault_entries, 0) do
+      _ = apply(WallyWest.Storage.Postgres, :clear_vault_entries, [])
+    else
+      local_keys = :ets.tab2list(table) |> Enum.map(&elem(&1, 0))
+
+      remote_keys =
+        case WallyWest.Storage.Postgres.list_vault_entries() do
+          {:ok, list} when is_list(list) ->
+            Enum.flat_map(list, fn
+              {k, _} -> [k]
+              %{key: k} -> [k]
+              _ -> []
+            end)
+
+          list when is_list(list) ->
+            Enum.flat_map(list, fn
+              {k, _} -> [k]
+              %{key: k} -> [k]
+              _ -> []
+            end)
+
+          _ ->
+            []
+        end
+
+      (local_keys ++ remote_keys)
+      |> Enum.uniq()
+      |> Enum.each(fn k ->
+        _ = WallyWest.Storage.Postgres.delete_vault_entry(k)
+      end)
+    end
+
+    :ok
+  end
+
+  defp broadcast_vault_invalidation(key) do
+    if Code.ensure_loaded?(WallyWest.PubSub) and
+         function_exported?(WallyWest.PubSub, :broadcast_invalidation, 1) do
+      _ = WallyWest.PubSub.broadcast_invalidation(:integrations)
+
+      case key do
+        {:system, :storage_config} ->
+          _ = WallyWest.PubSub.broadcast_invalidation(:tiered_storage)
+
+        {:system, :ui_config} ->
+          _ = WallyWest.PubSub.broadcast_invalidation(:system_ui)
+
+        {:system, :mcp_config} ->
+          _ = WallyWest.PubSub.broadcast_invalidation(:mcp)
+
+        :all ->
+          _ = WallyWest.PubSub.broadcast_invalidation(:tiered_storage)
+          _ = WallyWest.PubSub.broadcast_invalidation(:system_ui)
+          _ = WallyWest.PubSub.broadcast_invalidation(:mcp)
+
+        _ ->
+          :ok
+      end
+    end
+
+    :ok
+  end
 
   defp dets_enabled? do
     path = store_path()

@@ -14,6 +14,8 @@ on:
 permissions:
   contents: write
   packages: write
+  id-token: write
+  attestations: write
 
 concurrency:
   group: release-${{ inputs.tag || github.ref_name }}
@@ -232,6 +234,7 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Create & push multi-arch OCI manifest lists (linux/amd64 + linux/arm64)
+        id: multiarch_manifest
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -256,6 +259,40 @@ jobs:
           printf '%s\n' "${INSPECT_OUT}"
           printf '%s\n' "${INSPECT_OUT}" | grep -q 'linux/amd64'
           printf '%s\n' "${INSPECT_OUT}" | grep -q 'linux/arm64'
+
+          MANIFEST_DIGEST="$(docker buildx imagetools inspect "${IMAGE_REPO}:${VERSION}" --format '{{.Manifest.Digest}}' 2>/dev/null || true)"
+          if [ -z "${MANIFEST_DIGEST}" ]; then
+            MANIFEST_DIGEST="$(printf '%s\n' "${INSPECT_OUT}" | awk '/^Digest:[[:space:]]*sha256:/ { print $2; exit }')"
+          fi
+          case "${MANIFEST_DIGEST}" in
+            sha256:[0-9a-f][0-9a-f]*)
+              if [ "${#MANIFEST_DIGEST}" -ne 71 ]; then
+                echo "::error::Unexpected manifest digest length: ${MANIFEST_DIGEST}" >&2
+                exit 1
+              fi
+              ;;
+            *)
+              echo "::error::Failed to resolve immutable sha256 digest for ${IMAGE_REPO}:${VERSION}" >&2
+              exit 1
+              ;;
+          esac
+          echo "digest=${MANIFEST_DIGEST}" >> "${GITHUB_OUTPUT}"
+          echo "IMAGE_DIGEST=${MANIFEST_DIGEST}" >> "${GITHUB_ENV}"
+
+      - name: Install Sigstore Cosign
+        uses: sigstore/cosign-installer@v3.8.1
+
+      - name: Sign multi-arch GHCR OCI digest with Cosign keyless OIDC
+        run: |
+          set -euo pipefail
+          cosign sign --yes "${IMAGE_REPO}@${IMAGE_DIGEST}"
+
+      - name: Attest SLSA Build Level 3 provenance for multi-arch GHCR image
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ env.IMAGE_REPO }}
+          subject-digest: ${{ steps.multiarch_manifest.outputs.digest }}
+          push-to-registry: true
 
       - name: Download all architecture artifacts
         uses: actions/download-artifact@v4

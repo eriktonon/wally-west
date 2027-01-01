@@ -1,0 +1,238 @@
+# ==============================================================================
+# Wally West v1.0.0 — PgBouncer Transaction-Pool Tier (PodSecurity: restricted)
+#
+# Expected External Secret (`wally-pgbouncer-secrets` in `wally-system`,
+# provisioned via External Secrets Operator / Vault CSI Driver):
+#   - POSTGRES_USER
+#   - POSTGRES_PASSWORD
+#
+# Note: Point `POSTGRES_HOST` in `wally-pgbouncer-config` to your managed
+# PostgreSQL 16 HA endpoint (RDS/CloudSQL/Azure Flexible Server/CloudNativePG).
+# ==============================================================================
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: wally-pgbouncer-sa
+  namespace: wally-system
+  labels:
+    app.kubernetes.io/name: wally-west
+    app.kubernetes.io/component: pgbouncer
+    app.kubernetes.io/version: "1.2.0"
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: wally-pgbouncer-config
+  namespace: wally-system
+  labels:
+    app.kubernetes.io/name: wally-west
+    app.kubernetes.io/component: pgbouncer
+    app.kubernetes.io/version: "1.2.0"
+data:
+  pgbouncer.ini: |
+    [databases]
+    wally_west = host=wally-postgres.wally-system.svc.cluster.local port=5432 dbname=wally_west pool_mode=transaction
+    wally_west_session = host=wally-postgres.wally-system.svc.cluster.local port=5432 dbname=wally_west pool_mode=session pool_size=10
+    * = host=wally-postgres.wally-system.svc.cluster.local port=5432 pool_mode=transaction
+
+    [pgbouncer]
+    listen_addr = 0.0.0.0
+    listen_port = 6432
+    unix_socket_dir = /tmp
+
+    auth_type = scram-sha-256
+    auth_file = /tmp/pgbouncer/userlist.txt
+    pidfile = /tmp/pgbouncer/pgbouncer.pid
+
+    pool_mode = transaction
+    max_client_conn = 500
+    default_pool_size = 25
+    min_pool_size = 5
+    reserve_pool_size = 5
+    reserve_pool_timeout = 3
+    max_db_connections = 120
+
+    server_idle_timeout = 120
+    server_lifetime = 1800
+    server_connect_timeout = 5
+    client_login_timeout = 15
+    query_wait_timeout = 30
+
+    server_reset_query =
+    ignore_startup_parameters = extra_float_digits,options,search_path
+    application_name_add_host = 1
+
+    tcp_keepalive = 1
+    tcp_keepidle = 30
+    tcp_keepintvl = 10
+    tcp_keepcnt = 3
+
+    log_connections = 0
+    log_disconnections = 0
+    log_pooler_errors = 1
+    stats_period = 60
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: wally-pgbouncer
+  namespace: wally-system
+  labels:
+    app.kubernetes.io/name: wally-west
+    app.kubernetes.io/component: pgbouncer
+    app.kubernetes.io/version: "1.2.0"
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: wally-west
+      app.kubernetes.io/component: pgbouncer
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: wally-west
+        app.kubernetes.io/component: pgbouncer
+        app.kubernetes.io/version: "1.2.0"
+    spec:
+      serviceAccountName: wally-pgbouncer-sa
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: wally-west
+              app.kubernetes.io/component: pgbouncer
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: pgbouncer
+          image: edoburu/pgbouncer:v1.24.1-p0
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -eu
+              mkdir -p /tmp/pgbouncer
+              chmod 0700 /tmp/pgbouncer
+              esc_user=$(printf '%s' "$POSTGRES_USER" | sed 's/"/""/g')
+              esc_pass=$(printf '%s' "$POSTGRES_PASSWORD" | sed 's/"/""/g')
+              umask 077
+              printf '"%s" "%s"\n' "$esc_user" "$esc_pass" > /tmp/pgbouncer/userlist.txt
+              exec pgbouncer /etc/pgbouncer/pgbouncer.ini
+          ports:
+            - name: pgbouncer
+              containerPort: 6432
+              protocol: TCP
+          env:
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: wally-pgbouncer-secrets
+                  key: POSTGRES_USER
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: wally-pgbouncer-secrets
+                  key: POSTGRES_PASSWORD
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "256Mi"
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 70
+            runAsGroup: 70
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 5"]
+          livenessProbe:
+            tcpSocket:
+              port: pgbouncer
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            tcpSocket:
+              port: pgbouncer
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          volumeMounts:
+            - name: pgbouncer-config
+              mountPath: /etc/pgbouncer/pgbouncer.ini
+              subPath: pgbouncer.ini
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: pgbouncer-config
+          configMap:
+            name: wally-pgbouncer-config
+        - name: tmp
+          emptyDir:
+            sizeLimit: 32Mi
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: wally-pgbouncer-pdb
+  namespace: wally-system
+  labels:
+    app.kubernetes.io/name: wally-west
+    app.kubernetes.io/component: pgbouncer
+    app.kubernetes.io/version: "1.2.0"
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: wally-west
+      app.kubernetes.io/component: pgbouncer
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: wally-pgbouncer
+  namespace: wally-system
+  labels:
+    app.kubernetes.io/name: wally-west
+    app.kubernetes.io/component: pgbouncer
+    app.kubernetes.io/version: "1.2.0"
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: wally-west
+    app.kubernetes.io/component: pgbouncer
+  ports:
+    - name: pgbouncer
+      port: 6432
+      targetPort: pgbouncer
+      protocol: TCP

@@ -9,30 +9,39 @@ version: "0.9.0"
 
 # Configurando o Conector Bitbucket
 
-O conector `bitbucket` conecta workspaces do Bitbucket Cloud (`https://bitbucket.org` como URL base padrão) ou instâncias corporativas do Bitbucket Data Center ao Wally West para clonagem rasa HTTPS e ingestão de webhooks `repo:push` assinados com HMAC-SHA256.
+O conector `bitbucket` conecta workspaces do Bitbucket Cloud (`https://bitbucket.org` para clone Git HTTPS e `https://api.bitbucket.org/2.0` para Build Status API) ou instâncias corporativas do Bitbucket Data Center ao Wally West, habilitando checkout raso autenticado, status de build por commit e webhooks `repo:push` / `pullrequest:*` assinados com HMAC-SHA256.
 
-![Configuração de conectores Azure DevOps e Bitbucket](/docs/img/integracao-azuredevops-bitbucket.png "Painel de integração SCM para Bitbucket e Azure DevOps")
+![Cartão do Conector Bitbucket Cloud conectado na console do Wally West](/docs/img/conector-bitbucket-pt.png "Conector Bitbucket Cloud com URL https://api.bitbucket.org/2.0, Repository Access Token, Secret HMAC X-Hub-Signature e teste git ls-remote verificado")
 
-## Gerando um Repository ou Workspace Access Token
+## Passo 1: Emitir um Repository ou Workspace Access Token
 
-No Bitbucket Cloud, utilize um **Repository Access Token** (ou Workspace Access Token), que dispensa o uso de senha pessoal ou App Password vinculada à conta inteira do desenvolvedor:
+No Bitbucket Cloud, utilize um **Repository Access Token** ou **Workspace Access Token**, evitando App Passwords atreladas à conta pessoal de um desenvolvedor:
 
-1. Abra o repositório no Bitbucket Cloud e navegue até `Repository settings > Security > Access tokens`.
-2. Clique em `Create Repository Access Token`, atribua o nome `wally-west-runner` e marque apenas o escopo **`Repositories: Read`**.
-3. Copie o token gerado. O módulo `WallyWest.Scm` formata automaticamente o cabeçalho exigido pelo Bitbucket Cloud (`Authorization: Basic base64(x-token-auth:<token>)`) durante o `git ls-remote` e o `git fetch --depth 1`.
+1. Abra o repositório (ou workspace) no Bitbucket Cloud e navegue até `Repository settings > Security > Access tokens`.
+2. Clique em `Create Repository Access Token` e defina o nome `wally-west-runner`.
+3. Marque o escopo **`Repositories: Read`** (adicione `Repositories: Write` apenas se a sua política do Bitbucket exigir esse escopo para gravação na API de Commit Build Status; para checkout e webhooks apenas `Read` é necessário).
+4. Copie o token gerado (`ATCTT3xFfGN0...`). Durante o `git ls-remote` e o `git fetch --depth 1`, `WallyWest.Scm` monta automaticamente o cabeçalho `Authorization: Basic base64(x-token-auth:<token>)` sem expor credenciais na linha de comando.
 
 > [!NOTE]
-> Em instâncias on-premises do Bitbucket Data Center, gere um **HTTP Access Token** com permissão `Project read` / `Repository read` e informe a URL base da instância corporativa (por exemplo, `https://bitbucket.exemplo.interno/scm` ou a raiz HTTPS correspondente ao layout Git da instância).
+> Para **Bitbucket Data Center** on-premises, gere um **HTTP Access Token** com permissão `Project read` / `Repository read` e informe a URL base HTTPS da instância corporativa (por exemplo, `https://bitbucket.sua-org.interno/scm`).
 
-## Salvando no Cofre e Validando o Repositório
+## Passo 2: Salvar no Cofre AES-256-GCM e Testar `git ls-remote`
 
-Acesse `#/integracoes`, escolha **Bitbucket** no dock de conectores e preencha o Token de Acesso e o Segredo de Webhook (deixe URL Base em branco para usar `https://bitbucket.org`), ou execute via terminal:
+1. Na console do Wally West, abra **Integrações** (`#/integracoes`) e clique no cartão **Bitbucket**.
+2. Confira a **URL Base / API** (`https://api.bitbucket.org/2.0` para Bitbucket Cloud, ou deixe em branco para usar os padrões oficiais do Bitbucket Cloud).
+3. Em **Repository / Workspace Access Token**, cole o token emitido no Passo 1.
+4. Em **Secret HMAC do Webhook (`X-Hub-Signature`)**, informe um segredo aleatório de 32 bytes (`openssl rand -hex 32`).
+5. Clique em **Salvar conector**.
+6. Digite `meu-workspace/servico-core` na barra de teste do cartão e clique em **Testar git ls-remote** para validar o acesso de leitura e a listagem de refs.
+
+Para automatizar o cadastro e o teste via API REST:
 
 ```bash
 curl -fsS -X PUT http://127.0.0.1:8390/api/v1/integrations/bitbucket \
   -H "Authorization: Bearer ${WALLY_ADMIN_TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{
+    "base_url": "https://bitbucket.org",
     "token": "ATCTT3xFfGN0_SEU_REPOSITORY_ACCESS_TOKEN",
     "webhook_secret": "SEGREDO_HMAC_BITBUCKET_32_BYTES"
   }'
@@ -43,15 +52,35 @@ curl -fsS -X POST http://127.0.0.1:8390/api/v1/integrations/bitbucket/test \
   -d '{"repo": "meu-workspace/servico-core"}'
 ```
 
-## Configurando o Webhook Assinado no Bitbucket
+| Sintoma no Teste | Causa Provável e Correção |
+| :--- | :--- |
+| `401` / `Invalid credentials` | Confirme que você usou um Repository/Workspace Access Token (autenticado com `x-token-auth`) com escopo `Repositories: Read` ativo. |
+| `Repository not found` | Informe `workspace/repositorio` em letras minúsculas, sem `https://bitbucket.org/` e sem `.git`. |
+| `403` em Webhook `X-Hub-Signature` | O campo `Secret` no webhook do Bitbucket precisa coincidir byte a byte com o `webhook_secret` salvo no cofre do Wally. |
 
-Dentro do repositório no Bitbucket, abra `Repository settings > Workflow > Webhooks > Add webhook`:
+## Passo 3: Vincular o Checkout Bitbucket na Pipeline
+
+1. Acesse **Nova pipeline** (`#/pipelines/new`), nomeie a pipeline `servico-core-ci` e vincule o conector `Bitbucket` ao repositório `meu-workspace/servico-core`.
+2. No Inspector do step inicial, expanda **Opções avançadas do step**, selecione `Bitbucket`, informe `meu-workspace/servico-core` e defina a branch `main`.
+3. Salve a pipeline e copie o endpoint **Auto-roteado** (`/api/v1/webhooks/bitbucket`) ou a URL direta com `?pipeline_id=<ID>` no cartão **Bitbucket** em **Integrações**.
+
+![Configuração de checkout SCM no Studio de Pipelines](/docs/img/studio-step-checkout-scm.png "Configuração do conector SCM, repositório e revisão no Inspector do Step")
+
+## Passo 4: Cadastrar o Webhook Assinado (`X-Hub-Signature`) no Bitbucket
+
+No repositório do Bitbucket, abra `Repository settings > Workflow > Webhooks > Add webhook` e configure:
 
 | Campo no Bitbucket | Valor Recomendado |
 | :--- | :--- |
 | **Title** | `Wally West DAG Trigger` |
-| **URL** | `https://hooks.exemplo.interno/api/v1/webhooks/bitbucket?pipeline_id=<ID_DA_PIPELINE>` (ou sem `?pipeline_id=` para auto-roteamento por `workspace/repo`) |
-| **Secret** | O mesmo `webhook_secret` salvo no conector Bitbucket |
-| **Triggers** | `Repository > Push` (`repo:push`) e opcionalmente `Pull Request > Created / Updated` (`pullrequest:created`, `pullrequest:updated`) |
+| **URL** | `https://wally.sua-org.interno/api/v1/webhooks/bitbucket` (auto-roteado por `workspace/repo`) ou com `?pipeline_id=<ID_DA_PIPELINE>` |
+| **Secret** | O mesmo `webhook_secret` gravado no conector Bitbucket |
+| **Triggers** | `Repository > Push` (`repo:push`) e, se desejar validação de PRs, `Pull Request > Created` e `Updated` (`pullrequest:created`, `pullrequest:updated`) |
 
-Quando um evento ocorre, o Bitbucket calcula o HMAC-SHA256 sobre o payload JSON e envia a assinatura no cabeçalho `X-Hub-Signature` / `X-Hub-Signature-256` (`sha256=<hex>`). `WallyWest.Router` verifica a assinatura em tempo constante contra o corpo bruto recebido e `WallyWest.Scm.classify/3` normaliza pushes de branches, tags (`on.tag`) e Pull Requests (`on.merge_request`, bloqueando PRs vindos de forks externos com `202 FORK_MR_BLOCKED`).
+A cada evento, o Bitbucket assina o corpo JSON bruto com HMAC-SHA256 e envia o digest no cabeçalho `X-Hub-Signature` (`sha256=<hex>`). `WallyWest.Router` confere a assinatura em tempo constante antes do parse e `WallyWest.Scm.classify/3` roteia pushes de branches, tags (`on.tag`) e Pull Requests (`on.merge_request`), recusando PRs originados de forks externos com `202 FORK_MR_BLOCKED`.
+
+## Passo 5: Verificar a Execução DAG e o Build Status
+
+Faça um `git push` para a branch configurada. Abra **Execuções** (`#/jobs`) para acompanhar a progressão dos steps em tempo real, auditar os logs forenses e conferir o Build Status reportado ao commit no Bitbucket.
+
+![Grafo DAG em execução e logs forenses numerados](/docs/img/execucoes-dag-e-logs-forenses.png "Execução DAG disparada por webhook com visualização de logs forenses por step")

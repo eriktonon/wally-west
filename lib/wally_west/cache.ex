@@ -1,23 +1,30 @@
 defmodule WallyWest.Cache do
   @moduledoc """
-  Cache de step por lockfile com isolamento por escopo de branch.
+  Cache distribuído em duas camadas (Two-Tier L1 + L2) por lockfile com isolamento por escopo de branch:
+    * **L1 (Disco Local)**: `<WALLY_CACHE_DIR>/<pipeline_id>/<escopo_hash>/` com zero latência de rede.
+    * **L2 (S3 / MinIO `.tar.gz`)**: `cache/<pipeline_id>/<scope_id>/<hash>.tar.gz` + `.sha256`,
+      operando tanto via `WallyWest.ArtifactS3` (modo embedded) quanto via `cache_presigner`
+      (URLs pré-assinadas AWS SigV4 de 5 min em runners remotos/efêmeros sem chaves S3).
 
   A chave é o SHA-256 dos `key_files` com delimitadores explícitos de tamanho
   (`<<byte_size(rel)::32, rel::binary, 0, file_size::64, conteudo::binary>>`)
-  seguido de `<<0, pipeline_id::binary>>`. As entradas residem em
-  `<WALLY_CACHE_DIR>/<pipeline_id>/<escopo_hash>/`.
+  seguido de `<<0, pipeline_id::binary>>`.
 
-  `restore/4` tenta primeiro a branch exata do run e, em caso de miss, consulta em
-  modo somente-leitura os fallbacks `"main"`, `"master"` e `:default`. Runs de
-  `merge_request` nunca gravam cache. Antes de qualquer escrita no destino, todos
-  os segmentos existentes são validados via `File.lstat/1` (fail-closed contra symlinks
-  pré-existentes ou tipos incompatíveis).
+  `restore/4` tenta primeiro L1 (branch exata -> `"main"` -> `"master"` -> `:default`) e,
+  em caso de miss local, consulta L2 S3 na mesma ordem de prioridade, hidratando o L1
+  após validação criptográfica `SHA-256` e inspeção anti-symlink/anti-traversal do `.tar.gz`.
+  Runs de `merge_request` nunca gravam cache (L1 nem L2).
   """
 
+  @chunk_bytes 65_536
+  @tar_block_bytes 512
+  @tar_overhead_allowance_bytes 16 * 1024 * 1024
   @default_max_bytes 2 * 1024 * 1024 * 1024
   @marker ".wally-ready"
   @max_depth 256
   @entry_name_regex ~r/\A(?:b-[0-9a-f]{32}-)?[0-9a-f]{64}\z/
+  @scope_id_regex ~r/\Ab-[0-9a-f]{32}\z/
+  @hash_regex ~r/\A[0-9a-f]{64}\z/
 
   def base_dir do
     case Application.get_env(:wally_west, :cache_dir) do
@@ -36,6 +43,34 @@ defmodule WallyWest.Cache do
     end
   end
 
+  def normalize_scope(branch), do: normalize_branch_scope(branch)
+
+  def scope_id(:default), do: "default"
+
+  def scope_id({:branch, branch}) when is_binary(branch) do
+    "b-" <> (:erlang.md5(branch) |> Base.encode16(case: :lower))
+  end
+
+  def scope_id(other), do: scope_id(normalize_branch_scope(other))
+
+  def valid_scope_id?("default"), do: true
+  def valid_scope_id?(sid) when is_binary(sid), do: Regex.match?(@scope_id_regex, sid)
+  def valid_scope_id?(_), do: false
+
+  def valid_hash?(hash) when is_binary(hash), do: Regex.match?(@hash_regex, hash)
+  def valid_hash?(_), do: false
+
+  def s3_object_key(pipeline_id, scope_or_id, hash)
+      when is_binary(pipeline_id) and is_binary(hash) do
+    sid =
+      cond do
+        is_binary(scope_or_id) and valid_scope_id?(scope_or_id) -> scope_or_id
+        true -> scope_id(scope_or_id)
+      end
+
+    "cache/#{pipeline_id}/#{sid}/#{hash}.tar.gz"
+  end
+
   def restore(step, workdir, pipeline_id, opts \\ [])
 
   def restore(step, workdir, pipeline_id, opts) when is_map(step) and is_list(opts) do
@@ -45,7 +80,7 @@ defmodule WallyWest.Cache do
 
       spec ->
         scope = normalize_branch_scope(Keyword.get(opts, :branch))
-        with_lock(fn -> do_restore(spec, workdir, pipeline_id, scope) end)
+        with_lock(fn -> do_restore(spec, workdir, pipeline_id, scope, opts) end)
     end
   end
 
@@ -63,7 +98,7 @@ defmodule WallyWest.Cache do
 
         spec ->
           scope = normalize_branch_scope(Keyword.get(opts, :branch))
-          with_lock(fn -> do_save(spec, workdir, pipeline_id, scope) end)
+          with_lock(fn -> do_save(spec, workdir, pipeline_id, scope, opts) end)
       end
     end
   end
@@ -74,6 +109,81 @@ defmodule WallyWest.Cache do
       when is_binary(workdir) and is_list(key_files) and is_binary(pipeline_id) do
     hash_key(workdir, key_files, pipeline_id)
   end
+
+  @doc """
+  Empacota os itens do diretório de entrada L1 (exceto `.wally-ready`) em um arquivo `.tar.gz`.
+  """
+  def pack_cache_tar_gz(entry_dir, tar_path)
+      when is_binary(entry_dir) and is_binary(tar_path) do
+    if directory_no_symlink?(entry_dir) do
+      case File.ls(entry_dir) do
+        {:ok, names} ->
+          files =
+            names
+            |> Enum.reject(&(&1 == @marker))
+            |> Enum.sort()
+            |> Enum.map(fn name ->
+              {String.to_charlist(name), String.to_charlist(Path.join(entry_dir, name))}
+            end)
+
+          if files == [] do
+            {:error, :empty}
+          else
+            case :erl_tar.create(String.to_charlist(tar_path), files, [:compressed]) do
+              :ok -> :ok
+              {:error, reason} -> {:error, reason}
+            end
+          end
+
+        {:error, reason} ->
+          {:error, reason}
+      end
+    else
+      {:error, :symlink_escape}
+    end
+  end
+
+  def pack_entry_tar_gz(entry_dir, tar_path), do: pack_cache_tar_gz(entry_dir, tar_path)
+
+  @doc """
+  Inspeciona um `.tar.gz` de cache L2 antes de extrair (`:erl_tar.table/2` + varredura em
+  streaming dos headers USTAR/PAX/GNU e alvos de `:symlink`) e extrai com segurança para
+  `dest_dir`.
+
+  Rejeita com `{:error, :symlink_escape}` qualquer entrada com:
+    * path absoluto (`/`), `\\`, byte nulo ou segmento `..`;
+    * tipo `:device`, `:fifo`, `:char`, `:block` ou hardlink `:link`;
+    * `:symlink` apontando para fora de `dest_dir` ou entrada que atravesse prefixo symlink;
+    * soma de bytes declarados ou inflados acima de `max_bytes()`.
+  """
+  def unpack_cache_tar_gz(tar_path, dest_dir)
+      when is_binary(tar_path) and is_binary(dest_dir) do
+    max_cap = max_bytes()
+
+    cond do
+      not directory_no_symlink?(dest_dir) ->
+        {:error, :symlink_escape}
+
+      not match?({:ok, %File.Stat{type: :regular}}, File.lstat(tar_path)) ->
+        {:error, :enoent}
+
+      true ->
+        with :ok <- inspect_tar_table(tar_path, max_cap),
+             :ok <- verify_tar_stream_before_extract(tar_path, dest_dir, max_cap),
+             :ok <- extract_verified_tar_stream(tar_path, dest_dir, max_cap),
+             :ok <- verify_extracted_tree(dest_dir, dest_dir, 0) do
+          if dir_bytes(dest_dir) <= max_cap do
+            :ok
+          else
+            {:error, :symlink_escape}
+          end
+        end
+    end
+  end
+
+  def unpack_cache_tar_gz(_, _), do: {:error, :symlink_escape}
+
+  def unpack_tar_gz_safely(tar_path, dest_dir), do: unpack_cache_tar_gz(tar_path, dest_dir)
 
   defp cache_spec(%{cache: %{key_files: key_files, paths: paths}})
        when is_list(key_files) and is_list(paths) and key_files != [] and paths != [] do
@@ -100,13 +210,13 @@ defmodule WallyWest.Cache do
 
   defp normalize_branch_scope(_), do: :default
 
-  defp do_restore(_spec, _workdir, pipeline_id, _scope)
+  defp do_restore(_spec, _workdir, pipeline_id, _scope, _opts)
        when not is_binary(pipeline_id) or pipeline_id == "" do
     WallyWest.Metrics.inc_cache(:miss)
     {:miss, :no_pipeline}
   end
 
-  defp do_restore(spec, workdir, pipeline_id, scope) do
+  defp do_restore(spec, workdir, pipeline_id, scope, opts) do
     cond do
       not WallyWest.Artifacts.safe_segment?(pipeline_id) ->
         WallyWest.Metrics.inc_cache(:miss)
@@ -120,11 +230,11 @@ defmodule WallyWest.Cache do
         {:error, :symlink_escape}
 
       true ->
-        restore_ready(spec, workdir, pipeline_id, scope)
+        restore_ready(spec, workdir, pipeline_id, scope, opts)
     end
   end
 
-  defp restore_ready(spec, workdir, pipeline_id, scope) do
+  defp restore_ready(spec, workdir, pipeline_id, scope, opts) do
     case hash_key(workdir, spec.key_files, pipeline_id) do
       {:error, :symlink_escape} ->
         {:error, :symlink_escape}
@@ -138,7 +248,7 @@ defmodule WallyWest.Cache do
 
         case try_restore_entry(primary_entry, spec, workdir) do
           :hit ->
-            WallyWest.Metrics.inc_cache(:hit)
+            WallyWest.Metrics.inc_cache(:l1_hit)
             {:hit, hash}
 
           {:error, :symlink_escape} ->
@@ -149,29 +259,193 @@ defmodule WallyWest.Cache do
               [{:branch, "main"}, {:branch, "master"}, :default]
               |> Enum.reject(&(&1 == scope))
 
-            restore_fallbacks(fallbacks, spec, workdir, pipeline_id, hash)
+            case restore_l1_fallbacks(fallbacks, spec, workdir, pipeline_id, hash) do
+              {:hit_fallback, _} = hit_fb ->
+                hit_fb
+
+              {:error, :symlink_escape} ->
+                {:error, :symlink_escape}
+
+              :miss ->
+                restore_from_l2(
+                  [scope | fallbacks],
+                  scope,
+                  spec,
+                  workdir,
+                  pipeline_id,
+                  hash,
+                  opts
+                )
+            end
         end
     end
   end
 
-  defp restore_fallbacks([], _spec, _workdir, _pipeline_id, _hash) do
-    WallyWest.Metrics.inc_cache(:miss)
-    {:miss, :absent_entry}
-  end
+  defp restore_l1_fallbacks([], _spec, _workdir, _pipeline_id, _hash), do: :miss
 
-  defp restore_fallbacks([fb_scope | rest], spec, workdir, pipeline_id, hash) do
+  defp restore_l1_fallbacks([fb_scope | rest], spec, workdir, pipeline_id, hash) do
     fb_entry = entry_dir(pipeline_id, fb_scope, hash)
 
     case try_restore_entry(fb_entry, spec, workdir) do
       :hit ->
-        WallyWest.Metrics.inc_cache(:hit)
+        WallyWest.Metrics.inc_cache(:l1_hit)
         {:hit_fallback, hash}
 
       {:error, :symlink_escape} ->
         {:error, :symlink_escape}
 
       :miss ->
-        restore_fallbacks(rest, spec, workdir, pipeline_id, hash)
+        restore_l1_fallbacks(rest, spec, workdir, pipeline_id, hash)
+    end
+  end
+
+  defp restore_from_l2(all_scopes, primary_scope, spec, workdir, pipeline_id, hash, opts) do
+    presigner = Keyword.get(opts, :cache_presigner)
+
+    if not is_function(presigner, 1) and not WallyWest.ArtifactS3.enabled?() do
+      WallyWest.Metrics.inc_cache(:miss)
+      {:miss, :absent_entry}
+    else
+      tmp_tar =
+        Path.join(System.tmp_dir!(), "wally-cache-l2-dl-" <> WallyWest.Ids.new() <> ".tar.gz")
+
+      try do
+        fetch_res =
+          if is_function(presigner, 1) do
+            fetch_l2_via_presigner(presigner, all_scopes, primary_scope, hash, tmp_tar)
+          else
+            fetch_l2_direct(all_scopes, pipeline_id, hash, tmp_tar)
+          end
+
+        case fetch_res do
+          {:ok, matched_scope} ->
+            hydrate_l1_and_restore(
+              tmp_tar,
+              matched_scope,
+              primary_scope,
+              spec,
+              workdir,
+              pipeline_id,
+              hash
+            )
+
+          :miss ->
+            WallyWest.Metrics.inc_cache(:miss)
+            {:miss, :absent_entry}
+        end
+      after
+        _ = File.rm(tmp_tar)
+      end
+    end
+  end
+
+  defp fetch_l2_via_presigner(presigner, all_scopes, primary_scope, hash, tmp_tar) do
+    scope_ids = Enum.map(all_scopes, &scope_id/1)
+
+    case presigner.({:restore, scope_ids, hash, tmp_tar}) do
+      {:ok, matched_sid} when is_binary(matched_sid) ->
+        matched_scope =
+          Enum.find(all_scopes, primary_scope, fn sc -> scope_id(sc) == matched_sid end)
+
+        if File.regular?(tmp_tar) do
+          {:ok, matched_scope}
+        else
+          :miss
+        end
+
+      _ ->
+        :miss
+    end
+  rescue
+    _ -> :miss
+  end
+
+  defp fetch_l2_direct([], _pipeline_id, _hash, _tmp_tar), do: :miss
+
+  defp fetch_l2_direct([cand_scope | rest], pipeline_id, hash, tmp_tar) do
+    key = s3_object_key(pipeline_id, cand_scope, hash)
+
+    case WallyWest.ArtifactS3.get_object(key <> ".sha256") do
+      {:ok, raw_sha} when is_binary(raw_sha) ->
+        expected_sha = raw_sha |> String.trim() |> String.downcase()
+
+        if valid_hash?(expected_sha) do
+          _ = File.rm(tmp_tar)
+
+          case WallyWest.ArtifactS3.stream_get_to_file(key, tmp_tar, max_bytes()) do
+            {:ok, %{sha256: ^expected_sha}} ->
+              {:ok, cand_scope}
+
+            _ ->
+              _ = File.rm(tmp_tar)
+              fetch_l2_direct(rest, pipeline_id, hash, tmp_tar)
+          end
+        else
+          fetch_l2_direct(rest, pipeline_id, hash, tmp_tar)
+        end
+
+      _ ->
+        fetch_l2_direct(rest, pipeline_id, hash, tmp_tar)
+    end
+  end
+
+  defp hydrate_l1_and_restore(
+         tmp_tar,
+         matched_scope,
+         primary_scope,
+         spec,
+         workdir,
+         pipeline_id,
+         hash
+       ) do
+    target_entry = entry_dir(pipeline_id, matched_scope, hash)
+    staging = target_entry <> ".tmp"
+
+    with :ok <- ensure_safe_cache_staging(staging),
+         :ok <- unpack_cache_tar_gz(tmp_tar, staging) do
+      File.write!(Path.join(staging, @marker), "ok")
+      _ = File.rm_rf(target_entry)
+      File.rename!(staging, target_entry)
+      sweep_stray(Path.dirname(target_entry))
+
+      case enforce_cap(target_entry) do
+        :dropped ->
+          WallyWest.Metrics.inc_cache(:miss)
+          {:miss, :absent_entry}
+
+        :ok ->
+          case try_restore_entry(target_entry, spec, workdir) do
+            :hit ->
+              case File.stat(tmp_tar) do
+                {:ok, %File.Stat{size: sz}} when sz > 0 -> WallyWest.Metrics.add_cache_bytes(sz)
+                _ -> :ok
+              end
+
+              WallyWest.Metrics.inc_cache(:s3_hit)
+
+              if matched_scope == primary_scope do
+                {:hit, hash}
+              else
+                {:hit_fallback, hash}
+              end
+
+            {:error, :symlink_escape} ->
+              {:error, :symlink_escape}
+
+            :miss ->
+              WallyWest.Metrics.inc_cache(:miss)
+              {:miss, :absent_entry}
+          end
+      end
+    else
+      {:error, :symlink_escape} ->
+        _ = File.rm_rf(staging)
+        {:error, :symlink_escape}
+
+      _ ->
+        _ = File.rm_rf(staging)
+        WallyWest.Metrics.inc_cache(:miss)
+        {:miss, :absent_entry}
     end
   end
 
@@ -196,12 +470,12 @@ defmodule WallyWest.Cache do
     end
   end
 
-  defp do_save(_spec, _workdir, pipeline_id, _scope)
+  defp do_save(_spec, _workdir, pipeline_id, _scope, _opts)
        when not is_binary(pipeline_id) or pipeline_id == "" do
     :miss
   end
 
-  defp do_save(spec, workdir, pipeline_id, scope) do
+  defp do_save(spec, workdir, pipeline_id, scope, opts) do
     cond do
       not WallyWest.Artifacts.safe_segment?(pipeline_id) ->
         :miss
@@ -213,11 +487,11 @@ defmodule WallyWest.Cache do
         {:error, :symlink_escape}
 
       true ->
-        save_ready(spec, workdir, pipeline_id, scope)
+        save_ready(spec, workdir, pipeline_id, scope, opts)
     end
   end
 
-  defp save_ready(spec, workdir, pipeline_id, scope) do
+  defp save_ready(spec, workdir, pipeline_id, scope, opts) do
     case hash_key(workdir, spec.key_files, pipeline_id) do
       {:error, :symlink_escape} ->
         {:error, :symlink_escape}
@@ -254,13 +528,794 @@ defmodule WallyWest.Cache do
                 sweep_stray(Path.dirname(entry))
 
                 case enforce_cap(entry) do
-                  :dropped -> :dropped
-                  :ok -> :ok
+                  :dropped ->
+                    :dropped
+
+                  :ok ->
+                    _ = maybe_upload_l2_cache(entry, pipeline_id, scope, hash, opts)
+                    :ok
                 end
             end
         end
     end
   end
+
+  defp maybe_upload_l2_cache(entry, pipeline_id, scope, hash, opts) do
+    presigner = Keyword.get(opts, :cache_presigner)
+
+    if is_function(presigner, 1) or WallyWest.ArtifactS3.enabled?() do
+      tmp_tar =
+        Path.join(System.tmp_dir!(), "wally-cache-l2-up-" <> WallyWest.Ids.new() <> ".tar.gz")
+
+      try do
+        with :ok <- pack_cache_tar_gz(entry, tmp_tar),
+             {:ok, %File.Stat{type: :regular, size: size_bytes}} <- File.lstat(tmp_tar),
+             true <- size_bytes <= max_bytes() do
+          sha256 = sha256_file_hex(tmp_tar)
+
+          if is_function(presigner, 1) do
+            _ = presigner.({:save, scope_id(scope), hash, tmp_tar, size_bytes, sha256})
+            :ok
+          else
+            key = s3_object_key(pipeline_id, scope, hash)
+
+            case WallyWest.ArtifactS3.put_file(key, tmp_tar) do
+              {:error, _} ->
+                :ok
+
+              _ ->
+                _ = WallyWest.ArtifactS3.put_binary(key <> ".sha256", sha256 <> "\n")
+                :ok
+            end
+          end
+        else
+          _ -> :ok
+        end
+      rescue
+        _ -> :ok
+      after
+        _ = File.rm(tmp_tar)
+      end
+    else
+      :ok
+    end
+  end
+
+  defp sha256_file_hex(path) do
+    path
+    |> File.stream!(@chunk_bytes, [])
+    |> Enum.reduce(:crypto.hash_init(:sha256), &:crypto.hash_update(&2, &1))
+    |> :crypto.hash_final()
+    |> Base.encode16(case: :lower)
+  end
+
+  # --- Safe Streaming .tar.gz Inspection & Extraction ---
+
+  defp inspect_tar_table(tar_path, max_cap) do
+    case :erl_tar.table(String.to_charlist(tar_path), [:compressed, :verbose]) do
+      {:ok, entries} when is_list(entries) ->
+        validate_tar_table_entries(entries, 0, max_cap)
+
+      _ ->
+        {:error, :invalid_archive}
+    end
+  end
+
+  defp validate_tar_table_entries([], _acc_bytes, _max_cap), do: :ok
+
+  defp validate_tar_table_entries([entry | rest], acc_bytes, max_cap) do
+    case parse_tar_table_tuple(entry) do
+      {:ok, raw_name, type, size} ->
+        cond do
+          type not in [:regular, :directory, :symlink] ->
+            {:error, :symlink_escape}
+
+          not is_integer(size) or size < 0 or acc_bytes + size > max_cap ->
+            {:error, :symlink_escape}
+
+          true ->
+            case sanitize_tar_member_path(raw_name, type) do
+              {:ok, :root_dir} ->
+                validate_tar_table_entries(rest, acc_bytes, max_cap)
+
+              {:ok, _clean_rel} ->
+                validate_tar_table_entries(rest, acc_bytes + size, max_cap)
+
+              {:error, :symlink_escape} ->
+                {:error, :symlink_escape}
+            end
+        end
+
+      :error ->
+        {:error, :symlink_escape}
+    end
+  end
+
+  defp parse_tar_table_tuple({raw_name, type, size, _mtime, _mode, _uid, _gid}) do
+    bin_name =
+      cond do
+        is_binary(raw_name) and String.valid?(raw_name) ->
+          raw_name
+
+        is_list(raw_name) ->
+          try do
+            case :unicode.characters_to_binary(raw_name) do
+              s when is_binary(s) -> s
+              _ -> nil
+            end
+          rescue
+            _ -> nil
+          end
+
+        true ->
+          nil
+      end
+
+    if is_binary(bin_name) do
+      {:ok, bin_name, type, size}
+    else
+      :error
+    end
+  end
+
+  defp parse_tar_table_tuple(_), do: :error
+
+  defp sanitize_tar_member_path(raw_name, type) when is_binary(raw_name) do
+    cond do
+      raw_name == "" ->
+        {:error, :symlink_escape}
+
+      String.contains?(raw_name, <<0>>) or String.contains?(raw_name, "\\") ->
+        {:error, :symlink_escape}
+
+      String.starts_with?(raw_name, "/") ->
+        {:error, :symlink_escape}
+
+      type == :directory and raw_name in [".", "./"] ->
+        {:ok, :root_dir}
+
+      true ->
+        trimmed =
+          raw_name
+          |> String.replace_prefix("./", "")
+          |> String.trim_trailing("/")
+
+        if trimmed == "" or trimmed == @marker or String.starts_with?(trimmed, "/") do
+          {:error, :symlink_escape}
+        else
+          segments = String.split(trimmed, "/")
+
+          if segments == [] or length(segments) > @max_depth or
+               Enum.any?(segments, &(&1 in ["", ".", ".."])) do
+            {:error, :symlink_escape}
+          else
+            {:ok, Enum.join(segments, "/")}
+          end
+        end
+    end
+  end
+
+  defp verify_tar_stream_before_extract(tar_path, dest_dir, max_cap) do
+    initial_state = %{
+      phase: :verify,
+      dest_dir: Path.expand(dest_dir),
+      max_cap: max_cap,
+      max_stream_bytes: max_cap + @tar_overhead_allowance_bytes,
+      inflated_bytes: 0,
+      payload_bytes: 0,
+      buf: <<>>,
+      mode: :header,
+      pax_overrides: %{},
+      gnu_longname: nil,
+      gnu_longlink: nil,
+      seen_symlinks: MapSet.new(),
+      current: nil
+    }
+
+    run_zlib_tar_pipeline(tar_path, initial_state)
+  end
+
+  defp extract_verified_tar_stream(tar_path, dest_dir, max_cap) do
+    initial_state = %{
+      phase: :extract,
+      dest_dir: Path.expand(dest_dir),
+      max_cap: max_cap,
+      max_stream_bytes: max_cap + @tar_overhead_allowance_bytes,
+      inflated_bytes: 0,
+      payload_bytes: 0,
+      buf: <<>>,
+      mode: :header,
+      pax_overrides: %{},
+      gnu_longname: nil,
+      gnu_longlink: nil,
+      seen_symlinks: MapSet.new(),
+      current: nil
+    }
+
+    run_zlib_tar_pipeline(tar_path, initial_state)
+  end
+
+  defp run_zlib_tar_pipeline(tar_path, initial_state) do
+    z = :zlib.open()
+
+    try do
+      :ok = :zlib.inflateInit(z, 31)
+
+      res =
+        tar_path
+        |> File.stream!(@chunk_bytes, [])
+        |> Enum.reduce_while({:ok, initial_state}, fn gz_chunk, {:ok, st} ->
+          case inflate_and_feed_tar(z, gz_chunk, st, true) do
+            {:ok, next_st} -> {:cont, {:ok, next_st}}
+            {:error, _} = err -> {:halt, err}
+          end
+        end)
+
+      case res do
+        {:ok, final_st} ->
+          close_open_tar_io(final_st)
+
+          if final_st.mode == :eof or (final_st.mode == :header and final_st.buf == <<>>) do
+            :ok
+          else
+            {:error, :invalid_archive}
+          end
+
+        {:error, _} = err ->
+          err
+      end
+    rescue
+      _ ->
+        {:error, :invalid_archive}
+    after
+      _ =
+        try do
+          :zlib.inflateEnd(z)
+        rescue
+          _ -> :ok
+        end
+
+      _ =
+        try do
+          :zlib.close(z)
+        rescue
+          _ -> :ok
+        end
+    end
+  end
+
+  defp inflate_and_feed_tar(z, input, st, first?) do
+    step =
+      if first? do
+        :zlib.safeInflate(z, input)
+      else
+        :zlib.safeInflate(z, [])
+      end
+
+    case step do
+      {tag, iolist} when tag in [:continue, :more] ->
+        chunk = IO.iodata_to_binary(iolist)
+        next_inflated = st.inflated_bytes + byte_size(chunk)
+
+        if next_inflated > st.max_stream_bytes do
+          close_open_tar_io(st)
+          {:error, :symlink_escape}
+        else
+          case consume_tar_bytes(%{st | inflated_bytes: next_inflated, buf: st.buf <> chunk}) do
+            {:ok, next_st} ->
+              if tag == :continue do
+                inflate_and_feed_tar(z, <<>>, next_st, false)
+              else
+                {:ok, next_st}
+              end
+
+            {:error, _} = err ->
+              close_open_tar_io(st)
+              err
+          end
+        end
+
+      {:finished, iolist} ->
+        chunk = IO.iodata_to_binary(iolist)
+        next_inflated = st.inflated_bytes + byte_size(chunk)
+
+        if next_inflated > st.max_stream_bytes do
+          close_open_tar_io(st)
+          {:error, :symlink_escape}
+        else
+          case consume_tar_bytes(%{st | inflated_bytes: next_inflated, buf: st.buf <> chunk}) do
+            {:ok, _} = ok ->
+              ok
+
+            {:error, _} = err ->
+              close_open_tar_io(st)
+              err
+          end
+        end
+    end
+  end
+
+  defp consume_tar_bytes(%{mode: :eof} = st) do
+    {:ok, %{st | buf: <<>>}}
+  end
+
+  defp consume_tar_bytes(%{mode: :header, buf: buf} = st)
+       when byte_size(buf) < @tar_block_bytes do
+    {:ok, st}
+  end
+
+  defp consume_tar_bytes(%{mode: :header, buf: buf} = st) do
+    <<hdr::binary-size(@tar_block_bytes), rest::binary>> = buf
+
+    if zero_tar_block?(hdr) do
+      {:ok, %{st | mode: :eof, buf: <<>>}}
+    else
+      case parse_ustar_header(hdr) do
+        {:error, _} = err ->
+          err
+
+        {:ok, meta} ->
+          pad = rem(@tar_block_bytes - rem(meta.size, @tar_block_bytes), @tar_block_bytes)
+          handle_tar_header_entry(%{st | buf: rest}, meta, pad)
+      end
+    end
+  end
+
+  defp consume_tar_bytes(%{mode: {:meta_body, kind, rem_bytes, pad, acc}, buf: buf} = st) do
+    cond do
+      rem_bytes > 0 and byte_size(buf) == 0 ->
+        {:ok, st}
+
+      rem_bytes > 0 ->
+        take = min(rem_bytes, byte_size(buf))
+        <<part::binary-size(take), rest::binary>> = buf
+
+        consume_tar_bytes(%{
+          st
+          | buf: rest,
+            mode: {:meta_body, kind, rem_bytes - take, pad, [part | acc]}
+        })
+
+      pad > 0 and byte_size(buf) < pad ->
+        {:ok, st}
+
+      true ->
+        <<_pad_bytes::binary-size(pad), rest::binary>> = buf
+        meta_bin = acc |> Enum.reverse() |> IO.iodata_to_binary()
+
+        case apply_tar_meta_extension(st, kind, meta_bin) do
+          {:ok, next_st} -> consume_tar_bytes(%{next_st | buf: rest, mode: :header})
+          {:error, _} = err -> err
+        end
+    end
+  end
+
+  defp consume_tar_bytes(%{mode: {:skip_body, rem_bytes, pad}, buf: buf} = st) do
+    total_skip = rem_bytes + pad
+
+    cond do
+      total_skip == 0 ->
+        consume_tar_bytes(%{st | mode: :header})
+
+      byte_size(buf) == 0 ->
+        {:ok, st}
+
+      byte_size(buf) >= total_skip ->
+        <<_skipped::binary-size(total_skip), rest::binary>> = buf
+        consume_tar_bytes(%{st | buf: rest, mode: :header})
+
+      true ->
+        avail = byte_size(buf)
+
+        next_mode =
+          if avail <= rem_bytes do
+            {:skip_body, rem_bytes - avail, pad}
+          else
+            {:skip_body, 0, total_skip - avail}
+          end
+
+        {:ok, %{st | buf: <<>>, mode: next_mode}}
+    end
+  end
+
+  defp consume_tar_bytes(
+         %{mode: {:file_body, io, file_path, file_mode, rem_bytes, pad}, buf: buf} = st
+       ) do
+    cond do
+      rem_bytes > 0 and byte_size(buf) == 0 ->
+        {:ok, st}
+
+      rem_bytes > 0 ->
+        take = min(rem_bytes, byte_size(buf))
+        <<chunk::binary-size(take), rest::binary>> = buf
+
+        case :file.write(io, chunk) do
+          :ok ->
+            consume_tar_bytes(%{
+              st
+              | buf: rest,
+                mode: {:file_body, io, file_path, file_mode, rem_bytes - take, pad}
+            })
+
+          {:error, _} ->
+            _ = :file.close(io)
+            {:error, :symlink_escape}
+        end
+
+      pad > 0 and byte_size(buf) < pad ->
+        {:ok, st}
+
+      true ->
+        <<_pad_bytes::binary-size(pad), rest::binary>> = buf
+        _ = :file.close(io)
+        perm = if Bitwise.band(file_mode, 0o111) != 0, do: 0o755, else: 0o644
+        _ = File.chmod(file_path, perm)
+        consume_tar_bytes(%{st | buf: rest, current: nil, mode: :header})
+    end
+  end
+
+  defp handle_tar_header_entry(st, %{typeflag: tf, size: size}, pad)
+       when tf in [?x, ?g, ?L, ?K] do
+    if size > 1_048_576 do
+      {:error, :symlink_escape}
+    else
+      kind =
+        case tf do
+          ?x -> :pax
+          ?g -> :pax_global
+          ?L -> :gnu_longname
+          ?K -> :gnu_longlink
+        end
+
+      consume_tar_bytes(%{st | mode: {:meta_body, kind, size, pad, []}})
+    end
+  end
+
+  defp handle_tar_header_entry(st, meta, pad) do
+    raw_name =
+      st.gnu_longname ||
+        Map.get(st.pax_overrides, "path") ||
+        meta.name
+
+    raw_link =
+      st.gnu_longlink ||
+        Map.get(st.pax_overrides, "linkpath") ||
+        meta.linkname
+
+    effective_size =
+      case Map.get(st.pax_overrides, "size") do
+        s when is_binary(s) ->
+          case Integer.parse(String.trim(s)) do
+            {n, ""} when n >= 0 -> n
+            _ -> meta.size
+          end
+
+        _ ->
+          meta.size
+      end
+
+    effective_pad =
+      rem(@tar_block_bytes - rem(effective_size, @tar_block_bytes), @tar_block_bytes)
+
+    _ = pad
+    clean_st = %{st | pax_overrides: %{}, gnu_longname: nil, gnu_longlink: nil}
+
+    entry_type =
+      case meta.typeflag do
+        t when t in [0, ?0] -> :regular
+        ?5 -> :directory
+        ?2 -> :symlink
+        _ -> :forbidden
+      end
+
+    cond do
+      entry_type == :forbidden ->
+        {:error, :symlink_escape}
+
+      not is_binary(raw_name) or not String.valid?(raw_name) ->
+        {:error, :symlink_escape}
+
+      clean_st.payload_bytes + effective_size > clean_st.max_cap ->
+        {:error, :symlink_escape}
+
+      true ->
+        case sanitize_tar_member_path(raw_name, entry_type) do
+          {:error, :symlink_escape} ->
+            {:error, :symlink_escape}
+
+          {:ok, :root_dir} ->
+            consume_tar_bytes(%{clean_st | mode: {:skip_body, effective_size, effective_pad}})
+
+          {:ok, clean_rel} ->
+            if has_symlink_ancestor?(clean_rel, clean_st.seen_symlinks) do
+              {:error, :symlink_escape}
+            else
+              next_st = %{clean_st | payload_bytes: clean_st.payload_bytes + effective_size}
+
+              dispatch_tar_entry(
+                next_st,
+                entry_type,
+                clean_rel,
+                raw_link,
+                meta.mode,
+                effective_size,
+                effective_pad
+              )
+            end
+        end
+    end
+  end
+
+  defp dispatch_tar_entry(st, :directory, clean_rel, _raw_link, _file_mode, size, pad) do
+    if st.phase == :extract do
+      target_dir = Path.join(st.dest_dir, clean_rel)
+
+      case ensure_safe_dest_dir(st.dest_dir, target_dir) do
+        :ok -> consume_tar_bytes(%{st | mode: {:skip_body, size, pad}})
+        {:error, _} -> {:error, :symlink_escape}
+      end
+    else
+      consume_tar_bytes(%{st | mode: {:skip_body, size, pad}})
+    end
+  end
+
+  defp dispatch_tar_entry(st, :symlink, clean_rel, raw_link, _file_mode, size, pad) do
+    with true <- is_binary(raw_link) and raw_link != "" and String.valid?(raw_link),
+         false <- String.contains?(raw_link, [<<0>>, "\\"]),
+         true <- Path.type(raw_link) == :relative and not String.starts_with?(raw_link, "/"),
+         dst_item <- Path.join(st.dest_dir, clean_rel),
+         true <- WallyWest.Artifacts.inside_root?(dst_item, st.dest_dir),
+         resolved <- Path.expand(raw_link, Path.dirname(dst_item)),
+         true <- WallyWest.Artifacts.inside_root?(resolved, st.dest_dir) do
+      next_st = %{st | seen_symlinks: MapSet.put(st.seen_symlinks, clean_rel)}
+
+      if next_st.phase == :extract do
+        with :ok <- preflight_dest_segments(next_st.dest_dir, dst_item, :relink),
+             :ok <- ensure_safe_dest_dir(next_st.dest_dir, Path.dirname(dst_item)),
+             :ok <- File.ln_s(raw_link, dst_item) do
+          consume_tar_bytes(%{next_st | mode: {:skip_body, size, pad}})
+        else
+          _ -> {:error, :symlink_escape}
+        end
+      else
+        consume_tar_bytes(%{next_st | mode: {:skip_body, size, pad}})
+      end
+    else
+      _ -> {:error, :symlink_escape}
+    end
+  end
+
+  defp dispatch_tar_entry(st, :regular, clean_rel, _raw_link, file_mode, size, pad) do
+    dst_file = Path.join(st.dest_dir, clean_rel)
+
+    if not WallyWest.Artifacts.inside_root?(dst_file, st.dest_dir) do
+      {:error, :symlink_escape}
+    else
+      if st.phase == :extract do
+        with :ok <- preflight_dest_segments(st.dest_dir, dst_file, :regular),
+             :ok <- ensure_safe_dest_dir(st.dest_dir, Path.dirname(dst_file)) do
+          _ = File.rm(dst_file)
+
+          case :file.open(dst_file, [:write, :raw, :exclusive, :binary]) do
+            {:ok, io} ->
+              consume_tar_bytes(%{
+                st
+                | current: io,
+                  mode: {:file_body, io, dst_file, file_mode, size, pad}
+              })
+
+            {:error, _} ->
+              {:error, :symlink_escape}
+          end
+        else
+          _ -> {:error, :symlink_escape}
+        end
+      else
+        consume_tar_bytes(%{st | mode: {:skip_body, size, pad}})
+      end
+    end
+  end
+
+  defp has_symlink_ancestor?(clean_rel, seen_symlinks) do
+    segments = String.split(clean_rel, "/")
+    check_ancestors(segments, nil, seen_symlinks)
+  end
+
+  defp check_ancestors([], _prefix, _seen_symlinks), do: false
+
+  defp check_ancestors([seg | rest], prefix, seen_symlinks) do
+    curr = if is_nil(prefix), do: seg, else: prefix <> "/" <> seg
+
+    if MapSet.member?(seen_symlinks, curr) do
+      true
+    else
+      check_ancestors(rest, curr, seen_symlinks)
+    end
+  end
+
+  defp apply_tar_meta_extension(st, :gnu_longname, bin) do
+    name = trim_cstring(bin)
+    if String.valid?(name), do: {:ok, %{st | gnu_longname: name}}, else: {:error, :symlink_escape}
+  end
+
+  defp apply_tar_meta_extension(st, :gnu_longlink, bin) do
+    link = trim_cstring(bin)
+    if String.valid?(link), do: {:ok, %{st | gnu_longlink: link}}, else: {:error, :symlink_escape}
+  end
+
+  defp apply_tar_meta_extension(st, :pax, bin) do
+    case parse_pax_records(bin, st.pax_overrides) do
+      {:ok, merged} -> {:ok, %{st | pax_overrides: merged}}
+      :error -> {:error, :symlink_escape}
+    end
+  end
+
+  defp apply_tar_meta_extension(st, :pax_global, _bin), do: {:ok, st}
+
+  defp parse_pax_records(<<>>, acc), do: {:ok, acc}
+
+  defp parse_pax_records(bin, acc) do
+    case :binary.split(bin, " ") do
+      [len_str, rest] ->
+        case Integer.parse(len_str) do
+          {total_len, ""}
+          when total_len > byte_size(len_str) + 1 and total_len <= byte_size(bin) ->
+            payload_len = total_len - byte_size(len_str) - 1
+            <<record::binary-size(payload_len), remaining::binary>> = rest
+            clean_rec = String.trim_trailing(record, "\n")
+
+            case :binary.split(clean_rec, "=") do
+              [k, v] ->
+                if String.valid?(k) and String.valid?(v) do
+                  parse_pax_records(remaining, Map.put(acc, k, v))
+                else
+                  :error
+                end
+
+              _ ->
+                :error
+            end
+
+          _ ->
+            :error
+        end
+
+      _ ->
+        :error
+    end
+  end
+
+  defp zero_tar_block?(<<0::size(4096)>>), do: true
+  defp zero_tar_block?(_), do: false
+
+  defp parse_ustar_header(hdr) when byte_size(hdr) == @tar_block_bytes do
+    raw_name = trim_cstring(binary_part(hdr, 0, 100))
+    mode = parse_tar_octal(binary_part(hdr, 100, 8), 0o644)
+    size = parse_tar_size(binary_part(hdr, 124, 12))
+    <<typeflag::8>> = binary_part(hdr, 156, 1)
+    linkname = trim_cstring(binary_part(hdr, 157, 100))
+    magic = binary_part(hdr, 257, 5)
+    prefix = if magic == "ustar", do: trim_cstring(binary_part(hdr, 345, 155)), else: ""
+
+    full_name =
+      if prefix != "" and raw_name != "" do
+        prefix <> "/" <> raw_name
+      else
+        raw_name
+      end
+
+    if is_integer(size) and size >= 0 do
+      {:ok,
+       %{
+         name: full_name,
+         mode: mode,
+         size: size,
+         typeflag: typeflag,
+         linkname: linkname
+       }}
+    else
+      {:error, :invalid_archive}
+    end
+  end
+
+  defp trim_cstring(bin) when is_binary(bin) do
+    case :binary.split(bin, <<0>>) do
+      [head | _] -> head
+      [] -> ""
+    end
+  end
+
+  defp parse_tar_octal(bin, default) do
+    cleaned =
+      bin
+      |> trim_cstring()
+      |> String.trim()
+
+    if cleaned == "" do
+      default
+    else
+      case Integer.parse(cleaned, 8) do
+        {n, ""} when n >= 0 -> n
+        _ -> default
+      end
+    end
+  end
+
+  defp parse_tar_size(<<first::8, rest::binary-size(11)>>) when Bitwise.band(first, 0x80) != 0 do
+    hi = Bitwise.band(first, 0x7F)
+    <<val::unsigned-big-integer-size(96)>> = <<hi::8, rest::binary>>
+    val
+  end
+
+  defp parse_tar_size(bin) do
+    cleaned =
+      bin
+      |> trim_cstring()
+      |> String.trim()
+
+    if cleaned == "" do
+      0
+    else
+      case Integer.parse(cleaned, 8) do
+        {n, ""} when n >= 0 -> n
+        _ -> -1
+      end
+    end
+  end
+
+  defp close_open_tar_io(%{current: io}) when not is_nil(io) do
+    _ = :file.close(io)
+    :ok
+  end
+
+  defp close_open_tar_io(_), do: :ok
+
+  defp verify_extracted_tree(_root, _curr, depth) when depth > @max_depth do
+    {:error, :symlink_escape}
+  end
+
+  defp verify_extracted_tree(root, curr, depth) do
+    case File.ls(curr) do
+      {:ok, entries} ->
+        Enum.reduce_while(entries, :ok, fn entry, :ok ->
+          if unsafe_entry?(entry) do
+            {:halt, {:error, :symlink_escape}}
+          else
+            item = Path.join(curr, entry)
+
+            case File.lstat(item) do
+              {:ok, %File.Stat{type: :regular}} ->
+                {:cont, :ok}
+
+              {:ok, %File.Stat{type: :directory}} ->
+                case verify_extracted_tree(root, item, depth + 1) do
+                  :ok -> {:cont, :ok}
+                  err -> {:halt, err}
+                end
+
+              {:ok, %File.Stat{type: :symlink}} ->
+                with {:ok, target} <- File.read_link(item),
+                     true <- is_binary(target) and Path.type(target) == :relative,
+                     false <- String.contains?(target, <<0>>),
+                     dest <- Path.expand(target, Path.dirname(item)),
+                     true <- WallyWest.Artifacts.inside_root?(dest, root) do
+                  {:cont, :ok}
+                else
+                  _ -> {:halt, {:error, :symlink_escape}}
+                end
+
+              _ ->
+                {:halt, {:error, :symlink_escape}}
+            end
+          end
+        end)
+
+      _ ->
+        {:error, :symlink_escape}
+    end
+  end
+
+  # --- L1 Staging & Copy Helpers ---
 
   defp ensure_safe_cache_staging(staging) do
     pipe_dir = Path.dirname(staging)

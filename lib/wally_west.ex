@@ -7,7 +7,7 @@ defmodule WallyWest do
     case Application.spec(:wally_west, :vsn) do
       vsn when is_list(vsn) and vsn != [] -> List.to_string(vsn)
       vsn when is_binary(vsn) and vsn != "" -> vsn
-      _ -> "0.9.0"
+      _ -> "1.2.0"
     end
   end
 
@@ -50,6 +50,10 @@ defmodule WallyWest do
       redis: false,
       serve_ui: serve_ui,
       ui_mode: if(serve_ui, do: "standalone", else: "headless"),
+      storage_driver: Atom.to_string(WallyWest.Storage.driver()),
+      cluster_mode: WallyWest.Storage.postgres?(),
+      postgres_ok:
+        if(WallyWest.Storage.postgres?(), do: WallyWest.Storage.Postgres.healthy?(), else: nil),
       storage_mode: if(WallyWest.TieredStorage.enabled?(), do: "tiered", else: "inline"),
       storage_recommended: WallyWest.TieredStorage.recommended?(),
       dets_ok: dets_ok?(),
@@ -61,11 +65,20 @@ defmodule WallyWest do
   end
 
   def dets_status do
-    case role() do
-      "runner" ->
+    cond do
+      role() == "runner" ->
         %{"queue" => true, "integrations" => true, "runners" => true}
 
-      _ ->
+      WallyWest.Storage.postgres?() ->
+        pg_ok = WallyWest.Storage.Postgres.healthy?()
+
+        %{
+          "queue" => Process.whereis(WallyWest.Queue) != nil and pg_ok,
+          "integrations" => Process.whereis(WallyWest.Integrations) != nil and pg_ok,
+          "runners" => Process.whereis(WallyWest.Runners) != nil and pg_ok
+        }
+
+      true ->
         %{
           "queue" => Process.whereis(WallyWest.Queue) != nil and WallyWest.Store.healthy?(),
           "integrations" =>
@@ -85,6 +98,8 @@ defmodule WallyWest do
 
   def ready do
     current_role = role()
+    pg_mode? = WallyWest.Storage.postgres?()
+    pg_ok = if pg_mode?, do: WallyWest.Storage.Postgres.healthy?(), else: nil
     dets = dets_status()
     dets_healthy = Enum.all?(Map.values(dets), &(&1 == true))
     procs_healthy = role_processes_alive?(current_role)
@@ -95,6 +110,9 @@ defmodule WallyWest do
       service: "wally-west",
       version: version(),
       role: current_role,
+      storage_driver: Atom.to_string(WallyWest.Storage.driver()),
+      cluster_mode: pg_mode?,
+      postgres_ok: pg_ok,
       dets_ok: dets_healthy,
       dets: dets,
       processes_ok: procs_healthy,
@@ -110,38 +128,52 @@ defmodule WallyWest do
 
   defp role_processes_alive?("runner") do
     Enum.all?(
-      [WallyWest.Capacity, WallyWest.Proc, WallyWest.JobSupervisor, WallyWest.Runner.Agent],
+      [
+        WallyWest.PubSub,
+        WallyWest.Capacity,
+        WallyWest.Proc,
+        WallyWest.JobSupervisor,
+        WallyWest.Runner.Agent
+      ],
       &(Process.whereis(&1) != nil)
     )
   end
 
   defp role_processes_alive?("controller") do
+    extra = if WallyWest.Storage.postgres?(), do: [WallyWest.Storage.Postgres], else: []
+
     Enum.all?(
-      [
-        WallyWest.Integrations,
-        WallyWest.Audit,
-        WallyWest.Templates,
-        WallyWest.Runners,
-        WallyWest.Queue,
-        WallyWest.Dispatcher
-      ],
+      extra ++
+        [
+          WallyWest.PubSub,
+          WallyWest.Integrations,
+          WallyWest.Audit,
+          WallyWest.Templates,
+          WallyWest.Runners,
+          WallyWest.Queue,
+          WallyWest.Dispatcher
+        ],
       &(Process.whereis(&1) != nil)
     )
   end
 
   defp role_processes_alive?(_all) do
+    extra = if WallyWest.Storage.postgres?(), do: [WallyWest.Storage.Postgres], else: []
+
     Enum.all?(
-      [
-        WallyWest.Capacity,
-        WallyWest.Integrations,
-        WallyWest.Audit,
-        WallyWest.Templates,
-        WallyWest.Runners,
-        WallyWest.Queue,
-        WallyWest.Proc,
-        WallyWest.JobSupervisor,
-        WallyWest.Dispatcher
-      ],
+      extra ++
+        [
+          WallyWest.PubSub,
+          WallyWest.Capacity,
+          WallyWest.Integrations,
+          WallyWest.Audit,
+          WallyWest.Templates,
+          WallyWest.Runners,
+          WallyWest.Queue,
+          WallyWest.Proc,
+          WallyWest.JobSupervisor,
+          WallyWest.Dispatcher
+        ],
       &(Process.whereis(&1) != nil)
     )
   end
@@ -452,8 +484,8 @@ defmodule WallyWest do
     trigger = WallyWest.Queue.get_trigger(id)
 
     jobs =
-      WallyWest.Queue.list_jobs()
-      |> Enum.filter(&(&1.trigger_id == id))
+      id
+      |> WallyWest.Queue.list_jobs_for_trigger()
       |> Enum.reject(&(Map.get(&1, :superseded, false) == true))
 
     cond do
@@ -616,7 +648,12 @@ defmodule WallyWest do
 
               case result do
                 {:ok, decided} = ok ->
-                  WallyWest.Dispatcher.step_finished(decided.pipeline_id, decided.trigger_id)
+                  if decided.status == "queued" do
+                    WallyWest.Dispatcher.nudge()
+                  else
+                    WallyWest.Dispatcher.step_finished(decided.pipeline_id, decided.trigger_id)
+                  end
+
                   ok
 
                 other ->
@@ -1104,7 +1141,27 @@ defmodule WallyWest do
   end
 
   def list_jobs, do: WallyWest.Queue.list_jobs()
-  def get_job(id), do: WallyWest.LogStore.hydrate_job(WallyWest.Queue.get_job(id))
+
+  def get_job(id) do
+    case WallyWest.Queue.get_job(id) do
+      nil ->
+        nil
+
+      %{} = job ->
+        hydrated = WallyWest.LogStore.hydrate_job(job)
+
+        if Map.get(hydrated, :status) == "running" and Map.get(hydrated, :log) in [nil, ""] and
+             Code.ensure_loaded?(WallyWest.PubSub) and
+             function_exported?(WallyWest.PubSub, :get_live_log, 1) do
+          case WallyWest.PubSub.get_live_log(hydrated.id) do
+            live when is_binary(live) and live != "" -> %{hydrated | log: live}
+            _ -> %{hydrated | log: Map.get(hydrated, :log) || ""}
+          end
+        else
+          hydrated
+        end
+    end
+  end
 
   def list_triggers, do: WallyWest.Queue.list_triggers()
 
@@ -1447,7 +1504,7 @@ defmodule WallyWest do
         before_payload = WallyWest.TieredStorage.status_payload(env: env)
 
         {:ok, _} =
-          WallyWest.Integrations.put_system_storage_override(
+          WallyWest.TieredStorage.sync_override(
             tiered_enabled,
             cold_archive_enabled,
             default_keep_runs
@@ -1509,6 +1566,25 @@ defmodule WallyWest do
   end
 
   def list_archived_runs(opts \\ []), do: WallyWest.ColdArchive.list_archived_runs(opts)
+
+  def migrate_storage(opts \\ [], actor \\ "system") when is_list(opts) do
+    case WallyWest.Storage.Migrator.migrate_dets_to_postgres(opts) do
+      {:ok, _report} = ok ->
+        WallyWest.Audit.record(
+          actor,
+          "system.storage.migrate",
+          "system",
+          "storage",
+          "dets",
+          "postgres"
+        )
+
+        ok
+
+      other ->
+        other
+    end
+  end
 
   defp parse_system_storage_attrs(attrs, st) do
     has_tiered? = Map.has_key?(attrs, "tiered_enabled") or Map.has_key?(attrs, :tiered_enabled)

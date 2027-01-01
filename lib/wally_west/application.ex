@@ -24,6 +24,10 @@ defmodule WallyWest.Application do
 
     case Supervisor.start_link(children, strategy: :one_for_one, name: WallyWest.Supervisor) do
       {:ok, pid} ->
+        if role in ["all", "controller"] do
+          _ = WallyWest.WorkloadOidc.load_or_init!()
+        end
+
         if role in ["all", "runner"] do
           _ = WallyWest.StepServices.sweep()
           _ = WallyWest.EgressProxy.sweep()
@@ -40,6 +44,7 @@ defmodule WallyWest.Application do
   defp children_for_role("runner") do
     [
       {Registry, keys: :duplicate, name: WallyWest.EventRegistry},
+      WallyWest.PubSub,
       WallyWest.Capacity,
       WallyWest.Proc,
       {DynamicSupervisor, name: WallyWest.JobSupervisor, strategy: :one_for_one},
@@ -49,41 +54,59 @@ defmodule WallyWest.Application do
 
   defp children_for_role("controller") do
     [
-      {Registry, keys: :duplicate, name: WallyWest.EventRegistry},
-      WallyWest.Auth.Salus,
-      WallyWest.Integrations,
-      WallyWest.Audit,
-      WallyWest.Templates,
-      {Task.Supervisor, name: WallyWest.PluginTaskSupervisor},
-      WallyWest.PluginHost,
-      WallyWest.PluginEvents,
-      WallyWest.Runners,
-      WallyWest.Queue,
-      WallyWest.CommitStatus,
-      WallyWest.Dispatcher,
-      WallyWest.ScmPoller
-    ] ++ http_child()
+      {Registry, keys: :duplicate, name: WallyWest.EventRegistry}
+    ] ++
+      postgres_child() ++
+      [
+        WallyWest.PubSub,
+        WallyWest.Auth.Salus,
+        WallyWest.Integrations,
+        WallyWest.Audit,
+        WallyWest.Templates,
+        {Task.Supervisor, name: WallyWest.PluginTaskSupervisor},
+        WallyWest.PluginHost,
+        WallyWest.PluginEvents,
+        WallyWest.Runners,
+        WallyWest.RunnerStream,
+        WallyWest.Queue,
+        WallyWest.CommitStatus,
+        WallyWest.Dispatcher,
+        WallyWest.ScmPoller
+      ] ++ http_child()
   end
 
   defp children_for_role(_all) do
     [
-      {Registry, keys: :duplicate, name: WallyWest.EventRegistry},
-      WallyWest.Auth.Salus,
-      WallyWest.Capacity,
-      WallyWest.Integrations,
-      WallyWest.Audit,
-      WallyWest.Templates,
-      {Task.Supervisor, name: WallyWest.PluginTaskSupervisor},
-      WallyWest.PluginHost,
-      WallyWest.PluginEvents,
-      WallyWest.Runners,
-      WallyWest.Queue,
-      WallyWest.CommitStatus,
-      WallyWest.Proc,
-      {DynamicSupervisor, name: WallyWest.JobSupervisor, strategy: :one_for_one},
-      WallyWest.Dispatcher,
-      WallyWest.ScmPoller
-    ] ++ http_child()
+      {Registry, keys: :duplicate, name: WallyWest.EventRegistry}
+    ] ++
+      postgres_child() ++
+      [
+        WallyWest.PubSub,
+        WallyWest.Auth.Salus,
+        WallyWest.Capacity,
+        WallyWest.Integrations,
+        WallyWest.Audit,
+        WallyWest.Templates,
+        {Task.Supervisor, name: WallyWest.PluginTaskSupervisor},
+        WallyWest.PluginHost,
+        WallyWest.PluginEvents,
+        WallyWest.Runners,
+        WallyWest.RunnerStream,
+        WallyWest.Queue,
+        WallyWest.CommitStatus,
+        WallyWest.Proc,
+        {DynamicSupervisor, name: WallyWest.JobSupervisor, strategy: :one_for_one},
+        WallyWest.Dispatcher,
+        WallyWest.ScmPoller
+      ] ++ http_child()
+  end
+
+  defp postgres_child do
+    if WallyWest.Storage.postgres?() do
+      [WallyWest.Storage.Postgres]
+    else
+      []
+    end
   end
 
   defp http_child do

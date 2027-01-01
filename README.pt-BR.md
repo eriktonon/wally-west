@@ -1,19 +1,19 @@
 **Idioma:** Português (Brasil) | [English](README.md)
 
-# Wally West: Orquestrador Self-Hosted de CI/CD e Pipelines em DAG (`v0.9.0`)
+# Wally West: Orquestrador Self-Hosted de CI/CD e Pipelines em DAG (`v1.2.0`)
 
 [![CI](https://github.com/eriktonon/wally-west/actions/workflows/ci.yml/badge.svg)](https://github.com/eriktonon/wally-west/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/eriktonon/wally-west)](https://github.com/eriktonon/wally-west/releases/latest)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Portal](https://img.shields.io/badge/site-wallywest.eriktonon.com-4B275F)](https://wallywest.eriktonon.com)
 
-O Wally West é um orquestrador self-hosted leve de CI/CD e pipelines em DAG escrito em Elixir 1.18 e Erlang/OTP 27 (`Bandit` + `Plug`), sob licença Apache-2.0. Ele não exige PostgreSQL nem Redis: o estado operacional roda em memória (`ETS`) persistido em arquivos `DETS` (`0600`), com compressão opcional `.log.gz` para históricos longos.
+O Wally West é um orquestrador self-hosted leve de CI/CD e pipelines em DAG escrito em Elixir 1.18 e Erlang/OTP 27 (`Bandit` + `Plug`), sob licença Apache-2.0. Por padrão (`WALLY_STORAGE_DRIVER=dets`), ele não exige PostgreSQL nem Redis: o estado operacional roda em memória (`ETS`) persistido em arquivos `DETS` (`0600`), com compressão opcional `.log.gz` para históricos longos. Quando alta disponibilidade multi-controlador é necessária, `WALLY_STORAGE_DRIVER=postgres` comuta a mesma release para Cluster HA stateless ativo-ativo sobre PostgreSQL 16, PgBouncer, S3 SigV4 pré-assinado de 5 minutos e runners efêmeros KEDA `scale-to-zero`.
 
-Steps locais iniciam em menos de `70 ms` usando um binário C11 de isolamento de usuário (`wally-step-helper`), ou dentro de containers Podman/Docker quando o step define `image`. A mesma release OTP sobe tanto em servidor único (`WALLY_ROLE=all`) quanto separada em `controller` e workers stateless `runner` via HTTP Pull, trazendo servidor **Model Context Protocol (MCP)** nativo de 14 tools (`stdio` e Streamable HTTP) e acoplamento opcional pós-quântico com o [Salus IAM Auth](https://github.com/eriktonon/salus-iam-auth).
+Steps locais iniciam em menos de `70 ms` usando um binário C11 de isolamento de usuário (`wally-step-helper`), ou dentro de containers Podman/Docker quando o step define `image`. A mesma release OTP sobe tanto em servidor único (`WALLY_ROLE=all`) quanto separada em `controller` e workers stateless `runner` via WebSocket ou HTTP Pull, trazendo workspaces multi-tenant, `strategy.matrix` e DAGs dinâmicos, OIDC Workload Identity + Cosign/SLSA L3, servidor **Model Context Protocol (MCP)** nativo de 15 tools (`stdio` e Streamable HTTP/SSE) e acoplamento opcional pós-quântico com o [Salus IAM Auth](https://github.com/eriktonon/salus-iam-auth).
 
 | Orquestrador | Banco / Broker Externo | Partida Fria de Step Local | Servidor MCP Nativo | SDK de Plugins UI Isolado | Quando Outra Ferramenta Atende Melhor |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Wally West (`v0.9.0`)** | Nenhum (`ETS` + `DETS`, `0` SQL) | `< 70 ms` (queda de UID em `C11`) | 14 tools (`read_only` / `author_only` / `full`) | Pacotes `.tgz` em iframe + proxy STS Ed25519 (desligado no Dia 0) | Clusters multi-controller ativo-ativo sobre banco SQL |
+| **Wally West (`v1.2.0`)** | Zero-SQL `ETS` + `DETS` *(padrão)* ou PostgreSQL 16 HA | `< 70 ms` (queda de UID em `C11`) | 15 tools + SSE (`read_only` / `author_only` / `full`) | Pacotes OCI/Ed25519 `.tgz` em iframe + STS proxy (desligado no Dia 0) | Executores bare-metal Windows ou macOS nativos (runners apenas Linux/POSIX) |
 | **Jenkins** | Arquivos XML (`JVM`) | Segundos (overhead de agente JVM) | Plugins externos da comunidade | Plugins clássicos na JVM/Groovy | Shared libraries legadas em Groovy e ecossistema antigo |
 | **Drone / Woodpecker CI** | SQLite / PostgreSQL | Subida de container por step | Não embutido | Extensões externas | Esteiras 100% containerizadas em que todo step exige Docker |
 
@@ -109,19 +109,25 @@ Cerca de `18,3 s` da diferença vêm de eliminar subida de container efêmero e 
 
 Steps locais `exec` trocam para o usuário sem privilégios `wally-step` (`uid 1001` com `PR_SET_NO_NEW_PRIVS=1`), mas ainda compartilham o kernel e a rede do runner. Use `exec` para repositórios internos confiáveis e exija `"image": "..."` (modo `oci` com `--network=none` e `--cap-drop=ALL`) ao executar código não confiável.
 
-Operar sem PostgreSQL mantém o uso ocioso em `55-110 MiB` de RAM e reduz o backup a um único `.tgz` atômico (`./bin/wally backup`). Em contrapartida, o controlador baseado em `DETS` roda como escritor único (`replicas: 1`; alta disponibilidade ativa-ativa fica para `v1.0+`), enquanto a vazão de builds escala horizontalmente adicionando workers stateless `WALLY_ROLE=runner`.
+Por padrão (`WALLY_STORAGE_DRIVER=dets`), operar sem PostgreSQL mantém o consumo ocioso em `55-110 MiB` de RAM e resume o backup a um único arquivo `.tgz` atômico (`./bin/wally backup`), com a restrição de rodar apenas uma réplica do controlador (`replicas: 1`). Quando a instalação ultrapassa `50%` do teto de `2 GiB` do `DETS` ou exige failover ativo-ativo entre zonas, definir `WALLY_STORAGE_DRIVER=postgres` comuta o mesmo binário para Cluster HA Stateless sobre PostgreSQL 16 particionado e PgBouncer (`:6432`, `prepare: :unnamed`). O histórico migra em um comando (`./bin/wally storage migrate`) sem decifrar os envelopes `AES-256-GCM` do cofre. Os runners operam sem chaves S3: enviam artefatos e caches L2 `.tar.gz` direto ao S3/MinIO via URLs SigV4 pré-assinadas de 5 minutos e escalam de `0` a `100` pods de uso único (`WALLY_RUNNER_ONCE=true`) via KEDA `ScaledJob` em [`k8s/cluster-ha/`](k8s/cluster-ha/) ou [`docker-compose.cluster.yml`](docker-compose.cluster.yml).
 
 Logs inline atendem instalações pequenas sem configuração adicional. Acima de `500` runs ou `256 MiB`, ative `WALLY_TIERED_STORAGE_ENABLED=true` para mover logs finalizados para arquivos `.log.gz` (`~500 B` por job no `DETS`, ou `~250 MB` em `500.000` jobs retidos, bem abaixo do limite de `2 GB` do Erlang `DETS`).
 
-## Topologias de Execução (`WALLY_ROLE`)
+## Topologias de Execução (`WALLY_ROLE`) e Modos Operacionais
 
-A mesma imagem ajusta a árvore de supervisão OTP no boot conforme `WALLY_ROLE`. Todo grafo `.wally.json` passa pelo algoritmo de Kahn na entrada (limite de `64` steps e profundidade `16`).
+A mesma imagem ajusta a árvore de supervisão OTP no boot conforme `WALLY_ROLE` e `WALLY_STORAGE_DRIVER`. Todo grafo `.wally.json` passa pelo algoritmo de Kahn na entrada (limite de `64` steps e profundidade `16`).
 
-| `WALLY_ROLE` | Processos Supervisionados | Porta HTTP | Estado em Disco (`DETS` `0600`) | Uso Típico |
+| Modo Operacional | Armazenamento e Control Plane | Plano de Dados e Execução | Stack de Implantação |
+| :--- | :--- | :--- | :--- |
+| **1. Single-Node Zero-SQL** | `WALLY_STORAGE_DRIVER=dets` (`WALLY_ROLE=all`, `replicas: 1`) | `ETS` local + `DETS` `0600` + slots embutidos `< 70 ms` | [`docker-compose.yml`](docker-compose.yml) / [`deploy/systemd/`](deploy/systemd/) |
+| **2. Single-Node + Salus IAM PQC** | `WALLY_STORAGE_DRIVER=dets` (`WALLY_ROLE=controller`) + Salus `ML-DSA-65` | Frota stateless `WALLY_ROLE=runner` (`runs_on`) | [`k8s/00..05-*.yaml`](k8s/) (`StatefulSet` `replicas: 1`) |
+| **3. Cluster HA Stateless** | `WALLY_STORAGE_DRIVER=postgres` (`replicas: 2..N`) + PostgreSQL 16 + PgBouncer + `LISTEN/NOTIFY` | S3 SigV4 pré-assinado de 5 min (artefatos + cache L1/L2 `.tar.gz`) + KEDA `WALLY_RUNNER_ONCE=true` (`0..100`) | [`docker-compose.cluster.yml`](docker-compose.cluster.yml) / [`k8s/cluster-ha/`](k8s/cluster-ha/) |
+
+| `WALLY_ROLE` | Processos Supervisionados | Porta HTTP | Persistência | Uso Típico |
 | :--- | :--- | :--- | :--- | :--- |
-| `all` *(padrão)* | 16 processos de domínio + `Bandit` | `:8390` | `wally-west` / `wally-integrations` / `wally-runners` | Servidor único com API, console opcional, cofre, poller GitOps e execução local. |
-| `controller` | 13 processos + `Bandit` | `:8390` | `wally-west` / `wally-integrations` / `wally-runners` | Plano de controle (`scheduler_slots: 0`) que delega 100% dos jobs para workers remotos. |
-| `runner` | 5 processos (`start_http: false`) | Nenhuma | Stateless (sem `WALLY_MASTER_KEY` no nó) | Worker outbound que busca jobs `runs_on` via HTTPS Pull-Lease (`wally_rnr_*`). |
+| `all` *(padrão)* | 16 processos de domínio + `Bandit` | `:8390` | `DETS` `0600` ou PostgreSQL 16 | Servidor único com API, console opcional, cofre, poller GitOps e execução local. |
+| `controller` | 13+ processos + `Bandit` | `:8390` | `DETS` `0600` (`replicas: 1`) ou PostgreSQL 16 (`replicas: 2..N`) | Plano de controle (`scheduler_slots: 0`) que delega 100% dos jobs para workers remotos. |
+| `runner` | 5 processos (`start_http: false`) | Nenhuma | Stateless (zero chaves de banco, cofre ou S3 no nó) | Worker outbound (`--once` ou contínuo) que busca jobs `runs_on` via HTTPS Pull-Lease. |
 
 ![Frota de Runners dedicados e slots em tempo real](docs/img/frota-runners-dedicados-e-fila.png)
 
@@ -200,10 +206,10 @@ Autenticação e extensões ficam desacopladas para não complicar o uso básico
 
 | Recurso | Como Funciona | Console / CLI | Guia |
 | :--- | :--- | :--- | :--- |
-| **IAM Plugável** | Roda direto com `WALLY_ADMIN_TOKEN` ou `OIDC / JWKS` padrão (Keycloak / Entra ID / Okta). O acoplamento opcional com o [Salus IAM Auth](https://github.com/eriktonon/salus-iam-auth) (`v1.2.1+`) adiciona sessão Phantom, tokens S2S pós-quânticos (`Ed25519+ML-DSA-65` / RFC 10073) e segregação `forbid_trigger_author`. | `#/integracoes` / `wally status` | [07. Acoplamento Salus IAM PQC](docs/04-integracoes-e-cofre/07-acoplamento-salus-iam-pqc.md) |
-| **Modelos e Step Actions** | 6 modelos offline `.wally.json` (`EKS` / `AKS` / `Node` / `Rust` / `Go` / `SecOps`) e 6 Step Actions tipadas (`uses: nome@1`) que injetam parâmetros apenas via `WALLY_INPUT_*`, sem interpolar strings no shell. | `#/pipelines/new` / `wally marketplace` | [13. Marketplace e Step Actions](docs/03-guia-de-steps-e-dag/13-marketplace-e-step-actions.md) |
-| **SDK de Plugins (`v1`)** | Vem **100% desabilitado no Dia 0** (`pin_to_menu: false` não polui o menu lateral). Traz 3 pacotes `.tgz` sem daemon externo (`artifact-inspector` para SARIF/SBOM/planos Terraform, `dora-delivery` e `finops-estimator`) isolados em `iframe sandbox="allow-scripts"`, além de proxy `/api/v1/x/<id>/*` com STS Ed25519 de 60 s e OBO para backends externos (`examples/plugins/cost-explorer/`). | `#/plugins` / `wally plugin-packages` | [09. SDK de Plugins em Camadas](docs/04-integracoes-e-cofre/09-sdk-plugins-acoplamento-codigo.md) |
-| **Servidor MCP (14 Tools)** | Endpoint Streamable HTTP (`POST /api/v1/mcp`) e `stdio` (`wally mcp`) para Claude Code, Cursor, VS Code ou Antigravity. Controlado por `WALLY_MCP_MODE` (`read_only` / `author_only` / `full`) sem expor valores do cofre. | `#/mcp` / `wally mcp` | [08. Servidor MCP para LLMs](docs/04-integracoes-e-cofre/08-servidor-mcp-controle-llms.md) |
+| **IAM Plugável** | Roda direto com `WALLY_ADMIN_TOKEN` ou `OIDC / JWKS` padrão (Keycloak / Entra ID / Okta). O acoplamento opcional com o [Salus IAM Auth](https://github.com/eriktonon/salus-iam-auth) (`v1.3.0+`) adiciona sessão Phantom, tokens S2S pós-quânticos (`Ed25519+ML-DSA-65` / RFC 10073), RBAC Zanzibar por workspace e segregação `forbid_trigger_author`. | `#/integracoes` / `wally status` | [07. Acoplamento Salus IAM PQC](docs/04-integracoes-e-cofre/07-acoplamento-salus-iam-pqc.md) |
+| **Modelos, Matrix e Step Actions** | 6 modelos offline `.wally.json` (+ federação read-only de catálogos), `strategy.matrix`, DAGs dinâmicos `.wally.child.json`, workflows reusáveis pinados por SHA e 7 Step Actions tipadas (`uses: nome@1`, incluindo `cosign-attest@1`). | `#/pipelines/new` / `wally marketplace` | [13. Marketplace e Step Actions](docs/03-guia-de-steps-e-dag/13-marketplace-e-step-actions.md) |
+| **SDK de Plugins (`v1.0`)** | Vem **100% desabilitado no Dia 0** (`pin_to_menu: false` não polui o menu lateral). Suporta pulls `oci://` pinados por `@sha256:` com assinatura Ed25519 pré-extração, KV `plugin:storage` com cota/CAS, 3 pacotes `.tgz` sem daemon externo (`artifact-inspector`, `dora-delivery`, `finops-estimator`) em `iframe sandbox="allow-scripts"` e proxy `/api/v1/x/<id>/*` STS Ed25519 + OBO (`examples/plugins/cost-explorer/`). | `#/plugins` / `wally plugin-packages` | [09. SDK de Plugins em Camadas](docs/04-integracoes-e-cofre/09-sdk-plugins-acoplamento-codigo.md) |
+| **Servidor MCP (15 Tools)** | Endpoint Streamable HTTP/SSE (`POST` e `GET /api/v1/mcp`) e `stdio` (`wally mcp`) para Claude Code, Cursor, VS Code ou Antigravity, incluindo simulação pré-voo `wally_simulate_dag`. Controlado por `WALLY_MCP_MODE` (`read_only` / `author_only` / `full`) sem expor valores do cofre. | `#/mcp` / `wally mcp` | [08. Servidor MCP para LLMs](docs/04-integracoes-e-cofre/08-servidor-mcp-controle-llms.md) |
 
 ![Plugin Cost Explorer do SDK v1 executando em iframe isolado](docs/img/plugins-sdk-cost-explorer.png)
 
@@ -211,27 +217,30 @@ Autenticação e extensões ficam desacopladas para não complicar o uso básico
 
 ## Operação em Produção e Variáveis Principais
 
-O repositório inclui manifestos Kubernetes sob `PodSecurity: restricted` ([`k8s/`](k8s/)), serviço `systemd` endurecido ([`deploy/systemd/wally-west.service`](deploy/systemd/wally-west.service)) e regras de alerta Prometheus ([`deploy/prometheus-alerts.yml`](deploy/prometheus-alerts.yml)). A lista completa de variáveis está em [`.env.example`](.env.example) e em [Docker Compose e Variáveis](docs/02-operacao-e-deploy/instalacao-docker-compose-e-variaveis.md).
+O repositório inclui manifestos Kubernetes sob `PodSecurity: restricted` ([`k8s/`](k8s/) para single-node `dets` e [`k8s/cluster-ha/`](k8s/cluster-ha/) para Cluster HA ativo-ativo PostgreSQL + KEDA), stack Compose Cluster HA ([`docker-compose.cluster.yml`](docker-compose.cluster.yml)), serviço `systemd` endurecido ([`deploy/systemd/wally-west.service`](deploy/systemd/wally-west.service)) e regras de alerta Prometheus ([`deploy/prometheus-alerts.yml`](deploy/prometheus-alerts.yml)). A lista completa de variáveis está em [`.env.example`](.env.example), em [Docker Compose e Variáveis](docs/02-operacao-e-deploy/instalacao-docker-compose-e-variaveis.md) e em [Modo Cluster HA Stateless e Migração Postgres](docs/02-operacao-e-deploy/modo-cluster-ha-postgres-s3-e-migracao.md).
 
 | Variável | Padrão | Finalidade |
 | :--- | :--- | :--- |
 | `WALLY_MASTER_KEY` | Obrigatória em `prod` | Segredo hex (`>= 16` B; `openssl rand -hex 32`) do cofre `AES-256-GCM` (`WALLY_MASTER_KEY_PREVIOUS` permite rotação via `/api/v1/system/vault/rekey`). |
 | `WALLY_ADMIN_TOKEN` | Vazio | Token Bearer local (`Authorization: Bearer ...`). Se vazio sem IAM obrigatório, restringe escrita a IPs loopback/RFC1918. |
 | `WALLY_ROLE` | `all` | Papel do nó: `all` / `controller` / `runner`. |
+| `WALLY_STORAGE_DRIVER` | `dets` | Persistência do plano de controle: `dets` (Zero-SQL single-controller) ou `postgres` (Cluster HA stateless ativo-ativo). |
+| `WALLY_DATABASE_URL` / `WALLY_DATABASE_DIRECT_URL` | Vazio | URL transacional via PgBouncer `:6432` (`WALLY_DATABASE_PREPARE=unnamed`) e URL direta de sessão PostgreSQL 16 `:5432` para `LISTEN/NOTIFY` (`< 20 ms`). |
 | `WALLY_CONTROLLER_URL` / `WALLY_RUNNER_BOOTSTRAP_TOKEN` | Vazio | URL do controlador e token de bootstrap usados por workers `WALLY_ROLE=runner` no auto-registro (`POST /api/v1/runners/enroll`). |
+| `WALLY_RUNNER_ONCE` | `false` | Executa worker efêmero de 1 job que envia artefatos via S3 pré-assinado, desregistra-se e sai com código `0` (para KEDA `ScaledJob`). |
 | `WALLY_OCI_RUNTIME` / `WALLY_EGRESS_ALLOWLIST` | `auto` / Vazio | Runtime de container (`podman` ou `docker`) e lista `host:443` liberada quando um step usa `network: "egress"`. |
 | `WALLY_SERVE_UI` / `WALLY_MCP_MODE` | `true` / `full` | Liga/desliga a console web embutida e limita operações MCP (`read_only` / `author_only` / `full`). |
 | `WALLY_SCM_POLL_SECONDS` | `25` | Intervalo de polling outbound `ETag` para GitHub/GitLab (`0` desativa). |
 | `WALLY_TIERED_STORAGE_ENABLED` | `false` | Comprime logs finalizados em `.log.gz` e arquiva runs antigas em `.jsonl.gz`. |
 
-## Documentação (`30` Guias Bilíngues) e Validação Local
+## Documentação (`34` Guias Bilíngues) e Validação Local
 
-Com a interface ativa, `#/docs` abre os 30 guias offline (`?lang=en` para inglês). Eles também podem ser lidos direto no repositório:
+Com a interface ativa, `#/docs` abre os 34 guias offline (`?lang=en` para inglês). Eles também podem ser lidos direto no repositório:
 
 | Trilha | Guias (`docs/`) |
 | :--- | :--- |
 | **1. Arquitetura** | [Introdução e Arquitetura](docs/01-visao-geral/introducao-e-arquitetura.md) · [Supervisão OTP e Kubernetes (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md) |
-| **2. Operação** | [Docker Compose e Variáveis](docs/02-operacao-e-deploy/instalacao-docker-compose-e-variaveis.md) · [Topologias e Kubernetes](docs/02-operacao-e-deploy/topologias-oneall-sem-salus-runners-e-kubernetes.md) · [Runners Remotos e `runs_on`](docs/04-operacao-e-producao/frota-runners-remotos-e-runs-on.md) · [Armazenamento em Camadas](docs/02-operacao-e-deploy/armazenamento-em-camadas-historico-e-escala.md) · [Backup e Upgrade](docs/02-operacao-e-deploy/backup-restore-upgrade-e-rotacao.md) · [Roadmap e Limites](docs/02-operacao-e-deploy/roadmap-limites-e-features.md) |
+| **2. Operação** | [Docker Compose e Variáveis](docs/02-operacao-e-deploy/instalacao-docker-compose-e-variaveis.md) · [Topologias e Kubernetes](docs/02-operacao-e-deploy/topologias-oneall-sem-salus-runners-e-kubernetes.md) · [Runners Remotos e `runs_on`](docs/04-operacao-e-producao/frota-runners-remotos-e-runs-on.md) · [Armazenamento em Camadas](docs/02-operacao-e-deploy/armazenamento-em-camadas-historico-e-escala.md) · [Backup e Upgrade](docs/02-operacao-e-deploy/backup-restore-upgrade-e-rotacao.md) · [Cluster HA, Postgres e S3](docs/02-operacao-e-deploy/modo-cluster-ha-postgres-s3-e-migracao.md) · [Roadmap e Limites](docs/02-operacao-e-deploy/roadmap-limites-e-features.md) |
 | **3. Steps e DAG (`01..13`)** | [Steps Shell e OCI](docs/03-guia-de-steps-e-dag/01-criando-pipeline-e-step-shell.md) · [Checkout SCM](docs/03-guia-de-steps-e-dag/02-step-checkout-scm.md) · [Condições `if`](docs/03-guia-de-steps-e-dag/03-dependencias-condicoes-if-e-continue.md) · [Aprovação Manual](docs/03-guia-de-steps-e-dag/04-gate-aprovacao-manual.md) · [Artefatos](docs/03-guia-de-steps-e-dag/05-artefatos-entre-steps.md) · [Timeouts e Logs](docs/03-guia-de-steps-e-dag/06-timeout-cancelamento-retry-e-logs.md) · [GitOps `.wally.json`](docs/03-guia-de-steps-e-dag/07-pipeline-as-code-catalogo-webhook.md) · [Marketplace e Step Actions](docs/03-guia-de-steps-e-dag/13-marketplace-e-step-actions.md) |
 | **4. Integrações e Cofre (`01..09`)** | [Cofre AES-256-GCM](docs/04-integracoes-e-cofre/01-visao-geral-cofre-aes-256-gcm.md) · [GitLab](docs/04-integracoes-e-cofre/02-conector-gitlab.md) · [GitHub](docs/04-integracoes-e-cofre/03-conector-github.md) · [Segredos de Step](docs/04-integracoes-e-cofre/06-segredos-de-step.md) · [Acoplamento Salus IAM PQC](docs/04-integracoes-e-cofre/07-acoplamento-salus-iam-pqc.md) · [Servidor MCP](docs/04-integracoes-e-cofre/08-servidor-mcp-controle-llms.md) · [SDK de Plugins](docs/04-integracoes-e-cofre/09-sdk-plugins-acoplamento-codigo.md) |
 | **5. API e Segurança** | [Contrato HTTP `/api/v1` e Telemetria](docs/05-referencia-api-e-seguranca/contrato-http-api-v1-e-telemetria.md) · [SECURITY.md](SECURITY.md) · [CHANGELOG.md](CHANGELOG.md) |

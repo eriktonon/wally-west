@@ -227,6 +227,110 @@ defmodule WallyWest.Mcp do
   end
 
   @doc """
+  Converte eventos internos do barramento (`"run_updated"` e `"job_updated"`) em notificações
+  JSON-RPC 2.0 MCP prontas para streaming SSE em `GET /api/v1/mcp` (`Accept: text/event-stream`).
+  Retorna um mapa JSON-RPC 2.0 sem `"id"` ou `nil` para eventos que não geram notificação MCP.
+  """
+  def sse_notification_for_event("run_updated", payload) when is_map(payload) do
+    if flex_get(payload, :rule) == true do
+      nil
+    else
+      run_id =
+        flex_get(payload, :id) || flex_get(payload, :trigger_id) || flex_get(payload, :run_id)
+
+      if is_binary(run_id) and run_id != "" do
+        %{
+          "jsonrpc" => "2.0",
+          "method" => "notifications/wally/run_status",
+          "params" => %{
+            "event" => "run_updated",
+            "run_id" => run_id,
+            "pipeline_id" => flex_get(payload, :pipeline_id),
+            "pipeline_name" => flex_get(payload, :pipeline_name),
+            "workspace_id" => flex_get(payload, :workspace_id) || "default",
+            "status" => flex_get(payload, :status),
+            "kind" => flex_get(payload, :kind),
+            "revision" => flex_get(payload, :revision),
+            "duration_ms" => flex_get(payload, :duration_ms)
+          }
+        }
+      else
+        nil
+      end
+    end
+  end
+
+  def sse_notification_for_event("job_updated", payload) when is_map(payload) do
+    status = flex_get(payload, :status)
+    job_id = flex_get(payload, :id) || flex_get(payload, :job_id)
+    run_id = flex_get(payload, :trigger_id) || flex_get(payload, :run_id)
+    pipeline_id = flex_get(payload, :pipeline_id)
+    step_key = flex_get(payload, :step_key)
+    step_name = flex_get(payload, :step_name) || flex_get(payload, :name) || step_key
+    workspace_id = flex_get(payload, :workspace_id) || "default"
+
+    cond do
+      not is_binary(job_id) or job_id == "" ->
+        nil
+
+      status == "waiting_approval" ->
+        %{
+          "jsonrpc" => "2.0",
+          "method" => "notifications/wally/gate_waiting",
+          "params" => %{
+            "event" => "job_updated",
+            "job_id" => job_id,
+            "run_id" => run_id,
+            "pipeline_id" => pipeline_id,
+            "workspace_id" => workspace_id,
+            "step_key" => step_key,
+            "step_name" => step_name,
+            "environment" => flex_get(payload, :environment),
+            "status" => "waiting_approval",
+            "approval" => WallyWest.Contract.to_json(flex_get(payload, :approval))
+          }
+        }
+
+      status in ["failed", "succeeded", "cancelled"] ->
+        %{
+          "jsonrpc" => "2.0",
+          "method" => "notifications/wally/run_status",
+          "params" => %{
+            "event" => "job_updated",
+            "job_id" => job_id,
+            "run_id" => run_id,
+            "pipeline_id" => pipeline_id,
+            "workspace_id" => workspace_id,
+            "step_key" => step_key,
+            "step_name" => step_name,
+            "status" => status,
+            "exit_code" => flex_get(payload, :exit_code),
+            "error" => flex_get(payload, :error)
+          }
+        }
+
+      true ->
+        nil
+    end
+  end
+
+  def sse_notification_for_event(_event_type, _payload), do: nil
+
+  @doc """
+  Serializa um envelope JSON-RPC 2.0 MCP no formato Server-Sent Events (`event: message`).
+  """
+  def encode_sse_frame(rpc_envelope) when is_map(rpc_envelope) do
+    "event: message\ndata: " <> Jason.encode!(rpc_envelope) <> "\n\n"
+  end
+
+  defp flex_get(map, atom_key) when is_map(map) and is_atom(atom_key) do
+    case Map.fetch(map, atom_key) do
+      {:ok, val} -> val
+      :error -> Map.get(map, Atom.to_string(atom_key))
+    end
+  end
+
+  @doc """
   Processa um payload JSON-RPC 2.0 unitário ou batch (`%{"_json" => [...]}` ou lista)
   sob o contexto autenticado `ctx`.
   Retorna `{:reply, payload}` (HTTP 200) ou `:notification` (HTTP 202 sem corpo).
@@ -811,6 +915,49 @@ defmodule WallyWest.Mcp do
             "additionalProperties" => false
           }
         }
+      },
+      # 15
+      %{
+        min_mode: "read_only",
+        tool: %{
+          "name" => "wally_simulate_dag",
+          "description" =>
+            "Simula em modo dry-run (100% read-only, zero efeitos colaterais) a compilação da DAG, expansão strategy.matrix, ondas topológicas, caminho crítico P50/P95 por telemetria histórica, alertas de runs_on sem runner online e estimativa de custo FinOps.",
+          "annotations" => %{"readOnlyHint" => true, "idempotentHint" => true},
+          "inputSchema" => %{
+            "type" => "object",
+            "properties" => %{
+              "content" => %{
+                "type" => "string",
+                "description" =>
+                  "Texto JSON/JSONC de .wally.json a simular sem salvar nem disparar."
+              },
+              "pipeline" => %{
+                "type" => ["object", "string"],
+                "description" =>
+                  "Alias opcional aceitando objeto ou string JSON/JSONC de pipeline."
+              },
+              "pipeline_id" => %{
+                "type" => "string",
+                "description" => "ID ou nome de pipeline existente visível na ACL para simular."
+              },
+              "runner_cost_per_minute_usd" => %{
+                "type" => "number",
+                "minimum" => 0,
+                "default" => 0.008,
+                "description" =>
+                  "Tarifa estimada em USD por minuto de computação de runner (padrão 0.008)."
+              },
+              "workspace_id" => %{
+                "type" => "string",
+                "default" => "default",
+                "description" =>
+                  "Workspace alvo opcional para escopo da simulação (padrão default)."
+              }
+            },
+            "additionalProperties" => false
+          }
+        }
       }
     ]
   end
@@ -1259,6 +1406,43 @@ defmodule WallyWest.Mcp do
     end
   end
 
+  defp call_tool("wally_simulate_dag", args, ctx) do
+    case parse_cost_per_minute(Map.get(args, "runner_cost_per_minute_usd")) do
+      {:error, :invalid_cost_rate} ->
+        {:rpc_error, -32_602, "Invalid runner_cost_per_minute_usd (expected non-negative number)"}
+
+      {:ok, rate_usd} ->
+        explicit_ws? =
+          Map.has_key?(args, "workspace_id") and
+            not is_nil(blank_to_nil(string_arg(args, "workspace_id")))
+
+        requested_ws = blank_to_nil(string_arg(args, "workspace_id")) || "default"
+
+        case resolve_simulation_pipeline(args, ctx, requested_ws, explicit_ws?) do
+          {:rpc_error, _, _} = rpc_err ->
+            rpc_err
+
+          {:domain_error, status, reason} ->
+            {:ok, tool_domain_error(status, reason)}
+
+          {:ok, parsed_pipeline, resolved_pipeline_id, eff_ws} ->
+            case simulate_pipeline_dag(
+                   parsed_pipeline,
+                   resolved_pipeline_id,
+                   eff_ws,
+                   rate_usd,
+                   ctx
+                 ) do
+              {:ok, report} ->
+                {:ok, tool_ok(report)}
+
+              {:error, reason} ->
+                {:ok, tool_domain_error(422, reason)}
+            end
+        end
+    end
+  end
+
   defp call_tool(unknown, _args, _ctx) do
     {:rpc_error, -32_602, "Unknown tool: #{unknown}"}
   end
@@ -1270,6 +1454,437 @@ defmodule WallyWest.Mcp do
   end
 
   defp clamp_int(_, default, _min_v, _max_v), do: default
+
+  defp parse_cost_per_minute(nil), do: {:ok, 0.008}
+
+  defp parse_cost_per_minute(n) when is_number(n) and n >= 0 and n <= 1_000 do
+    {:ok, n * 1.0}
+  end
+
+  defp parse_cost_per_minute(_), do: {:error, :invalid_cost_rate}
+
+  defp resolve_simulation_pipeline(args, ctx, requested_ws, explicit_ws?) do
+    pipe_ref = blank_to_nil(string_arg(args, "pipeline_id"))
+    has_content? = Map.has_key?(args, "content") and not is_nil(Map.get(args, "content"))
+    has_pipeline? = Map.has_key?(args, "pipeline") and not is_nil(Map.get(args, "pipeline"))
+
+    cond do
+      is_binary(pipe_ref) ->
+        if can_read_sim_ctx?(ctx) do
+          visible = WallyWest.Acl.visible_pipelines(ctx)
+
+          found =
+            Enum.find(visible, fn p ->
+              p_ws =
+                to_string(Map.get(p, :workspace_id) || Map.get(p, "workspace_id") || "default")
+
+              ws_ok? = if explicit_ws?, do: p_ws == requested_ws, else: true
+              ws_ok? and (p.id == pipe_ref or p.name == pipe_ref)
+            end)
+
+          case found do
+            nil ->
+              {:domain_error, 404, :not_found}
+
+            pipe ->
+              eff_ws =
+                to_string(
+                  Map.get(pipe, :workspace_id) || Map.get(pipe, "workspace_id") || requested_ws
+                )
+
+              {:ok, pipe, pipe.id, eff_ws}
+          end
+        else
+          {:domain_error, 403, :forbidden}
+        end
+
+      has_content? or has_pipeline? ->
+        raw = if has_content?, do: Map.get(args, "content"), else: Map.get(args, "pipeline")
+
+        with {:ok, raw_map} <- decode_pipeline_arg(raw),
+             {:ok, parsed} <- WallyWest.Contract.parse_pipeline(raw_map) do
+          {:ok, parsed, nil, requested_ws}
+        else
+          {:error, reason} -> {:domain_error, 422, reason}
+        end
+
+      true ->
+        {:rpc_error, -32_602, "Missing required argument: content (or pipeline) or pipeline_id"}
+    end
+  end
+
+  defp can_read_sim_ctx?(ctx) when is_map(ctx) do
+    if Map.has_key?(ctx, :method) or Map.has_key?(ctx, "method") do
+      WallyWest.Router.can_read?(ctx)
+    else
+      true
+    end
+  end
+
+  defp can_read_sim_ctx?(_), do: true
+
+  defp simulate_pipeline_dag(parsed, pipeline_id, eff_ws, rate_usd, ctx) do
+    declared_steps = Map.get(parsed, :steps) || []
+    pipeline_runs_on = Map.get(parsed, :runs_on) || []
+
+    with {:ok, expanded_steps} <-
+           WallyWest.Templates.expand_steps(declared_steps, skip_remote_fetch: true),
+         :ok <- WallyWest.Dag.validate(expanded_steps) do
+      telemetry_index = build_historical_duration_index(ctx)
+
+      step_meta_map =
+        Map.new(expanded_steps, fn step ->
+          eff_runs_on =
+            case Map.get(step, :runs_on) do
+              list when is_list(list) and list != [] -> list
+              _ -> pipeline_runs_on
+            end
+
+          gate? = step_is_manual_gate?(step)
+          unmatched? = if gate?, do: false, else: not safe_active_runner_matches?(eff_runs_on)
+
+          {p50_ms, p95_ms, samples, source} =
+            estimate_step_durations(step, pipeline_id, gate?, telemetry_index)
+
+          {step.key,
+           %{
+             step: step,
+             key: step.key,
+             name: Map.get(step, :name) || step.key,
+             needs: Map.get(step, :needs) || [],
+             runs_on: eff_runs_on,
+             unmatched_runs_on: unmatched?,
+             is_approval_gate: gate?,
+             matrix_group: Map.get(step, :matrix_group),
+             matrix_max_parallel: Map.get(step, :matrix_max_parallel),
+             matrix_total: Map.get(step, :matrix_total),
+             p50_ms: p50_ms,
+             p95_ms: p95_ms,
+             samples: samples,
+             source: source
+           }}
+        end)
+
+      {:ok, topo_order} = WallyWest.Dag.kahn(expanded_steps)
+      wave_numbers = compute_wave_numbers(topo_order, step_meta_map)
+
+      max_wave =
+        case Map.values(wave_numbers) do
+          [] -> 0
+          vals -> Enum.max(vals)
+        end
+
+      ordered_keys = Enum.map(expanded_steps, & &1.key)
+
+      waves =
+        if max_wave == 0 do
+          []
+        else
+          for w <- 1..max_wave do
+            wave_steps =
+              ordered_keys
+              |> Enum.filter(&(Map.get(wave_numbers, &1) == w))
+              |> Enum.map(fn k ->
+                m = Map.fetch!(step_meta_map, k)
+
+                %{
+                  "key" => m.key,
+                  "name" => m.name,
+                  "needs" => m.needs,
+                  "runs_on" => m.runs_on,
+                  "unmatched_runs_on" => m.unmatched_runs_on,
+                  "is_approval_gate" => m.is_approval_gate,
+                  "matrix_group" => m.matrix_group,
+                  "estimated_p50_ms" => m.p50_ms,
+                  "estimated_p95_ms" => m.p95_ms,
+                  "telemetry_samples" => m.samples,
+                  "telemetry_source" => m.source
+                }
+              end)
+
+            %{"wave" => w, "steps" => wave_steps}
+          end
+        end
+
+      matrix_groups = summarize_matrix_groups(expanded_steps)
+
+      {crit_p50_ms, crit_p95_ms, crit_steps} =
+        compute_critical_path(topo_order, step_meta_map)
+
+      unmatched_runs_on =
+        ordered_keys
+        |> Enum.map(&Map.fetch!(step_meta_map, &1))
+        |> Enum.filter(& &1.unmatched_runs_on)
+        |> Enum.map(fn m -> %{"step_key" => m.key, "runs_on" => m.runs_on} end)
+
+      total_compute_p50_ms =
+        ordered_keys
+        |> Enum.map(&Map.fetch!(step_meta_map, &1))
+        |> Enum.reject(& &1.is_approval_gate)
+        |> Enum.reduce(0, fn m, acc -> acc + m.p50_ms end)
+
+      total_compute_p95_ms =
+        ordered_keys
+        |> Enum.map(&Map.fetch!(step_meta_map, &1))
+        |> Enum.reject(& &1.is_approval_gate)
+        |> Enum.reduce(0, fn m, acc -> acc + m.p95_ms end)
+
+      est_minutes = Float.round(total_compute_p50_ms / 60_000.0, 4)
+      est_cost = Float.round(total_compute_p50_ms / 60_000.0 * rate_usd, 6)
+      est_minutes_p95 = Float.round(total_compute_p95_ms / 60_000.0, 4)
+      est_cost_p95 = Float.round(total_compute_p95_ms / 60_000.0 * rate_usd, 6)
+
+      {:ok,
+       %{
+         "ok" => true,
+         "dry_run" => true,
+         "workspace_id" => eff_ws,
+         "pipeline_id" => pipeline_id,
+         "pipeline_name" => Map.get(parsed, :name),
+         "declared_steps_count" => length(declared_steps),
+         "expanded_steps_count" => length(expanded_steps),
+         "waves_count" => length(waves),
+         "waves" => waves,
+         "matrix_groups" => matrix_groups,
+         "critical_path_p50_ms" => crit_p50_ms,
+         "critical_path_p95_ms" => crit_p95_ms,
+         "critical_path_steps" => crit_steps,
+         "unmatched_runs_on" => unmatched_runs_on,
+         "runner_cost_per_minute_usd" => rate_usd,
+         "estimated_compute_minutes" => est_minutes,
+         "estimated_cost_usd" => est_cost,
+         "estimated_compute_minutes_p95" => est_minutes_p95,
+         "estimated_cost_p95_usd" => est_cost_p95
+       }}
+    end
+  end
+
+  defp step_is_manual_gate?(step) do
+    case Map.get(step, :approval) do
+      nil -> false
+      false -> false
+      _ -> true
+    end
+  end
+
+  defp safe_active_runner_matches?(runs_on) do
+    if Process.whereis(WallyWest.Runners) do
+      WallyWest.Runners.any_active_runner_matches?(runs_on)
+    else
+      runs_on == []
+    end
+  rescue
+    _ -> runs_on == []
+  end
+
+  defp build_historical_duration_index(ctx) do
+    if Process.whereis(WallyWest.Queue) || WallyWest.Storage.postgres?() do
+      visible_ids =
+        WallyWest.Acl.visible_pipelines(ctx)
+        |> MapSet.new(& &1.id)
+
+      jobs = WallyWest.Queue.list_jobs()
+
+      Enum.reduce(jobs, %{by_pipe_step: %{}, by_step: %{}}, fn job, acc ->
+        status = Map.get(job, :status)
+        superseded? = Map.get(job, :superseded, false) == true
+        pipe_id = Map.get(job, :pipeline_id)
+        step_key = Map.get(job, :step_key)
+        dur = completed_job_duration_ms(job)
+
+        if status in ["succeeded", "failed"] and not superseded? and
+             is_binary(pipe_id) and MapSet.member?(visible_ids, pipe_id) and
+             is_binary(step_key) and is_integer(dur) and dur > 0 do
+          by_ps = Map.update(acc.by_pipe_step, {pipe_id, step_key}, [dur], &[dur | &1])
+          by_s = Map.update(acc.by_step, step_key, [dur], &[dur | &1])
+          %{by_pipe_step: by_ps, by_step: by_s}
+        else
+          acc
+        end
+      end)
+    else
+      %{by_pipe_step: %{}, by_step: %{}}
+    end
+  rescue
+    _ -> %{by_pipe_step: %{}, by_step: %{}}
+  end
+
+  defp completed_job_duration_ms(job) do
+    case {Map.get(job, :started_at), Map.get(job, :finished_at)} do
+      {%DateTime{} = st, %DateTime{} = fin} ->
+        diff = DateTime.diff(fin, st, :millisecond)
+        if diff > 0, do: diff, else: nil
+
+      _ ->
+        case Map.get(job, :duration_ms) do
+          d when is_integer(d) and d > 0 -> d
+          _ -> nil
+        end
+    end
+  end
+
+  defp estimate_step_durations(_step, _pipeline_id, true, _index) do
+    {0, 0, 0, "manual_gate"}
+  end
+
+  defp estimate_step_durations(step, pipeline_id, false, index) do
+    key = step.key
+    group = Map.get(step, :matrix_group)
+
+    samples =
+      cond do
+        is_binary(pipeline_id) and Map.has_key?(index.by_pipe_step, {pipeline_id, key}) ->
+          Map.fetch!(index.by_pipe_step, {pipeline_id, key})
+
+        is_binary(pipeline_id) and is_binary(group) and
+            Map.has_key?(index.by_pipe_step, {pipeline_id, group}) ->
+          Map.fetch!(index.by_pipe_step, {pipeline_id, group})
+
+        Map.has_key?(index.by_step, key) ->
+          Map.fetch!(index.by_step, key)
+
+        is_binary(group) and Map.has_key?(index.by_step, group) ->
+          Map.fetch!(index.by_step, group)
+
+        true ->
+          []
+      end
+
+    if samples != [] do
+      sorted = Enum.sort(samples)
+      p50 = percentile_ms(sorted, 0.50)
+      p95 = percentile_ms(sorted, 0.95)
+      {p50, max(p95, p50), length(sorted), "historical"}
+    else
+      {p50, p95} = heuristic_step_duration_ms(step)
+      {p50, p95, 0, "heuristic"}
+    end
+  end
+
+  defp percentile_ms([single], _q), do: single
+
+  defp percentile_ms(sorted, q) when is_list(sorted) and sorted != [] do
+    n = length(sorted)
+    rank = Float.ceil(q * n) |> trunc() |> max(1) |> min(n)
+    Enum.at(sorted, rank - 1)
+  end
+
+  defp heuristic_step_duration_ms(step) do
+    cmds_count =
+      case Map.get(step, :commands) do
+        list when is_list(list) -> length(list)
+        _ -> 1
+      end
+
+    base = 10_000 + max(cmds_count, 1) * 5_000
+
+    oci_extra =
+      case Map.get(step, :image) do
+        img when is_binary(img) and img != "" -> 10_000
+        _ -> 0
+      end
+
+    scm_extra = if is_map(Map.get(step, :source)), do: 8_000, else: 0
+    p50 = base + oci_extra + scm_extra
+    {p50, round(p50 * 1.5)}
+  end
+
+  defp compute_wave_numbers(topo_order, step_meta_map) do
+    Enum.reduce(topo_order, %{}, fn key, acc ->
+      needs = Map.fetch!(step_meta_map, key).needs
+
+      wave =
+        case needs do
+          [] ->
+            1
+
+          deps ->
+            1 + (deps |> Enum.map(&Map.get(acc, &1, 1)) |> Enum.max())
+        end
+
+      Map.put(acc, key, wave)
+    end)
+  end
+
+  defp summarize_matrix_groups(expanded_steps) do
+    {ordered_groups, grouped_map} =
+      Enum.reduce(expanded_steps, {[], %{}}, fn step, {order_acc, map_acc} ->
+        case Map.get(step, :matrix_group) do
+          grp when is_binary(grp) and grp != "" ->
+            next_order = if grp in order_acc, do: order_acc, else: order_acc ++ [grp]
+            next_map = Map.update(map_acc, grp, [step], &(&1 ++ [step]))
+            {next_order, next_map}
+
+          _ ->
+            {order_acc, map_acc}
+        end
+      end)
+
+    Enum.map(ordered_groups, fn grp ->
+      cells = Map.fetch!(grouped_map, grp)
+      first = hd(cells)
+
+      %{
+        "group" => grp,
+        "cells_count" => length(cells),
+        "fail_fast" => Map.get(first, :matrix_fail_fast, true) != false,
+        "max_parallel" => Map.get(first, :matrix_max_parallel),
+        "cell_keys" => Enum.map(cells, & &1.key)
+      }
+    end)
+  end
+
+  defp compute_critical_path([], _step_meta_map), do: {0, 0, []}
+
+  defp compute_critical_path(topo_order, step_meta_map) do
+    dp =
+      Enum.reduce(topo_order, %{}, fn key, acc ->
+        m = Map.fetch!(step_meta_map, key)
+
+        batch_factor =
+          case {m.matrix_total, m.matrix_max_parallel} do
+            {tot, mp} when is_integer(tot) and is_integer(mp) and mp >= 1 and tot > mp ->
+              div(tot + mp - 1, mp)
+
+            _ ->
+              1
+          end
+
+        eff_p50 = m.p50_ms * batch_factor
+        eff_p95 = m.p95_ms * batch_factor
+
+        {best_prev_p50, best_path} =
+          case m.needs do
+            [] ->
+              {0, []}
+
+            deps ->
+              deps
+              |> Enum.map(fn dep ->
+                prev = Map.fetch!(acc, dep)
+                {prev.p50, prev.path}
+              end)
+              |> Enum.max_by(&elem(&1, 0))
+          end
+
+        best_prev_p95 =
+          case m.needs do
+            [] -> 0
+            deps -> deps |> Enum.map(&Map.fetch!(acc, &1).p95) |> Enum.max()
+          end
+
+        Map.put(acc, key, %{
+          p50: best_prev_p50 + eff_p50,
+          p95: best_prev_p95 + eff_p95,
+          path: best_path ++ [key]
+        })
+      end)
+
+    {_sink_key, best_p50_entry} = Enum.max_by(dp, fn {_k, v} -> v.p50 end)
+    max_p95 = dp |> Map.values() |> Enum.map(& &1.p95) |> Enum.max()
+
+    {best_p50_entry.p50, max_p95, best_p50_entry.path}
+  end
 
   defp resolve_optional_visible_pipeline(nil, _visible_pipes), do: {:ok, nil}
 

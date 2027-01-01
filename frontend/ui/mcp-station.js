@@ -228,7 +228,7 @@ async function saveMcpGovernanceMode(event) {
   }
 }
 
-/* --- 14 MCP Tools across 3 Security Rings --- */
+/* --- 15 MCP Tools across 3 Security Rings --- */
 
 function mcpSecurityRingsCatalog() {
   return [
@@ -291,6 +291,12 @@ function mcpSecurityRingsCatalog() {
           minMode: "read_only",
           guard: "Dry-Run Lint",
           desc: wwText("Valida ciclos DAG, steps uses/with, parâmetros e políticas SoD sem persistir mutação.", "Validates DAG cycles, uses/with steps, parameters and SoD policies without persisting.")
+        },
+        {
+          name: "wally_simulate_dag",
+          minMode: "read_only",
+          guard: "Dry-Run DAG + FinOps",
+          desc: wwText("Simula ondas DAG, células strategy.matrix, critical path p50/p95, unmatched runs_on e custo estimado sem criar runs/jobs.", "Simulates DAG waves, strategy.matrix cells, p50/p95 critical path, unmatched runs_on and estimated cost without creating runs/jobs.")
         },
         {
           name: "wally_list_plugins",
@@ -682,21 +688,21 @@ function mcpGovernancePanelHtml(tab) {
   const modes = [
     {
       key: "full",
-      badge: "14 / 14",
+      badge: "15 / 15",
       tone: "elixir",
       title: wwText("Autoria + operação", "Authoring + operations"),
       desc: wwText("Lê, cria pipelines e dispara, cancela e aprova runs, sempre sob ACL e SoD (forbid_trigger_author).", "Reads, writes pipelines and triggers, cancels and approves runs, always under ACL and SoD (forbid_trigger_author).")
     },
     {
       key: "author_only",
-      badge: "11 / 14",
+      badge: "12 / 15",
       tone: "ok",
       title: wwText("Só autoria", "Authoring only"),
       desc: wwText("Lê, faz lint e grava pipelines (respeita GITOPS_READONLY). Bloqueia disparos, cancelamentos e gates.", "Reads, lints and writes pipelines (respects GITOPS_READONLY). Blocks triggers, cancellations and gates.")
     },
     {
       key: "read_only",
-      badge: "10 / 14",
+      badge: "11 / 15",
       tone: "warn",
       title: wwText("Só leitura", "Read only"),
       desc: wwText("Diagnóstico, catálogo, schema e lint sem nenhuma alteração de estado.", "Diagnosis, catalog, schema and lint with zero state changes.")

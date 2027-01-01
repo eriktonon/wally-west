@@ -1,5 +1,8 @@
 const state = {
   health: null,
+  activeWorkspace: "default",
+  workspaces: [{ id: "default", slug: "default", name: "Default Workspace" }],
+  workspacesLoaded: false,
   pipelines: [],
   jobs: [],
   runs: null,
@@ -1018,11 +1021,83 @@ function setAdminToken(token, shouldRestartSse = true) {
   }
 }
 
+const WORKSPACE_STORAGE_KEY = "wally_workspace";
+const WORKSPACE_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,47}$/;
+
+function normalizeWorkspaceSlug(raw) {
+  const clean = String(raw || "").trim();
+  return WORKSPACE_SLUG_RE.test(clean) ? clean : "default";
+}
+
+function getActiveWorkspace() {
+  try {
+    const saved = window.sessionStorage.getItem(WORKSPACE_STORAGE_KEY);
+    return normalizeWorkspaceSlug(saved || state.activeWorkspace || "default");
+  } catch (_err) {
+    return normalizeWorkspaceSlug(state.activeWorkspace || "default");
+  }
+}
+
+function writeStoredWorkspace(slug) {
+  const clean = normalizeWorkspaceSlug(slug);
+  state.activeWorkspace = clean;
+  try {
+    window.sessionStorage.setItem(WORKSPACE_STORAGE_KEY, clean);
+  } catch (_err) {
+    // Ignore storage failures in restricted contexts
+  }
+  try {
+    if (
+      typeof document !== "undefined" &&
+      document.documentElement &&
+      typeof document.documentElement.setAttribute === "function"
+    ) {
+      document.documentElement.setAttribute("data-workspace", clean);
+    }
+  } catch (_err) {
+    // Ignore DOM attribute sync errors in headless contexts
+  }
+  return clean;
+}
+
+function effectiveWorkspacesList() {
+  const raw = Array.isArray(state.workspaces) && state.workspaces.length > 0
+    ? state.workspaces
+    : [{ id: "default", slug: "default", name: "Default Workspace" }];
+  const seen = new Set();
+  const list = [];
+  raw.forEach((item) => {
+    const slug = normalizeWorkspaceSlug(item && (item.slug || item.id));
+    if (!seen.has(slug)) {
+      seen.add(slug);
+      list.push({ ...(item || {}), id: slug, slug });
+    }
+  });
+  if (!seen.has("default")) {
+    list.unshift({ id: "default", slug: "default", name: "Default Workspace" });
+    seen.add("default");
+  }
+  const active = getActiveWorkspace();
+  if (!seen.has(active)) {
+    list.push({ id: active, slug: active, name: active });
+  }
+  return list;
+}
+
 function authHeaders(extra) {
   const headers = { ...(extra || {}) };
   const adminToken = getAdminToken();
   if (adminToken && !headers.Authorization && !headers.authorization) {
     headers.Authorization = `Bearer ${adminToken}`;
+  }
+  const activeWs = getActiveWorkspace();
+  if (
+    activeWs &&
+    activeWs !== "default" &&
+    !headers["X-Wally-Workspace"] &&
+    !headers["x-wally-workspace"]
+  ) {
+    headers["X-Wally-Workspace"] = activeWs;
   }
   return headers;
 }
@@ -1248,6 +1323,26 @@ function humanApiErrorFallback(code) {
     PIPELINE_FILE_TOO_LARGE: wwText(
       "O manifesto .wally.json remoto excede o tamanho máximo permitido pelo motor.",
       "The remote .wally.json manifest exceeds the maximum size allowed by the engine."
+    ),
+    WORKSPACE_QUOTA_EXCEEDED: wwText(
+      "A cota mensal de minutos de computação deste workspace foi atingida.",
+      "The monthly compute minutes quota for this workspace has been reached."
+    ),
+    CANNOT_DELETE_DEFAULT_WORKSPACE: wwText(
+      "O workspace padrão 'default' é reservado e não pode ser removido.",
+      "The 'default' workspace is reserved and cannot be deleted."
+    ),
+    ENVIRONMENT_FROZEN: wwText(
+      "Este ambiente de deploy está em janela de congelamento (freeze/lock) ativa.",
+      "This deployment environment is currently under an active freeze/lock window."
+    ),
+    ENVIRONMENT_BRANCH_FORBIDDEN: wwText(
+      "A branch ou tag deste disparo não está autorizada pela política allowed_branches do ambiente.",
+      "The trigger branch or tag is not permitted by this environment's allowed_branches policy."
+    ),
+    ENVIRONMENT_COOLDOWN_ACTIVE: wwText(
+      "Janela de cooldown pós-deploy ainda ativa neste ambiente protegido.",
+      "Post-deployment cooldown window is still active for this protected environment."
     )
   };
   return map[code] || "";
@@ -1304,6 +1399,57 @@ async function api(path, options) {
     throw error;
   }
   return body;
+}
+
+async function apiFetch(path, options) {
+  return api(path, options);
+}
+
+async function loadWorkspaces() {
+  try {
+    const res = await apiFetch("/api/v1/workspaces");
+    const rawList = Array.isArray(res && res.data)
+      ? res.data
+      : (Array.isArray(res && res.workspaces) ? res.workspaces : (Array.isArray(res) ? res : null));
+    if (Array.isArray(rawList) && rawList.length > 0) {
+      const seen = new Set();
+      const normalized = [];
+      rawList.forEach((item) => {
+        const slug = normalizeWorkspaceSlug(item && (item.slug || item.id));
+        if (!seen.has(slug)) {
+          seen.add(slug);
+          normalized.push({ ...(item || {}), id: slug, slug });
+        }
+      });
+      if (!seen.has("default")) {
+        normalized.unshift({ id: "default", slug: "default", name: "Default Workspace" });
+      }
+      state.workspaces = normalized;
+      state.workspacesLoaded = true;
+    }
+  } catch (_err) {
+    // Graceful fallback to ["default"] when endpoint is unavailable or restricted
+  }
+  return effectiveWorkspacesList();
+}
+
+async function setActiveWorkspace(nextSlug, shouldReload = true) {
+  const clean = normalizeWorkspaceSlug(nextSlug);
+  const prev = getActiveWorkspace();
+  writeStoredWorkspace(clean);
+  state.focusId = "wally-workspace-select";
+  if (clean !== prev) {
+    state.vaultLoaded = false;
+    state.auditLoaded = false;
+    announce(wwText(`Workspace ativo: ${clean}.`, `Active workspace: ${clean}.`));
+    if (shouldReload && !state.authBootstrapping && !isAuthGateActive()) {
+      restartEventsStream();
+      await refresh();
+      return clean;
+    }
+  }
+  render();
+  return clean;
 }
 
 function mergeLightJobsPreservingInlineLog(incomingJobs) {
@@ -1393,7 +1539,8 @@ async function loadAll() {
     api("/api/v1/pipelines"),
     api("/api/v1/jobs?include_log=false"),
     api("/api/v1/runs"),
-    api("/api/v1/runners").catch(() => null)
+    api("/api/v1/runners").catch(() => null),
+    loadWorkspaces()
   ]);
   state.health = health;
   syncWebhookProviderDefault();
@@ -2282,6 +2429,20 @@ function railSessionMeta() {
   };
 }
 
+function workspaceSelectorHtml() {
+  const active = getActiveWorkspace();
+  const options = effectiveWorkspacesList().map((ws) => {
+    const slug = normalizeWorkspaceSlug(ws && (ws.slug || ws.id));
+    const selected = slug === active ? " selected" : "";
+    return `<option value="${esc(slug)}"${selected}>${esc(`Workspace: ${slug}`)}</option>`;
+  }).join("");
+  const labelText = wwText("Selecionar workspace ativo", "Select active workspace");
+  return `<div class="rail-workspace">
+    <label class="sr-only" for="wally-workspace-select">${labelText}</label>
+    <select id="wally-workspace-select" class="ww-language" data-focus-id="wally-workspace-select" aria-label="${labelText}">${options}</select>
+  </div>`;
+}
+
 function railSessionCardHtml() {
   const meta = railSessionMeta();
   const logoutBtn = meta.canLogout
@@ -2298,6 +2459,7 @@ function railSessionCardHtml() {
       </div>
       <span class="rail-method-badge${meta.badgeCls ? ` ${meta.badgeCls}` : ""}">${esc(meta.badge)}</span>
     </div>
+    ${workspaceSelectorHtml()}
     <div class="rail-session-actions">
       <a class="rail-session-link" href="#/auth" data-focus-id="rail-auth-config">Manager</a>
       ${logoutBtn}
@@ -2510,6 +2672,13 @@ function localRuns() {
           source: step.source || null,
           paths: step.paths || [],
           commands: step.commands || [],
+          runs_on: step.runs_on || [],
+          matrix_group: step.matrix_group || null,
+          matrix_index: Number.isInteger(step.matrix_index) ? step.matrix_index : null,
+          matrix_total: Number.isInteger(step.matrix_total) ? step.matrix_total : null,
+          matrix_values: step.matrix_values && typeof step.matrix_values === "object" ? step.matrix_values : null,
+          dynamic_depth: Number.isInteger(step.dynamic_depth) ? step.dynamic_depth : null,
+          parent_step_key: step.parent_step_key || null,
           kind: isGateApproval(step.approval) ? "gate" : step.image ? "imagem" : step.source ? "fonte" : "comando",
           status: job ? job.status : null,
           job_id: job ? job.id : null
@@ -3668,6 +3837,82 @@ function runStepContext(run) {
   return { byKey, done, failed, skippedKeys };
 }
 
+function resolveStepMatrixMeta(step) {
+  if (!step || typeof step !== "object") return null;
+  const extra = step.extra && typeof step.extra === "object" && !Array.isArray(step.extra) ? step.extra : null;
+  const group = String(step.matrix_group || (extra && extra.matrix_group) || "").trim();
+  if (!group) return null;
+  const rawIdx = step.matrix_index != null ? step.matrix_index : (extra ? extra.matrix_index : null);
+  const rawTot = step.matrix_total != null ? step.matrix_total : (extra ? extra.matrix_total : null);
+  const index = Number.isInteger(rawIdx) && rawIdx >= 0 ? rawIdx : 0;
+  const total = Number.isInteger(rawTot) && rawTot > 0 ? rawTot : index + 1;
+  const rawValues = step.matrix_values || (extra && extra.matrix_values);
+  const values = rawValues && typeof rawValues === "object" && !Array.isArray(rawValues) ? rawValues : null;
+  const valuesLabel = values
+    ? Object.keys(values).sort().map((k) => `${k}=${values[k]}`).join(", ")
+    : "";
+  return {
+    group,
+    index,
+    displayIndex: index + 1,
+    total,
+    valuesLabel,
+    badgeText: `Matrix (${index + 1}/${total})`
+  };
+}
+
+function matrixBadgeHtml(step) {
+  const meta = resolveStepMatrixMeta(step);
+  if (!meta) return "";
+  const tooltip = meta.valuesLabel ? `${meta.group} · ${meta.valuesLabel}` : meta.group;
+  return `<span class="micro-tag micro-elixir" data-matrix-group="${esc(meta.group)}" title="${esc(tooltip)}">${esc(meta.badgeText)}</span>`;
+}
+
+function resolveStepStrategySummary(step) {
+  if (!step || typeof step !== "object") return "";
+  const extra = step.extra && typeof step.extra === "object" && !Array.isArray(step.extra) ? step.extra : null;
+  const strat = (extra && extra.strategy) || step.strategy;
+  if (!strat || typeof strat !== "object" || Array.isArray(strat)) return "";
+  const mat = strat.matrix;
+  if (!mat || typeof mat !== "object" || Array.isArray(mat)) return "";
+  const axes = Object.keys(mat).filter((k) => k !== "include" && k !== "exclude" && !UNSAFE_OBJECT_KEYS.has(k));
+  if (axes.length > 0) return axes.join(" × ");
+  if (Array.isArray(mat.include) || Array.isArray(strat.include)) return "include";
+  return "";
+}
+
+function renderRunColumnItemsHtml(run, column, colIndex, ctx) {
+  const chunks = [];
+  let i = 0;
+  while (i < column.length) {
+    const step = column[i];
+    const meta = resolveStepMatrixMeta(step);
+    if (!meta) {
+      chunks.push(stepCard(run, step, colIndex, i, ctx));
+      i += 1;
+      continue;
+    }
+    const groupCards = [];
+    const groupName = meta.group;
+    let groupTotal = meta.total;
+    while (i < column.length) {
+      const nextStep = column[i];
+      const nextMeta = resolveStepMatrixMeta(nextStep);
+      if (!nextMeta || nextMeta.group !== groupName) break;
+      if (nextMeta.total > groupTotal) groupTotal = nextMeta.total;
+      groupCards.push(stepCard(run, nextStep, colIndex, i, ctx));
+      i += 1;
+    }
+    chunks.push(
+      `<div class="matrix-group-cluster" data-matrix-group="${esc(groupName)}" role="group" aria-label="Matrix ${esc(groupName)}">` +
+        `<div class="matrix-group-head"><span class="micro-tag micro-elixir">Matrix · ${esc(groupName)} (${groupCards.length}/${groupTotal})</span></div>` +
+        groupCards.join("") +
+      `</div>`
+    );
+  }
+  return chunks.join("");
+}
+
 function stepCard(run, step, colIndex, rowIndex, ctx) {
   const job = ctx.byKey.get(step.key) || jobForStep(run, step);
   const isSkipped = !job && ctx.skippedKeys.has(step.key);
@@ -3686,6 +3931,11 @@ function stepCard(run, step, colIndex, rowIndex, ctx) {
   const name = step.name || step.key;
 
   const badges = [];
+  const matBadge = matrixBadgeHtml(step);
+  if (matBadge) badges.push(matBadge);
+  if (Number(step.dynamic_depth) > 0) {
+    badges.push(`<span class="micro-tag micro-teal" title="${esc(step.parent_step_key ? `parent: ${step.parent_step_key}` : "dynamic DAG")}">Dynamic L${esc(step.dynamic_depth)}</span>`);
+  }
   if (runIf === "failure") badges.push(`<span class="micro-tag micro-warn">if: failure</span>`);
   else if (runIf === "always") badges.push(`<span class="micro-tag">if: always</span>`);
   if (step.continue_on_error) badges.push(`<span class="micro-tag micro-soft">${wwText("segue em erro", "continue on error")}</span>`);
@@ -3758,8 +4008,9 @@ function runWaterfallHtml(run, ctx) {
       ? `<rect x="${barX.toFixed(1)}" y="1" width="${barW.toFixed(1)}" height="10" rx="3" class="wf-bar is-${tone}" />`
       : "";
 
+    const wfMatrixBadge = matrixBadgeHtml(step);
     return `<button type="button" class="wf-row${active ? " is-active" : ""}" data-action="open-job" data-id="${job ? esc(job.id) : ""}" data-step="${esc(step.key)}" data-pipeline="${esc(run.pipeline_id || "")}" aria-pressed="${active ? "true" : "false"}">
-      <span class="wf-step-id"><span class="state-badge pill-${tone}">${statusGlyph(tone)}</span><span class="wf-step-name">${esc(step.name || step.key)}</span></span>
+      <span class="wf-step-id"><span class="state-badge pill-${tone}">${statusGlyph(tone)}</span><span class="wf-step-name">${esc(step.name || step.key)}</span>${wfMatrixBadge}</span>
       <svg class="wf-svg" viewBox="0 0 1000 12" preserveAspectRatio="none" aria-hidden="true" focusable="false">
         <rect x="0" y="1" width="1000" height="10" rx="3" class="wf-track-bg" />
         ${waitRect}
@@ -3786,7 +4037,7 @@ function runBoard() {
   }
   const ctx = runStepContext(run);
   const columns = levelColumns(run.steps || []).map((column, colIndex) => {
-    const cards = column.map((step, rowIndex) => stepCard(run, step, colIndex, rowIndex, ctx)).join("");
+    const cards = renderRunColumnItemsHtml(run, column, colIndex, ctx);
     return `<div class="run-col"><span class="col-stage">${wwText("Estágio", "Stage")} ${colIndex + 1}</span>${cards}</div>`;
   }).join("");
   const gateBar = buildGateGovernanceBarHtml(run, ctx);
@@ -4425,6 +4676,10 @@ function boardNodes() {
     const logOpen = Boolean(step.key && state.inspectKey === step.key);
     const stageInfo = stageByKey.get(step.key) || { stage: 1, parallel: false };
     const badges = [];
+    const studioMatrixBadge = matrixBadgeHtml(step);
+    const studioStrategyAxes = resolveStepStrategySummary(step);
+    if (studioMatrixBadge) badges.push(studioMatrixBadge);
+    else if (studioStrategyAxes) badges.push(`<span class="micro-tag micro-elixir">Matrix (${esc(studioStrategyAxes)})</span>`);
     if (isGateApproval(step.approval)) badges.push(`<span class="micro-tag micro-warn">gate</span>`);
     if (step.if === "failure") badges.push(`<span class="micro-tag micro-warn">if: failure</span>`);
     else if (step.if === "always") badges.push(`<span class="micro-tag">if: always</span>`);
@@ -4652,6 +4907,10 @@ function stepAdvancedPillsHtml(step) {
   }
   if (Boolean(step.continue_on_error)) {
     pills.push(`<span class="studio-pill-chip is-warn">continue_on_error</span>`);
+  }
+  const stratAxes = resolveStepStrategySummary(step);
+  if (stratAxes) {
+    pills.push(`<span class="studio-pill-chip is-elixir">Matrix</span>`);
   }
   const rawTimeout = step.timeout_seconds;
   const numTimeout = rawTimeout === "" || rawTimeout == null ? 60 : Number(rawTimeout);
@@ -5487,6 +5746,9 @@ async function bootstrapSession() {
     }
     state.authGateForced = false;
     state.error = "";
+    loadWorkspaces().then(() => {
+      if (!state.authBootstrapping && !isAuthGateActive()) render();
+    });
     render();
     if (typeof hydratePostLoginRoute === "function") {
       await hydratePostLoginRoute();
@@ -8560,6 +8822,10 @@ document.body.addEventListener("click", (event) => {
 
 document.body.addEventListener("change", (event) => {
   const target = event.target;
+  if (target && target.id === "wally-workspace-select") {
+    setActiveWorkspace(target.value, true);
+    return;
+  }
   if (typeof handlePlatformExtensionsChange === "function" && handlePlatformExtensionsChange(target, event)) {
     return;
   }
@@ -9854,6 +10120,7 @@ function resetFallbackPollTimer() {
   }, intervalMs);
 }
 
+state.activeWorkspace = getActiveWorkspace();
 state.gateDraft.actor = getSavedGateActor();
 draft.steps = defaultSteps();
 normalizeLegacyHash();

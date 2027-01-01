@@ -127,12 +127,22 @@ defmodule WallyWest.Templates do
   def lookup_uses(_), do: {:error, :invalid_uses}
 
   @doc """
-  Confere no save se cada `uses` aponta para uma versão publicada (plugin built-in,
-  plugin customizado ou template) e se a expansão fecha sem erro.
+  Confere no save/lint se cada `uses` aponta para uma versão publicada (plugin built-in,
+  plugin customizado, template ou ref cross-repo imutável) e se `strategy.matrix` e a
+  expansão local fecham sem erro.
   """
-  def assert_pipeline_steps(steps) when is_list(steps) do
-    if Enum.any?(steps, &step_uses?/1) do
-      case expand_steps(steps) do
+  def assert_pipeline_steps(steps, opts \\ [])
+
+  def assert_pipeline_steps(steps, opts) when is_list(steps) and is_list(opts) do
+    if Enum.any?(steps, &(step_uses?(&1) or step_has_strategy?(&1))) do
+      effective_opts =
+        if Keyword.has_key?(opts, :fetcher) do
+          opts
+        else
+          Keyword.put_new(opts, :skip_remote_fetch, true)
+        end
+
+      case expand_steps(steps, effective_opts) do
         {:ok, _} -> :ok
         {:error, _} = err -> err
       end
@@ -141,20 +151,46 @@ defmodule WallyWest.Templates do
     end
   end
 
-  def assert_pipeline_steps(_), do: {:error, :invalid_pipeline}
+  def assert_pipeline_steps(_, _), do: {:error, :invalid_pipeline}
 
   @doc """
-  Expande steps com `uses` no disparo. Step sem `uses` segue igual.
+  Expande steps encadeando:
+  1. Reusable Workflows cross-repo (`<provider>:<repo>/<path>@<immutable_ref>`)
+  2. `strategy.matrix` (`WallyWest.Matrix.expand_steps/1`)
+  3. Step Actions / Templates locais (`uses: "name@version"`).
   """
-  def expand_steps(steps) when is_list(steps) do
-    if Enum.any?(steps, &step_uses?/1) do
-      do_expand_list(steps, MapSet.new(), 0, false)
-    else
+  def expand_steps(steps, opts \\ [])
+
+  def expand_steps(steps, opts) when is_list(steps) and is_list(opts) do
+    has_uses? = Enum.any?(steps, &step_uses?/1)
+    has_matrix? = Enum.any?(steps, &step_has_strategy?/1)
+    has_cross_repo? = Enum.any?(steps, &cross_repo_step?/1)
+
+    if not has_uses? and not has_matrix? do
       {:ok, steps}
+    else
+      expanded_budget? = has_matrix? or has_cross_repo?
+
+      max_limit =
+        if expanded_budget? do
+          WallyWest.Matrix.max_total_steps_per_run()
+        else
+          WallyWest.Contract.max_steps()
+        end
+
+      with {:ok, pre_steps} <- maybe_pre_expand_matrix_cross_repo(steps),
+           {:ok, after_cross_repo} <- expand_cross_repo_stage(pre_steps, opts),
+           {:ok, after_matrix} <- WallyWest.Matrix.expand_steps(after_cross_repo) do
+        if Enum.any?(after_matrix, &step_uses?/1) do
+          do_expand_list(after_matrix, MapSet.new(), 0, false, max_limit)
+        else
+          finalize_expanded_graph(after_matrix, max_limit)
+        end
+      end
     end
   end
 
-  def expand_steps(_), do: {:error, :invalid_pipeline}
+  def expand_steps(_, _), do: {:error, :invalid_pipeline}
 
   @impl true
   def init(:ok) do
@@ -251,7 +287,14 @@ defmodule WallyWest.Templates do
       {:error, :template_cycle}
     else
       with :ok <- nested_uses_exist(parsed.steps, false),
-           {:ok, _} <- do_expand_list(parsed.steps, MapSet.new([self_ref]), 0, false) do
+           {:ok, _} <-
+             do_expand_list(
+               parsed.steps,
+               MapSet.new([self_ref]),
+               0,
+               false,
+               WallyWest.Contract.max_steps()
+             ) do
         :ok
       end
     end
@@ -264,7 +307,14 @@ defmodule WallyWest.Templates do
       {:error, :template_cycle}
     else
       with :ok <- nested_uses_exist(parsed.steps, true),
-           {:ok, _} <- do_expand_list(parsed.steps, MapSet.new([self_ref]), 0, true) do
+           {:ok, _} <-
+             do_expand_list(
+               parsed.steps,
+               MapSet.new([self_ref]),
+               0,
+               true,
+               WallyWest.Contract.max_steps()
+             ) do
         :ok
       end
     end
@@ -292,10 +342,139 @@ defmodule WallyWest.Templates do
     end)
   end
 
-  defp do_expand_list(_steps, _stack, depth, _in_plugin?) when depth > @max_expand_depth,
-    do: {:error, :template_cycle}
+  defp maybe_pre_expand_matrix_cross_repo(steps) do
+    if Enum.any?(steps, &(step_has_strategy?(&1) and cross_repo_step?(&1))) do
+      {both_steps, _} =
+        Enum.split_with(steps, &(step_has_strategy?(&1) and cross_repo_step?(&1)))
 
-  defp do_expand_list(steps, stack, depth, in_plugin?) do
+      if both_steps != [] do
+        masked =
+          Enum.map(steps, fn step ->
+            if step_has_strategy?(step) and not cross_repo_step?(step) do
+              strat = Map.get(step, :strategy) || Map.get(step, "strategy")
+
+              step
+              |> Map.drop([:strategy, "strategy"])
+              |> Map.put(:__deferred_strategy__, strat)
+            else
+              step
+            end
+          end)
+
+        case WallyWest.Matrix.expand_steps(masked) do
+          {:ok, expanded} ->
+            restored =
+              Enum.map(expanded, fn step ->
+                case Map.pop(step, :__deferred_strategy__) do
+                  {nil, clean} -> clean
+                  {strat, clean} -> Map.put(clean, :strategy, strat)
+                end
+              end)
+
+            {:ok, restored}
+
+          {:error, _} = err ->
+            err
+        end
+      else
+        {:ok, steps}
+      end
+    else
+      {:ok, steps}
+    end
+  end
+
+  defp expand_cross_repo_stage(steps, opts) do
+    if not Enum.any?(steps, &cross_repo_step?/1) do
+      {:ok, steps}
+    else
+      skip_remote? = Keyword.get(opts, :skip_remote_fetch, false) == true
+
+      pass1 =
+        Enum.reduce_while(steps, {:ok, {[], %{}}}, fn step, {:ok, {acc, keymap}} ->
+          if cross_repo_step?(step) do
+            orig_key = step_key(step)
+
+            if skip_remote? do
+              case WallyWest.ReusableWorkflow.parse_ref(step_uses(step)) do
+                {:ok, _} ->
+                  placeholder =
+                    step
+                    |> Map.drop([:uses, :with, "uses", "with"])
+                    |> Map.put(:commands, [":"])
+
+                  {:cont, {:ok, {acc ++ [placeholder], Map.put(keymap, orig_key, [orig_key])}}}
+
+                {:error, _} = err ->
+                  {:halt, err}
+              end
+            else
+              case WallyWest.ReusableWorkflow.expand_step(step, opts) do
+                {:ok, remote_steps, terminal_keys} ->
+                  inherited =
+                    Enum.map(remote_steps, fn rs ->
+                      inherit_matrix_and_dynamic_meta(rs, step)
+                    end)
+
+                  {:cont, {:ok, {acc ++ inherited, Map.put(keymap, orig_key, terminal_keys)}}}
+
+                {:error, _} = err ->
+                  {:halt, err}
+              end
+            end
+          else
+            {:cont, {:ok, {acc ++ [step], keymap}}}
+          end
+        end)
+
+      case pass1 do
+        {:ok, {expanded, keymap}} ->
+          rewritten =
+            Enum.map(expanded, fn step ->
+              remap_needs(step, keymap)
+            end)
+
+          {:ok, rewritten}
+
+        {:error, _} = err ->
+          err
+      end
+    end
+  end
+
+  defp inherit_matrix_and_dynamic_meta(inner, caller) do
+    inner
+    |> inherit_optional_field(caller, :matrix_group, "matrix_group")
+    |> inherit_optional_field(caller, :matrix_index, "matrix_index")
+    |> inherit_optional_field(caller, :matrix_total, "matrix_total")
+    |> inherit_optional_field(caller, :matrix_values, "matrix_values")
+    |> inherit_optional_field(caller, :matrix_fail_fast, "matrix_fail_fast")
+    |> inherit_optional_field(caller, :matrix_max_parallel, "matrix_max_parallel")
+    |> inherit_optional_field(caller, :dynamic_depth, "dynamic_depth")
+    |> inherit_optional_field(caller, :parent_step_key, "parent_step_key")
+  end
+
+  defp finalize_expanded_graph(expanded, max_limit) do
+    cond do
+      expanded == [] ->
+        {:error, :empty_steps}
+
+      length(expanded) > max_limit ->
+        {:error, :too_many_steps}
+
+      true ->
+        case WallyWest.Dag.validate(expanded) do
+          :ok -> {:ok, drop_uses_fields(expanded)}
+          error -> error
+        end
+    end
+  end
+
+  defp do_expand_list(_steps, _stack, depth, _in_plugin?, _max_limit)
+       when depth > @max_expand_depth,
+       do: {:error, :template_cycle}
+
+  defp do_expand_list(steps, stack, depth, in_plugin?, max_limit) do
     result =
       Enum.reduce_while(steps, {:ok, {[], %{}}}, fn step, {:ok, {acc, keymap}} ->
         remapped = remap_needs(step, keymap)
@@ -306,7 +485,7 @@ defmodule WallyWest.Templates do
             {:cont, {:ok, {acc ++ [remapped], next_map}}}
 
           uses ->
-            case expand_one(remapped, uses, stack, depth, in_plugin?) do
+            case expand_one(remapped, uses, stack, depth, in_plugin?, max_limit) do
               {:ok, grafted} ->
                 next_map = Map.put(keymap, step_key(step), terminal_keys(grafted))
                 {:cont, {:ok, {acc ++ grafted, next_map}}}
@@ -319,33 +498,22 @@ defmodule WallyWest.Templates do
 
     case result do
       {:ok, {expanded, _keymap}} ->
-        cond do
-          expanded == [] ->
-            {:error, :empty_steps}
-
-          length(expanded) > WallyWest.Contract.max_steps() ->
-            {:error, :too_many_steps}
-
-          true ->
-            case WallyWest.Dag.validate(expanded) do
-              :ok -> {:ok, drop_uses_fields(expanded)}
-              error -> error
-            end
-        end
+        finalize_expanded_graph(expanded, max_limit)
 
       error ->
         error
     end
   end
 
-  defp expand_one(step, uses, stack, depth, in_plugin?) do
+  defp expand_one(step, uses, stack, depth, in_plugin?, max_limit) do
     with {:ok, name, version} <- WallyWest.Contract.parse_uses(uses),
          :ok <- cycle_ok(uses, stack),
          {:ok, target} <- fetch_uses_target(name, version) do
       case item_kind(target) do
         "plugin" ->
           with {:ok, bound} <- WallyWest.Plugins.bind_plugin_steps(target, step_with(step)),
-               {:ok, inner} <- do_expand_list(bound, MapSet.put(stack, uses), depth + 1, true) do
+               {:ok, inner} <-
+                 do_expand_list(bound, MapSet.put(stack, uses), depth + 1, true, max_limit) do
             graft(step, inner)
           end
 
@@ -355,7 +523,13 @@ defmodule WallyWest.Templates do
           else
             with {:ok, substituted} <- substitute_steps(target.steps, step_with(step)),
                  {:ok, inner} <-
-                   do_expand_list(substituted, MapSet.put(stack, uses), depth + 1, false) do
+                   do_expand_list(
+                     substituted,
+                     MapSet.put(stack, uses),
+                     depth + 1,
+                     false,
+                     max_limit
+                   ) do
               graft(step, inner)
             end
           end
@@ -505,6 +679,13 @@ defmodule WallyWest.Templates do
     |> inherit_optional_field(caller, :retry, "retry")
     |> inherit_optional_field(caller, :reports, "reports")
     |> inherit_optional_field(caller, :max_log_bytes, "max_log_bytes")
+    |> inherit_optional_field(caller, :allow_dynamic_steps, "allow_dynamic_steps")
+    |> inherit_optional_field(caller, :id_token, "id_token")
+    |> inherit_optional_field(caller, :permissions, "permissions")
+    |> inherit_optional_field(caller, :environment, "environment")
+    |> inherit_optional_field(caller, :secrets, "secrets")
+    |> inherit_optional_field(caller, :allowed_secrets, "allowed_secrets")
+    |> inherit_matrix_and_dynamic_meta(caller)
   end
 
   defp inherit_env(inner, caller) do
@@ -513,7 +694,7 @@ defmodule WallyWest.Templates do
     caller_env =
       caller
       |> step_env_map()
-      |> Map.reject(fn {k, _v} -> WallyWest.Contract.plugin_input_env_key?(k) end)
+      |> Map.reject(fn {k, _v} -> String.starts_with?(k, "WALLY_INPUT_") end)
 
     plugin_inputs =
       inner_env
@@ -705,6 +886,19 @@ defmodule WallyWest.Templates do
   end
 
   defp step_uses?(step), do: is_binary(step_uses(step))
+
+  defp cross_repo_step?(step) do
+    case step_uses(step) do
+      uses when is_binary(uses) -> WallyWest.ReusableWorkflow.cross_repo_ref?(uses)
+      _ -> false
+    end
+  end
+
+  defp step_has_strategy?(step) when is_map(step) do
+    not is_nil(Map.get(step, :strategy, Map.get(step, "strategy")))
+  end
+
+  defp step_has_strategy?(_), do: false
 
   defp step_uses(step) when is_map(step) do
     case Map.get(step, :uses) || Map.get(step, "uses") do

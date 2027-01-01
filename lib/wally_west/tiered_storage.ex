@@ -35,6 +35,32 @@ defmodule WallyWest.TieredStorage do
     :persistent_term.get(@pt_key, nil)
   end
 
+  def reload_from_storage do
+    if Code.ensure_loaded?(WallyWest.Integrations) and
+         function_exported?(WallyWest.Integrations, :reload_cache_from_storage, 0) do
+      WallyWest.Integrations.reload_cache_from_storage()
+    else
+      :ok
+    end
+  end
+
+  def sync_override(tiered_enabled, cold_archive_enabled, default_pipeline_keep_runs) do
+    res =
+      WallyWest.Integrations.put_system_storage_override(
+        tiered_enabled,
+        cold_archive_enabled,
+        default_pipeline_keep_runs
+      )
+
+    if WallyWest.Storage.postgres?() and
+         Code.ensure_loaded?(WallyWest.PubSub) and
+         function_exported?(WallyWest.PubSub, :broadcast_invalidation, 1) do
+      _ = WallyWest.PubSub.broadcast_invalidation(:tiered_storage)
+    end
+
+    res
+  end
+
   def enabled?(env \\ System.get_env()) when is_map(env) do
     resolve_state(env).tiered_enabled
   end
@@ -185,11 +211,30 @@ defmodule WallyWest.TieredStorage do
     arch = WallyWest.ColdArchive.stats()
     dets_bytes = dets_size_bytes()
     dets_pct = Float.round(dets_bytes * 100.0 / @dets_limit_bytes, 2)
+    driver = WallyWest.Storage.driver(env)
+    cluster_mode = WallyWest.Storage.postgres?(env)
+    fleet = WallyWest.Runners.fleet_summary()
+
+    cluster_metrics = %{
+      storage_driver: driver,
+      cluster_mode: cluster_mode,
+      dets_size_bytes: dets_bytes,
+      dets_limit_bytes: @dets_limit_bytes,
+      dets_usage_pct: dets_pct,
+      runners_online: fleet.runners_online,
+      fleet_slots: fleet.fleet_slots,
+      total_runs_dispatched: qm.total_runs_dispatched,
+      stored_pipelines_count: qm.stored_pipelines_count,
+      stored_runs_count: qm.stored_runs_count,
+      stored_jobs_count: qm.stored_jobs_count
+    }
 
     triggered_reasons = build_reasons(qm, dets_bytes, th)
     should_enable = not st.tiered_enabled and triggered_reasons != []
 
     %{
+      "storage_driver" => Atom.to_string(driver),
+      "cluster_mode" => cluster_mode,
       "tiered_enabled" => st.tiered_enabled,
       "storage_mode" => if(st.tiered_enabled, do: "tiered", else: "inline"),
       "source" => st.source,
@@ -219,8 +264,60 @@ defmodule WallyWest.TieredStorage do
           "recommend_dets_bytes" => th.recommend_dets_bytes,
           "recommend_dets_mb" => th.recommend_dets_mb
         }
-      }
+      },
+      "cluster_recommendation" => resolve_cluster_recommendation(cluster_metrics, env)
     }
+  end
+
+  defp resolve_cluster_recommendation(metrics, env) do
+    _ = Code.ensure_loaded(WallyWest.Storage)
+
+    cond do
+      function_exported?(WallyWest.Storage, :cluster_recommendation, 2) ->
+        apply(WallyWest.Storage, :cluster_recommendation, [metrics, env])
+
+      function_exported?(WallyWest.Storage, :cluster_recommendation, 1) ->
+        apply(WallyWest.Storage, :cluster_recommendation, [metrics])
+
+      function_exported?(WallyWest.Storage, :cluster_advisor_status, 2) ->
+        apply(WallyWest.Storage, :cluster_advisor_status, [metrics, env])
+
+      function_exported?(WallyWest.Storage, :cluster_advisor_status, 1) ->
+        apply(WallyWest.Storage, :cluster_advisor_status, [metrics])
+
+      true ->
+        fallback_cluster_recommendation(metrics)
+    end
+  end
+
+  defp fallback_cluster_recommendation(metrics) do
+    if metrics.storage_driver == :postgres do
+      %{
+        "should_migrate_to_postgres" => false,
+        "reasons" => []
+      }
+    else
+      reasons =
+        []
+        |> maybe_add_reason(
+          metrics.dets_usage_pct >= 50.0,
+          "Uso do arquivo DETS (#{metrics.dets_usage_pct}%) atingiu >= 50% do limite físico de 2 GiB."
+        )
+        |> maybe_add_reason(
+          metrics.runners_online >= 10,
+          "Frota com #{metrics.runners_online} runners online (>= 10) beneficia-se do modo Cluster HA PostgreSQL."
+        )
+        |> maybe_add_reason(
+          metrics.total_runs_dispatched >= 5_000,
+          "Volume acumulado de #{metrics.total_runs_dispatched} runs (>= 5000) recomenda migração para PostgreSQL."
+        )
+        |> Enum.reverse()
+
+      %{
+        "should_migrate_to_postgres" => reasons != [],
+        "reasons" => reasons
+      }
+    end
   end
 
   defp build_reasons(qm, dets_bytes, th) do

@@ -1,15 +1,20 @@
 defmodule WallyWest.Artifacts do
   @moduledoc """
-  Listagem, contagem, hash SHA-256 em streaming e leitura segura em chunks (`64 KiB`)
-  dos artefatos arquivados por job (`<artifact_dir>/<trigger_id>/<step_key>/<name>`).
+  Listagem, contagem, hash SHA-256 em streaming, leitura segura em chunks (`64 KiB`)
+  e plano de dados direto S3 (AWS SigV4 Pre-Signed PUT/GET + Commit) dos artefatos
+  arquivados por job (`<artifact_dir>/<trigger_id>/<step_key>/<name>`).
 
   Valida cada segmento no filesystem com `File.ls/1` + `File.lstat/1` (`type == :regular`),
   bloqueando symlinks e path traversal sem depender de taint de parâmetros HTTP.
+  Em modo cluster (`WallyWest.Storage.postgres?()`), mantém metadados coerentes entre
+  múltiplos controladores stateless via `WallyWest.Storage.Postgres` (`wally_artifacts_meta`).
   """
 
   @chunk_bytes 65_536
   @default_max_artifact_bytes 268_435_456
+  @presign_ttl_seconds 300
   @artifact_name_regex ~r/\A[A-Za-z0-9][A-Za-z0-9._-]{0,199}\z/
+  @sha256_hex_regex ~r/\A[0-9a-f]{64}\z/
 
   def max_artifact_bytes do
     case Application.get_env(:wally_west, :max_artifact_bytes) do
@@ -210,17 +215,25 @@ defmodule WallyWest.Artifacts do
     end
   end
 
-  def count_for_job(%{trigger_id: tid, step_key: skey}) do
-    with {:ok, run_path, step_path} <- step_dir(tid, skey),
-         {:ok, %File.Stat{type: :directory}} <- File.lstat(run_path),
-         {:ok, %File.Stat{type: :directory}} <- File.lstat(step_path),
-         {:ok, entries} <- File.ls(step_path) do
-      Enum.count(entries, fn entry ->
-        valid_artifact_name?(entry) and
-          match?({:ok, %File.Stat{type: :regular}}, File.lstat(Path.join(step_path, entry)))
-      end)
+  def count_for_job(%{trigger_id: tid, step_key: skey})
+      when is_binary(tid) and is_binary(skey) do
+    local_names = local_step_artifact_names(tid, skey)
+
+    if storage_postgres?() do
+      if MapSet.size(local_names) == 0 do
+        pg_count_artifacts_meta(tid, skey)
+      else
+        pg_names =
+          tid
+          |> pg_list_artifacts_meta(skey)
+          |> MapSet.new(& &1.name)
+
+        local_names
+        |> MapSet.union(pg_names)
+        |> MapSet.size()
+      end
     else
-      _ -> 0
+      MapSet.size(local_names)
     end
   end
 
@@ -232,37 +245,23 @@ defmodule WallyWest.Artifacts do
         {:error, :not_found}
 
       %{trigger_id: tid, step_key: skey} ->
-        items =
-          with {:ok, run_path, step_path} <- step_dir(tid, skey),
-               {:ok, %File.Stat{type: :directory}} <- File.lstat(run_path),
-               {:ok, %File.Stat{type: :directory}} <- File.lstat(step_path),
-               {:ok, entries} <- File.ls(step_path) do
-            entries
-            |> Enum.flat_map(fn entry ->
-              file_path = Path.join(step_path, entry)
+        local_map = local_step_items_map(tid, skey)
 
-              case File.lstat(file_path) do
-                {:ok, %File.Stat{type: :regular, size: size}} ->
-                  if valid_artifact_name?(entry) do
-                    [
-                      %{
-                        name: entry,
-                        size_bytes: size,
-                        sha256: fingerprint_for(file_path)
-                      }
-                    ]
-                  else
-                    []
-                  end
-
-                _ ->
-                  []
-              end
+        merged_map =
+          if storage_postgres?() do
+            tid
+            |> pg_list_artifacts_meta(skey)
+            |> Enum.reduce(local_map, fn item, acc ->
+              Map.put_new(acc, item.name, item)
             end)
-            |> Enum.sort_by(& &1.name)
           else
-            _ -> []
+            local_map
           end
+
+        items =
+          merged_map
+          |> Map.values()
+          |> Enum.sort_by(& &1.name)
 
         {:ok, items}
     end
@@ -293,45 +292,29 @@ defmodule WallyWest.Artifacts do
   def list_upstream_for_trigger(trigger_id, exclude_step_key \\ nil)
 
   def list_upstream_for_trigger(trigger_id, exclude_step_key) when is_binary(trigger_id) do
-    with {:ok, run_path} <- run_dir(trigger_id),
-         {:ok, %File.Stat{type: :directory}} <- File.lstat(run_path),
-         {:ok, step_entries} <- File.ls(run_path) do
-      step_entries
-      |> Enum.filter(&(safe_segment?(&1) and &1 != exclude_step_key))
-      |> Enum.sort()
-      |> Enum.flat_map(fn sk ->
-        step_path = Path.join(run_path, sk)
+    local_map = local_upstream_items_map(trigger_id, exclude_step_key)
 
-        with {:ok, %File.Stat{type: :directory}} <- File.lstat(step_path),
-             {:ok, files} <- File.ls(step_path) do
-          files
-          |> Enum.filter(&valid_artifact_name?/1)
-          |> Enum.sort()
-          |> Enum.flat_map(fn fname ->
-            fpath = Path.join(step_path, fname)
+    merged_map =
+      if storage_postgres?() do
+        trigger_id
+        |> pg_list_upstream_artifacts_meta(exclude_step_key)
+        |> Enum.reduce(local_map, fn item, acc ->
+          sk = item["step_key"]
+          fname = item["name"]
 
-            case File.lstat(fpath) do
-              {:ok, %File.Stat{type: :regular, size: size}} ->
-                [
-                  %{
-                    "step_key" => sk,
-                    "name" => fname,
-                    "size_bytes" => size,
-                    "sha256" => fingerprint_for(fpath)
-                  }
-                ]
+          if sk != exclude_step_key and safe_segment?(sk) and valid_artifact_name?(fname) do
+            Map.put_new(acc, {sk, fname}, item)
+          else
+            acc
+          end
+        end)
+      else
+        local_map
+      end
 
-              _ ->
-                []
-            end
-          end)
-        else
-          _ -> []
-        end
-      end)
-    else
-      _ -> []
-    end
+    merged_map
+    |> Map.values()
+    |> Enum.sort_by(fn item -> {item["step_key"], item["name"]} end)
   end
 
   def list_upstream_for_trigger(_, _), do: []
@@ -356,6 +339,176 @@ defmodule WallyWest.Artifacts do
 
   def open_upstream_stream(_, _, _), do: {:error, :not_found}
 
+  @doc """
+  Emite URL pré-assinada `PUT` (300s) para upload direto do Runner ao S3 quando
+  `WallyWest.ArtifactS3.enabled?()` for `true`, ou `%{"direct_s3" => false}` caso contrário.
+  """
+  def presign_lease_upload(
+        %{trigger_id: tid, step_key: skey},
+        requested_name,
+        size_bytes,
+        sha256
+      )
+      when is_binary(tid) and is_binary(skey) do
+    max_bytes = max_artifact_bytes()
+
+    cond do
+      not safe_segment?(tid) or not safe_segment?(skey) ->
+        {:error, :invalid_artifact_name}
+
+      not valid_artifact_name?(requested_name) ->
+        {:error, :invalid_artifact_name}
+
+      not is_integer(size_bytes) or size_bytes < 0 ->
+        {:error, :unprocessable}
+
+      size_bytes > max_bytes ->
+        {:error, :artifact_too_large}
+
+      not valid_sha256_hex?(sha256) ->
+        {:error, :artifact_sha256_mismatch}
+
+      WallyWest.ArtifactS3.enabled?() ->
+        key = object_key(tid, skey, requested_name)
+
+        case WallyWest.ArtifactS3.presign_url(:put, key, expires_in: @presign_ttl_seconds) do
+          {:ok, %{"url" => upload_url, "expires_in" => ttl}} ->
+            {:ok,
+             %{
+               "direct_s3" => true,
+               "upload_url" => upload_url,
+               "object_key" => key,
+               "expires_in" => ttl,
+               "max_bytes" => max_bytes
+             }}
+
+          _ ->
+            {:ok, %{"direct_s3" => false, "max_bytes" => max_bytes}}
+        end
+
+      true ->
+        {:ok, %{"direct_s3" => false, "max_bytes" => max_bytes}}
+    end
+  end
+
+  def presign_lease_upload(_, _, _, _), do: {:error, :invalid_artifact_name}
+
+  @doc """
+  Confirma upload direto ao S3: valida via `HEAD` que o objeto existe no S3 com tamanho exato,
+  grava o sidecar `<key>.sha256` no S3 e persiste o metadado (em PostgreSQL `wally_artifacts_meta`
+  e/ou manifesto leve local `.<name>.meta.json` em modo `:dets`).
+  """
+  def commit_lease_upload(
+        %{trigger_id: tid, step_key: skey},
+        requested_name,
+        size_bytes,
+        sha256
+      )
+      when is_binary(tid) and is_binary(skey) do
+    max_bytes = max_artifact_bytes()
+
+    cond do
+      not safe_segment?(tid) or not safe_segment?(skey) ->
+        {:error, :invalid_artifact_name}
+
+      not valid_artifact_name?(requested_name) ->
+        {:error, :invalid_artifact_name}
+
+      not is_integer(size_bytes) or size_bytes < 0 ->
+        {:error, :unprocessable}
+
+      size_bytes > max_bytes ->
+        {:error, :artifact_too_large}
+
+      not valid_sha256_hex?(sha256) ->
+        {:error, :artifact_sha256_mismatch}
+
+      not WallyWest.ArtifactS3.enabled?() ->
+        {:error, :service_unavailable}
+
+      true ->
+        clean_sha = normalize_sha256(sha256)
+        key = object_key(tid, skey, requested_name)
+
+        case WallyWest.ArtifactS3.head_object(key) do
+          {:error, :not_found} ->
+            {:error, :not_found}
+
+          {:ok, %{size_bytes: actual_size}} when actual_size > max_bytes ->
+            {:error, :artifact_too_large}
+
+          {:ok, %{size_bytes: actual_size}} when actual_size != size_bytes ->
+            {:error, :unprocessable}
+
+          {:ok, %{size_bytes: ^size_bytes}} ->
+            case WallyWest.ArtifactS3.put_binary(key <> ".sha256", clean_sha <> "\n") do
+              {:error, _reason} ->
+                {:error, :service_unavailable}
+
+              _ ->
+                if storage_postgres?() do
+                  _ = pg_put_artifact_meta(tid, skey, requested_name, size_bytes, clean_sha, "s3")
+                else
+                  _ = write_local_s3_manifest(tid, skey, requested_name, size_bytes, clean_sha)
+                end
+
+                {:ok,
+                 %{
+                   "name" => requested_name,
+                   "size_bytes" => size_bytes,
+                   "sha256" => clean_sha,
+                   "storage" => "s3"
+                 }}
+            end
+
+          {:error, _reason} ->
+            {:error, :service_unavailable}
+        end
+    end
+  end
+
+  def commit_lease_upload(_, _, _, _), do: {:error, :invalid_artifact_name}
+
+  @doc """
+  Emite URL pré-assinada `GET` (300s) + `sha256` esperado para download direto de
+  `upstream_artifacts` pelo Runner quando o objeto está disponível no S3.
+  """
+  def presign_upstream_download(trigger_id, step_key, requested_name)
+      when is_binary(trigger_id) and is_binary(step_key) do
+    cond do
+      not valid_artifact_name?(requested_name) ->
+        {:error, :invalid_artifact_name}
+
+      not safe_segment?(trigger_id) or not safe_segment?(step_key) ->
+        {:error, :not_found}
+
+      WallyWest.ArtifactS3.enabled?() ->
+        key = object_key(trigger_id, step_key, requested_name)
+
+        with {:ok, %{size_bytes: size}} <- WallyWest.ArtifactS3.head_object(key),
+             {:ok, expected_sha} <- resolve_expected_sha256(trigger_id, step_key, requested_name),
+             {:ok, %{"url" => dl_url, "expires_in" => ttl}} <-
+               WallyWest.ArtifactS3.presign_url(:get, key, expires_in: @presign_ttl_seconds) do
+          {:ok,
+           %{
+             "direct_s3" => true,
+             "download_url" => dl_url,
+             "sha256" => expected_sha,
+             "size_bytes" => size,
+             "expires_in" => ttl
+           }}
+        else
+          _ ->
+            {:ok, %{"direct_s3" => false}}
+        end
+
+      true ->
+        {:ok, %{"direct_s3" => false}}
+    end
+  end
+
+  def presign_upstream_download(_, _, _), do: {:error, :not_found}
+
   def receive_lease_artifact(
         %{trigger_id: tid, step_key: skey},
         requested_name,
@@ -375,6 +528,8 @@ defmodule WallyWest.Artifacts do
            :ok <- ensure_safe_step_dir(run_path, step_path),
            true <- safe_dest_stat?(File.lstat(dest)) do
         stream_to_verified_dest(
+          tid,
+          skey,
           dest,
           requested_name,
           expected_sha256,
@@ -392,6 +547,8 @@ defmodule WallyWest.Artifacts do
     do: {:error, :invalid_artifact_name, reader_state}
 
   defp stream_to_verified_dest(
+         tid,
+         skey,
          dest,
          safe_name,
          expected_sha256,
@@ -425,7 +582,8 @@ defmodule WallyWest.Artifacts do
                      :file.rename(String.to_charlist(tmp), String.to_charlist(dest)) == :ok do
                   _ = :file.change_mode(String.to_charlist(dest), 0o644)
                   _ = write_sidecar(dest, actual_sha256)
-                  _ = maybe_upload(dest)
+                  _ = maybe_upload(dest, actual_sha256)
+                  _ = maybe_record_pg_meta(tid, skey, safe_name, total_bytes, actual_sha256)
 
                   {:ok,
                    %{
@@ -502,7 +660,7 @@ defmodule WallyWest.Artifacts do
       trimmed == "" ->
         :ok
 
-      Regex.match?(~r/\A[0-9a-f]{64}\z/, trimmed) and trimmed == actual ->
+      Regex.match?(@sha256_hex_regex, trimmed) and trimmed == actual ->
         :ok
 
       true ->
@@ -522,14 +680,23 @@ defmodule WallyWest.Artifacts do
 
   @doc """
   Grava o SHA-256 do artefato recém-copiado e, se o backend S3 estiver ligado,
-  envia o objeto. Sem variáveis S3 não há chamada de rede.
+  envia o objeto em streaming. Sem variáveis S3 não há chamada de rede.
   """
   def persist_archived(file_path) when is_binary(file_path) do
     with true <- inside_root?(file_path, base_dir()),
-         {:ok, %File.Stat{type: :regular}} <- File.lstat(file_path),
+         {:ok, %File.Stat{type: :regular, size: size}} <- File.lstat(file_path),
          hash when is_binary(hash) <- sha256_file(file_path),
          :ok <- write_sidecar(file_path, hash) do
-      _ = maybe_upload(file_path)
+      _ = maybe_upload(file_path, hash)
+
+      case parse_artifact_path_parts(file_path) do
+        {:ok, tid, skey, name} ->
+          _ = maybe_record_pg_meta(tid, skey, name, size, hash)
+
+        :error ->
+          :ok
+      end
+
       {:ok, hash}
     else
       _ -> {:error, :invalid_artifact}
@@ -539,10 +706,235 @@ defmodule WallyWest.Artifacts do
   def persist_archived(_), do: {:error, :invalid_artifact}
 
   def sidecar_name?(name) when is_binary(name) do
-    String.starts_with?(name, ".") and String.ends_with?(name, ".sha256")
+    String.starts_with?(name, ".") and
+      (String.ends_with?(name, ".sha256") or String.ends_with?(name, ".meta.json"))
   end
 
   def sidecar_name?(_), do: false
+
+  # --- Local + Manifest + S3 Resolution ---
+
+  defp local_step_artifact_names(tid, skey) do
+    with {:ok, run_path, step_path} <- step_dir(tid, skey),
+         {:ok, %File.Stat{type: :directory}} <- File.lstat(run_path),
+         {:ok, %File.Stat{type: :directory}} <- File.lstat(step_path),
+         {:ok, entries} <- File.ls(step_path) do
+      Enum.reduce(entries, MapSet.new(), fn entry, acc ->
+        cond do
+          valid_artifact_name?(entry) and
+              match?({:ok, %File.Stat{type: :regular}}, File.lstat(Path.join(step_path, entry))) ->
+            MapSet.put(acc, entry)
+
+          true ->
+            case parse_meta_filename(entry) do
+              {:ok, art_name} ->
+                if match?(
+                     {:ok, %File.Stat{type: :regular}},
+                     File.lstat(Path.join(step_path, entry))
+                   ) do
+                  MapSet.put(acc, art_name)
+                else
+                  acc
+                end
+
+              :error ->
+                acc
+            end
+        end
+      end)
+    else
+      _ -> MapSet.new()
+    end
+  end
+
+  defp local_step_items_map(tid, skey) do
+    with {:ok, run_path, step_path} <- step_dir(tid, skey),
+         {:ok, %File.Stat{type: :directory}} <- File.lstat(run_path),
+         {:ok, %File.Stat{type: :directory}} <- File.lstat(step_path),
+         {:ok, entries} <- File.ls(step_path) do
+      regular_map =
+        Enum.reduce(entries, %{}, fn entry, acc ->
+          if valid_artifact_name?(entry) do
+            file_path = Path.join(step_path, entry)
+
+            case File.lstat(file_path) do
+              {:ok, %File.Stat{type: :regular, size: size}} ->
+                Map.put(acc, entry, %{
+                  name: entry,
+                  size_bytes: size,
+                  sha256: fingerprint_for(file_path)
+                })
+
+              _ ->
+                acc
+            end
+          else
+            acc
+          end
+        end)
+
+      Enum.reduce(entries, regular_map, fn entry, acc ->
+        case parse_meta_filename(entry) do
+          {:ok, art_name} ->
+            if Map.has_key?(acc, art_name) do
+              acc
+            else
+              case read_meta_manifest(Path.join(step_path, entry), art_name) do
+                {:ok, item} -> Map.put(acc, art_name, item)
+                :error -> acc
+              end
+            end
+
+          :error ->
+            acc
+        end
+      end)
+    else
+      _ -> %{}
+    end
+  end
+
+  defp local_upstream_items_map(trigger_id, exclude_step_key) do
+    with {:ok, run_path} <- run_dir(trigger_id),
+         {:ok, %File.Stat{type: :directory}} <- File.lstat(run_path),
+         {:ok, step_entries} <- File.ls(run_path) do
+      step_entries
+      |> Enum.filter(&(safe_segment?(&1) and &1 != exclude_step_key))
+      |> Enum.sort()
+      |> Enum.reduce(%{}, fn sk, acc ->
+        tid_items = local_step_items_map(trigger_id, sk)
+
+        Enum.reduce(tid_items, acc, fn {fname, meta}, inner_acc ->
+          Map.put(inner_acc, {sk, fname}, %{
+            "step_key" => sk,
+            "name" => fname,
+            "size_bytes" => meta.size_bytes,
+            "sha256" => meta.sha256
+          })
+        end)
+      end)
+    else
+      _ -> %{}
+    end
+  end
+
+  defp parse_meta_filename(entry) when is_binary(entry) do
+    if String.starts_with?(entry, ".") and String.ends_with?(entry, ".meta.json") and
+         byte_size(entry) > 11 do
+      art_name = binary_part(entry, 1, byte_size(entry) - 11)
+      if valid_artifact_name?(art_name), do: {:ok, art_name}, else: :error
+    else
+      :error
+    end
+  end
+
+  defp read_meta_manifest(meta_path, expected_name) do
+    with {:ok, %File.Stat{type: :regular, size: sz}} when sz > 0 and sz <= 4096 <-
+           File.lstat(meta_path),
+         {:ok, raw} <- File.read(meta_path),
+         {:ok, decoded} when is_map(decoded) <- Jason.decode(raw),
+         name when name == expected_name <- decoded["name"] || expected_name,
+         size when is_integer(size) and size >= 0 <- decoded["size_bytes"],
+         sha when is_binary(sha) <- decoded["sha256"],
+         true <- valid_sha256_hex?(sha) do
+      {:ok, %{name: expected_name, size_bytes: size, sha256: normalize_sha256(sha)}}
+    else
+      _ -> :error
+    end
+  end
+
+  defp write_local_s3_manifest(tid, skey, requested_name, size_bytes, clean_sha) do
+    with {:ok, run_path, step_path} <- step_dir(tid, skey),
+         dest = Path.join(step_path, requested_name),
+         true <- inside_root?(dest, base_dir()),
+         :ok <- ensure_safe_step_dir(run_path, step_path) do
+      meta_path = Path.join(step_path, "." <> requested_name <> ".meta.json")
+
+      payload =
+        Jason.encode!(%{
+          "name" => requested_name,
+          "size_bytes" => size_bytes,
+          "sha256" => clean_sha,
+          "s3_only" => true
+        })
+
+      if inside_root?(meta_path, base_dir()) do
+        _ = File.write(meta_path, payload <> "\n")
+      end
+
+      _ = write_sidecar(dest, clean_sha)
+      :ok
+    else
+      _ -> :ok
+    end
+  end
+
+  defp resolve_expected_sha256(tid, skey, requested_name) do
+    from_pg =
+      if storage_postgres?() do
+        case pg_get_artifact_meta(tid, skey, requested_name) do
+          %{sha256: sha} when is_binary(sha) ->
+            if valid_sha256_hex?(sha), do: {:ok, normalize_sha256(sha)}, else: :error
+
+          _ ->
+            :error
+        end
+      else
+        :error
+      end
+
+    case from_pg do
+      {:ok, _} = ok ->
+        ok
+
+      :error ->
+        case resolve_local_expected_sha256(tid, skey, requested_name) do
+          {:ok, _} = ok ->
+            ok
+
+          :error ->
+            fetch_s3_sidecar_sha256(object_key(tid, skey, requested_name))
+        end
+    end
+  end
+
+  defp resolve_local_expected_sha256(tid, skey, requested_name) do
+    with {:ok, _run_path, step_path} <- step_dir(tid, skey),
+         {:ok, %File.Stat{type: :directory}} <- File.lstat(step_path) do
+      dest = Path.join(step_path, requested_name)
+      meta_path = Path.join(step_path, "." <> requested_name <> ".meta.json")
+
+      case read_sidecar(dest) do
+        {:ok, sha} ->
+          {:ok, sha}
+
+        :error ->
+          case read_meta_manifest(meta_path, requested_name) do
+            {:ok, %{sha256: sha}} ->
+              {:ok, sha}
+
+            :error ->
+              case File.lstat(dest) do
+                {:ok, %File.Stat{type: :regular}} -> {:ok, sha256_file(dest)}
+                _ -> :error
+              end
+          end
+      end
+    else
+      _ -> :error
+    end
+  end
+
+  defp fetch_s3_sidecar_sha256(key) do
+    case WallyWest.ArtifactS3.get_object(key <> ".sha256") do
+      {:ok, raw_hash} when is_binary(raw_hash) ->
+        expected = normalize_sha256(raw_hash)
+        if valid_sha256_hex?(expected), do: {:ok, expected}, else: :error
+
+      _ ->
+        :error
+    end
+  end
 
   defp open_local_or_s3(tid, skey, requested_name) do
     case open_local(tid, skey, requested_name) do
@@ -581,16 +973,42 @@ defmodule WallyWest.Artifacts do
     if WallyWest.ArtifactS3.enabled?() do
       key = object_key(tid, skey, requested_name)
 
-      with {:ok, body} <- WallyWest.ArtifactS3.get_object(key),
-           {:ok, verified_hash} <- verify_s3_sha256(key, body),
-           {:ok, run_path, step_path} <- step_dir(tid, skey),
-           true <- inside_root?(Path.join(step_path, requested_name), base_dir()),
+      with {:ok, run_path, step_path} <- step_dir(tid, skey),
+           dest = Path.join(step_path, requested_name),
+           true <- inside_root?(dest, base_dir()),
            true <- valid_artifact_name?(requested_name),
-           :ok <- ensure_safe_step_dir(run_path, step_path) do
-        dest = Path.join(step_path, requested_name)
-        atomic_write_verified_artifact(dest, body, verified_hash)
+           :ok <- ensure_safe_step_dir(run_path, step_path),
+           true <- safe_dest_stat?(File.lstat(dest)) do
+        tmp_dest = Path.join(step_path, "." <> requested_name <> ".tmp-" <> WallyWest.Ids.new())
+
+        case WallyWest.ArtifactS3.stream_get_to_file(key, tmp_dest, max_artifact_bytes()) do
+          {:ok, %{sha256: actual_sha}} ->
+            case resolve_s3_verification_sha(tid, skey, requested_name, key) do
+              {:ok, ^actual_sha} ->
+                if safe_dest_stat?(File.lstat(dest)) and
+                     :file.rename(String.to_charlist(tmp_dest), String.to_charlist(dest)) == :ok do
+                  _ = :file.change_mode(String.to_charlist(dest), 0o644)
+                  _ = write_sidecar(dest, actual_sha)
+                  :ok
+                else
+                  _ = File.rm(tmp_dest)
+                  {:error, :not_found}
+                end
+
+              _ ->
+                _ = File.rm(tmp_dest)
+                {:error, :corrupt_artifact}
+            end
+
+          {:error, :too_large} ->
+            _ = File.rm(tmp_dest)
+            {:error, :corrupt_artifact}
+
+          {:error, _} ->
+            _ = File.rm(tmp_dest)
+            {:error, :not_found}
+        end
       else
-        {:error, :corrupt_artifact} -> {:error, :corrupt_artifact}
         _ -> {:error, :not_found}
       end
     else
@@ -598,20 +1016,23 @@ defmodule WallyWest.Artifacts do
     end
   end
 
-  defp verify_s3_sha256(key, body) when is_binary(key) and is_binary(body) do
-    case WallyWest.ArtifactS3.get_object(key <> ".sha256") do
-      {:ok, raw_hash} when is_binary(raw_hash) ->
-        expected = raw_hash |> String.trim() |> String.downcase()
+  defp resolve_s3_verification_sha(tid, skey, requested_name, key) do
+    case fetch_s3_sidecar_sha256(key) do
+      {:ok, _} = ok ->
+        ok
 
-        if Regex.match?(~r/\A[0-9a-f]{64}\z/, expected) do
-          actual = :crypto.hash(:sha256, body) |> Base.encode16(case: :lower)
-          if actual == expected, do: {:ok, actual}, else: {:error, :corrupt_artifact}
+      :error ->
+        if storage_postgres?() do
+          case pg_get_artifact_meta(tid, skey, requested_name) do
+            %{sha256: sha} when is_binary(sha) ->
+              if valid_sha256_hex?(sha), do: {:ok, normalize_sha256(sha)}, else: :error
+
+            _ ->
+              :error
+          end
         else
-          {:error, :corrupt_artifact}
+          :error
         end
-
-      _ ->
-        {:error, :corrupt_artifact}
     end
   end
 
@@ -635,53 +1056,16 @@ defmodule WallyWest.Artifacts do
     end
   end
 
-  defp atomic_write_verified_artifact(dest, body, verified_hash) do
-    if safe_dest_stat?(File.lstat(dest)) do
-      tmp =
-        Path.join(
-          Path.dirname(dest),
-          "." <> Path.basename(dest) <> ".tmp-" <> WallyWest.Ids.new()
-        )
-
-      case :file.open(tmp, [:write, :raw, :exclusive, :binary]) do
-        {:ok, io} ->
-          try do
-            File.chmod!(tmp, 0o600)
-            :ok = :file.write(io, body)
-            :ok = :file.close(io)
-            File.rename!(tmp, dest)
-            _ = write_sidecar(dest, verified_hash)
-            :ok
-          rescue
-            _ ->
-              _ = :file.close(io)
-              _ = File.rm(tmp)
-              {:error, :not_found}
-          end
-
-        {:error, _} ->
-          {:error, :not_found}
-      end
-    else
-      {:error, :not_found}
-    end
-  end
-
   defp safe_dest_stat?({:error, :enoent}), do: true
   defp safe_dest_stat?({:ok, %File.Stat{type: :regular}}), do: true
   defp safe_dest_stat?(_), do: false
 
-  defp maybe_upload(file_path) do
+  defp maybe_upload(file_path, sha256) do
     if WallyWest.ArtifactS3.enabled?() do
       case object_key_from_path(file_path) do
         {:ok, key} ->
           _ = WallyWest.ArtifactS3.put_file(key, file_path)
-          sidecar = sidecar_path(file_path)
-
-          if File.regular?(sidecar) do
-            _ = WallyWest.ArtifactS3.put_file(key <> ".sha256", sidecar)
-          end
-
+          _ = WallyWest.ArtifactS3.put_binary(key <> ".sha256", sha256 <> "\n")
           :ok
 
         :error ->
@@ -694,21 +1078,33 @@ defmodule WallyWest.Artifacts do
 
   defp object_key(tid, skey, name), do: tid <> "/" <> skey <> "/" <> name
 
-  defp object_key_from_path(file_path) do
+  defp parse_artifact_path_parts(file_path) do
     expanded = Path.expand(file_path)
     base = Path.expand(base_dir())
 
     if String.starts_with?(expanded, base <> "/") do
       rel = Path.relative_to(expanded, base)
-      parts = Path.split(rel)
 
-      if length(parts) == 3 and Enum.all?(parts, &safe_segment?/1) do
-        {:ok, Enum.join(parts, "/")}
-      else
-        :error
+      case Path.split(rel) do
+        [tid, skey, name] ->
+          if safe_segment?(tid) and safe_segment?(skey) and valid_artifact_name?(name) do
+            {:ok, tid, skey, name}
+          else
+            :error
+          end
+
+        _ ->
+          :error
       end
     else
       :error
+    end
+  end
+
+  defp object_key_from_path(file_path) do
+    case parse_artifact_path_parts(file_path) do
+      {:ok, tid, skey, name} -> {:ok, object_key(tid, skey, name)}
+      :error -> :error
     end
   end
 
@@ -726,13 +1122,8 @@ defmodule WallyWest.Artifacts do
       {:ok, %File.Stat{type: :regular}} ->
         case File.read(sidecar) do
           {:ok, raw} ->
-            hash = raw |> String.trim() |> String.downcase()
-
-            if Regex.match?(~r/\A[0-9a-f]{64}\z/, hash) do
-              {:ok, hash}
-            else
-              :error
-            end
+            hash = normalize_sha256(raw)
+            if valid_sha256_hex?(hash), do: {:ok, hash}, else: :error
 
           _ ->
             :error
@@ -767,6 +1158,16 @@ defmodule WallyWest.Artifacts do
     |> Base.encode16(case: :lower)
   end
 
+  defp valid_sha256_hex?(sha) when is_binary(sha) do
+    Regex.match?(@sha256_hex_regex, normalize_sha256(sha))
+  end
+
+  defp valid_sha256_hex?(_), do: false
+
+  defp normalize_sha256(sha) when is_binary(sha) do
+    sha |> String.trim() |> String.downcase()
+  end
+
   defp lookup_job(job_id) do
     if Process.whereis(WallyWest.Queue) do
       WallyWest.Queue.get_job(job_id)
@@ -774,4 +1175,188 @@ defmodule WallyWest.Artifacts do
       nil
     end
   end
+
+  # --- Storage.Postgres Multi-Controller Metadata Bridge ---
+
+  defp storage_postgres? do
+    Code.ensure_loaded?(WallyWest.Storage) and
+      function_exported?(WallyWest.Storage, :postgres?, 0) and
+      WallyWest.Storage.postgres?()
+  rescue
+    _ -> false
+  end
+
+  defp maybe_record_pg_meta(tid, skey, name, size_bytes, sha256) do
+    if storage_postgres?() do
+      backend = if WallyWest.ArtifactS3.enabled?(), do: "s3", else: "local"
+      pg_put_artifact_meta(tid, skey, name, size_bytes, sha256, backend)
+    else
+      :ok
+    end
+  end
+
+  defp pg_put_artifact_meta(tid, skey, name, size_bytes, sha256, backend) do
+    pg = WallyWest.Storage.Postgres
+
+    if Code.ensure_loaded?(pg) do
+      cond do
+        function_exported?(pg, :put_artifact_meta, 6) ->
+          apply(pg, :put_artifact_meta, [tid, skey, name, size_bytes, sha256, backend])
+
+        function_exported?(pg, :put_artifact_meta, 5) ->
+          apply(pg, :put_artifact_meta, [tid, skey, name, size_bytes, sha256])
+
+        function_exported?(pg, :put_artifact_meta, 4) ->
+          apply(pg, :put_artifact_meta, [
+            tid,
+            skey,
+            name,
+            %{size_bytes: size_bytes, sha256: sha256, storage_backend: backend}
+          ])
+
+        function_exported?(pg, :put_artifact_meta, 1) ->
+          apply(pg, :put_artifact_meta, [
+            %{
+              trigger_id: tid,
+              step_key: skey,
+              name: name,
+              size_bytes: size_bytes,
+              sha256: sha256,
+              storage_backend: backend
+            }
+          ])
+
+        true ->
+          :ok
+      end
+    else
+      :ok
+    end
+  rescue
+    _ -> :ok
+  end
+
+  defp pg_get_artifact_meta(tid, skey, name) do
+    pg = WallyWest.Storage.Postgres
+
+    if Code.ensure_loaded?(pg) and function_exported?(pg, :get_artifact_meta, 3) do
+      case apply(pg, :get_artifact_meta, [tid, skey, name]) do
+        {:ok, %{} = m} -> normalize_pg_step_item(m)
+        %{} = m -> normalize_pg_step_item(m)
+        _ -> nil
+      end
+    else
+      nil
+    end
+  rescue
+    _ -> nil
+  end
+
+  defp pg_list_artifacts_meta(tid, skey) do
+    pg = WallyWest.Storage.Postgres
+
+    if Code.ensure_loaded?(pg) and function_exported?(pg, :list_artifacts_meta, 2) do
+      raw =
+        case apply(pg, :list_artifacts_meta, [tid, skey]) do
+          {:ok, list} when is_list(list) -> list
+          list when is_list(list) -> list
+          _ -> []
+        end
+
+      Enum.flat_map(raw, fn item ->
+        case normalize_pg_step_item(item) do
+          %{} = norm -> [norm]
+          nil -> []
+        end
+      end)
+    else
+      []
+    end
+  rescue
+    _ -> []
+  end
+
+  defp pg_count_artifacts_meta(tid, skey) do
+    pg = WallyWest.Storage.Postgres
+
+    if Code.ensure_loaded?(pg) and function_exported?(pg, :count_artifacts_meta, 2) do
+      case apply(pg, :count_artifacts_meta, [tid, skey]) do
+        {:ok, n} when is_integer(n) and n >= 0 -> n
+        n when is_integer(n) and n >= 0 -> n
+        _ -> length(pg_list_artifacts_meta(tid, skey))
+      end
+    else
+      length(pg_list_artifacts_meta(tid, skey))
+    end
+  rescue
+    _ -> 0
+  end
+
+  defp pg_list_upstream_artifacts_meta(tid, exclude_step_key) do
+    pg = WallyWest.Storage.Postgres
+
+    raw =
+      cond do
+        Code.ensure_loaded?(pg) and function_exported?(pg, :list_upstream_artifacts_meta, 2) ->
+          case apply(pg, :list_upstream_artifacts_meta, [tid, exclude_step_key]) do
+            {:ok, list} when is_list(list) -> list
+            list when is_list(list) -> list
+            _ -> []
+          end
+
+        Code.ensure_loaded?(pg) and function_exported?(pg, :list_upstream_artifacts_meta, 1) ->
+          case apply(pg, :list_upstream_artifacts_meta, [tid]) do
+            {:ok, list} when is_list(list) -> list
+            list when is_list(list) -> list
+            _ -> []
+          end
+
+        true ->
+          []
+      end
+
+    Enum.flat_map(raw, fn item ->
+      case normalize_pg_upstream_item(item) do
+        %{} = norm -> [norm]
+        nil -> []
+      end
+    end)
+  rescue
+    _ -> []
+  end
+
+  defp normalize_pg_step_item(m) when is_map(m) do
+    name = Map.get(m, :name) || Map.get(m, "name")
+    size = Map.get(m, :size_bytes) || Map.get(m, "size_bytes")
+    sha = Map.get(m, :sha256) || Map.get(m, "sha256")
+
+    if valid_artifact_name?(name) and is_integer(size) and size >= 0 and valid_sha256_hex?(sha) do
+      %{name: name, size_bytes: size, sha256: normalize_sha256(sha)}
+    else
+      nil
+    end
+  end
+
+  defp normalize_pg_step_item(_), do: nil
+
+  defp normalize_pg_upstream_item(m) when is_map(m) do
+    sk = Map.get(m, :step_key) || Map.get(m, "step_key")
+    name = Map.get(m, :name) || Map.get(m, "name")
+    size = Map.get(m, :size_bytes) || Map.get(m, "size_bytes")
+    sha = Map.get(m, :sha256) || Map.get(m, "sha256")
+
+    if safe_segment?(sk) and valid_artifact_name?(name) and is_integer(size) and size >= 0 and
+         valid_sha256_hex?(sha) do
+      %{
+        "step_key" => sk,
+        "name" => name,
+        "size_bytes" => size,
+        "sha256" => normalize_sha256(sha)
+      }
+    else
+      nil
+    end
+  end
+
+  defp normalize_pg_upstream_item(_), do: nil
 end

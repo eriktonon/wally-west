@@ -13,6 +13,7 @@ defmodule WallyWest.PluginHost do
   @breaker_table :wally_west_plugin_breaker
   @delegations_table :wally_west_plugin_delegations
   @rate_table :wally_west_plugin_rate
+  @kv_registry_key "plugins:registry_json"
 
   @tick_ms 30_000
   @reverify_interval_s 900
@@ -108,6 +109,9 @@ defmodule WallyWest.PluginHost do
       mix_test_env?() ->
         false
 
+      WallyWest.Storage.postgres?() ->
+        is_nil(fetch_registry_from_postgres())
+
       true ->
         not File.exists?(plugins_json_path())
     end
@@ -193,6 +197,260 @@ defmodule WallyWest.PluginHost do
 
   def install_bundled(_, _, _),
     do: {:error, 404, :plugin_not_found, "plugin nativo não encontrado no catálogo", []}
+
+  @doc """
+  Alias de `install_package/3` para instalação de pacote `.tgz` com validação de assinatura Ed25519
+  (`WallyWest.PluginOci.verify_package_signature/3`) prévia à extração do tarball.
+  """
+  def install(tgz_bytes, expected_sha256, opts \\ []) when is_list(opts) do
+    install_package(tgz_bytes, expected_sha256, opts)
+  end
+
+  def install_package(tgz_bytes, expected_sha256, ctx, opts)
+      when (is_map(ctx) or is_nil(ctx)) and is_list(opts) do
+    install_package(tgz_bytes, expected_sha256, Keyword.put(opts, :ctx, ctx))
+  end
+
+  @doc """
+  Instala ou atualiza um pacote `.tgz` validando SHA-256 e assinatura Ed25519 ANTES de descompactar
+  qualquer byte, gravando `"signature_verified"`, `"signer_key_id"` e `"oci_ref"` no registro instalado.
+  """
+  def install_package(tgz_bytes, expected_sha256, opts \\ [])
+
+  def install_package(tgz_bytes, expected_sha256, opts)
+      when is_binary(tgz_bytes) and is_binary(expected_sha256) and is_list(opts) do
+    ensure_tables()
+    ctx = Keyword.get(opts, :ctx)
+    actor = build_install_actor(ctx, Keyword.get(opts, :claimed_actor))
+    expected = String.downcase(String.trim(expected_sha256))
+
+    cond do
+      disabled_by_env?() ->
+        {:error, 404, :plugin_not_found, "SDK de plugins desabilitado", []}
+
+      not install_enabled?() ->
+        {:error, 403, :install_disabled_by_operator,
+         "instalação de plugins desabilitada por WALLY_PLUGINS_INSTALL_ENABLED=0", []}
+
+      not Regex.match?(~r/\A[0-9a-f]{64}\z/, expected) ->
+        WallyWest.Audit.record(
+          actor,
+          "plugin.package.rejected",
+          "plugin",
+          "unknown",
+          nil,
+          "bad_request"
+        )
+
+        {:error, 400, :bad_request, "X-Wally-Package-Sha256 deve ser SHA-256 hex de 64 chars", []}
+
+      true ->
+        actual_sha = :crypto.hash(:sha256, tgz_bytes) |> Base.encode16(case: :lower)
+
+        if not Plug.Crypto.secure_compare(actual_sha, expected) do
+          WallyWest.Audit.record(
+            actor,
+            "plugin.package.rejected",
+            "plugin",
+            "unknown",
+            nil,
+            "package_sha256_mismatch"
+          )
+
+          {:error, 422, :package_sha256_mismatch,
+           "SHA-256 do pacote não confere com o digest esperado", []}
+        else
+          case WallyWest.PluginOci.verify_package_signature(tgz_bytes, actual_sha, opts) do
+            {:ok, %{verified: verified_bool, signer_key_id: kid}} ->
+              provenance = %{
+                "signature_verified" => verified_bool == true,
+                "signer_key_id" => kid,
+                "oci_ref" => Keyword.get(opts, :oci_ref)
+              }
+
+              :ets.insert(@plugins_table, {{:pending_provenance, actual_sha}, provenance})
+
+              try do
+                case WallyWest.PluginPackages.install_from_tgz(tgz_bytes, actual_sha, ctx, opts) do
+                  {:ok, 200, summary} ->
+                    {:ok, updated_summary} =
+                      GenServer.call(
+                        __MODULE__,
+                        {:attach_provenance, summary["id"], actual_sha, provenance},
+                        10_000
+                      )
+
+                    {:ok, 200, updated_summary}
+
+                  other ->
+                    other
+                end
+              after
+                :ets.delete(@plugins_table, {:pending_provenance, actual_sha})
+              end
+
+            {:error, :signature_required} ->
+              WallyWest.Audit.record(
+                actor,
+                "plugin.package.rejected",
+                "plugin",
+                "unknown",
+                nil,
+                "signature_required"
+              )
+
+              {:error, 422, :signature_required,
+               "assinatura Ed25519 obrigatória para instalação de pacotes de plugins", []}
+
+            {:error, code} ->
+              WallyWest.Audit.record(
+                actor,
+                "plugin.package.rejected",
+                "plugin",
+                "unknown",
+                nil,
+                to_string(code)
+              )
+
+              {:error, 422, :invalid_package_signature,
+               "assinatura Ed25519 do pacote inválida ou não confiável", []}
+          end
+        end
+    end
+  end
+
+  def install_package(_, _, _),
+    do: {:error, 400, :bad_request, "pacote .tgz ou SHA-256 inválido", []}
+
+  def install_from_oci(oci_ref, ctx, opts)
+      when (is_map(ctx) or is_nil(ctx)) and is_list(opts) do
+    install_from_oci(oci_ref, Keyword.put(opts, :ctx, ctx))
+  end
+
+  @doc """
+  Faz pull de um artefato OCI pinado por `@sha256:<64-hex>` (`WallyWest.PluginOci.pull_package_tarball/2`),
+  valida assinatura Ed25519 e instala o pacote gravando `"oci_ref"`.
+  """
+  def install_from_oci(oci_ref, opts \\ [])
+
+  def install_from_oci(oci_ref, opts) when is_binary(oci_ref) and is_list(opts) do
+    ensure_tables()
+    ctx = Keyword.get(opts, :ctx)
+    actor = build_install_actor(ctx, Keyword.get(opts, :claimed_actor))
+
+    cond do
+      disabled_by_env?() ->
+        {:error, 404, :plugin_not_found, "SDK de plugins desabilitado", []}
+
+      not install_enabled?() ->
+        {:error, 403, :install_disabled_by_operator,
+         "instalação de plugins desabilitada por WALLY_PLUGINS_INSTALL_ENABLED=0", []}
+
+      true ->
+        case WallyWest.PluginOci.pull_package_tarball(oci_ref, opts) do
+          {:ok, pulled} ->
+            expected_sha = Keyword.get(opts, :expected_sha256) || pulled.pkg_sha256
+
+            merged_opts =
+              opts
+              |> Keyword.put(:oci_ref, pulled.oci_ref)
+              |> maybe_put_opt(:signature, pulled.signature)
+              |> maybe_put_opt(:key_id, pulled.key_id)
+
+            install_package(pulled.tgz_bytes, expected_sha, merged_opts)
+
+          {:error, reason} ->
+            WallyWest.Audit.record(
+              actor,
+              "plugin.package.rejected",
+              "plugin",
+              "unknown",
+              nil,
+              to_string(reason)
+            )
+
+            {:error, oci_error_status(reason), reason, oci_error_message(reason), []}
+        end
+    end
+  end
+
+  def install_from_oci(_, _),
+    do: {:error, 422, :invalid_oci_ref, "referência OCI inválida", []}
+
+  defp maybe_put_opt(opts, key, val) do
+    case Keyword.get(opts, key) do
+      existing when is_binary(existing) and existing != "" -> opts
+      _ -> if(is_binary(val) and val != "", do: Keyword.put(opts, key, val), else: opts)
+    end
+  end
+
+  defp build_install_actor(nil, claimed) do
+    if is_binary(claimed) and String.trim(claimed) != "" do
+      String.slice(String.trim(claimed), 0, 80)
+    else
+      "system"
+    end
+  end
+
+  defp build_install_actor(ctx, claimed) do
+    base = WallyWest.Audit.actor_from_ctx(ctx)
+
+    cond do
+      is_binary(claimed) and String.trim(claimed) != "" and is_map(base) ->
+        Map.put(base, "claimed_actor", String.slice(String.trim(claimed), 0, 80))
+
+      is_binary(claimed) and String.trim(claimed) != "" ->
+        %{"actor" => base, "claimed_actor" => String.slice(String.trim(claimed), 0, 80)}
+
+      true ->
+        base
+    end
+  end
+
+  defp oci_error_status(:package_too_large), do: 413
+  defp oci_error_status(:unpinned_oci_digest), do: 422
+  defp oci_error_status(:invalid_oci_ref), do: 422
+  defp oci_error_status(:oci_registry_blocked), do: 422
+  defp oci_error_status(:https_required), do: 422
+  defp oci_error_status(:invalid_oci_manifest), do: 422
+  defp oci_error_status(:oci_layer_not_found), do: 422
+  defp oci_error_status(:oci_manifest_digest_mismatch), do: 422
+  defp oci_error_status(:oci_blob_digest_mismatch), do: 422
+  defp oci_error_status(:oci_unauthorized), do: 502
+  defp oci_error_status(:oci_forbidden), do: 502
+  defp oci_error_status(:oci_not_found), do: 404
+  defp oci_error_status(_), do: 502
+
+  defp oci_error_message(:unpinned_oci_digest),
+    do: "referência OCI exige digest imutável @sha256:<64-hex>"
+
+  defp oci_error_message(:invalid_oci_ref), do: "referência OCI inválida"
+
+  defp oci_error_message(:oci_registry_blocked),
+    do: "registro OCI bloqueado por política anti-SSRF"
+
+  defp oci_error_message(:https_required),
+    do: "registro OCI público exige transporte https://"
+
+  defp oci_error_message(:package_too_large),
+    do: "blob OCI do pacote excede o limite de 16 MiB"
+
+  defp oci_error_message(:oci_manifest_digest_mismatch),
+    do: "SHA-256 do manifesto OCI não confere com o digest pinado"
+
+  defp oci_error_message(:oci_blob_digest_mismatch),
+    do: "SHA-256 do blob .tgz não confere com o digest declarado na layer OCI"
+
+  defp oci_error_message(:oci_layer_not_found),
+    do: "manifesto OCI não contém layer .tgz compatível"
+
+  defp oci_error_message(:oci_not_found),
+    do: "artefato OCI não encontrado no registro"
+
+  defp oci_error_message(:oci_unauthorized),
+    do: "falha de autenticação no registro OCI"
+
+  defp oci_error_message(_), do: "falha ao baixar pacote do registro OCI"
 
   # --- Read API (direto da ETS, sem passar pelo GenServer) ---
 
@@ -702,6 +960,14 @@ defmodule WallyWest.PluginHost do
     end
   end
 
+  def reload_from_storage do
+    if Process.whereis(__MODULE__) && Process.whereis(__MODULE__) != self() do
+      GenServer.call(__MODULE__, :reload_from_storage, 15_000)
+    else
+      :ok
+    end
+  end
+
   def reset do
     if Process.whereis(__MODULE__) do
       GenServer.call(__MODULE__, :reset, 10_000)
@@ -729,11 +995,27 @@ defmodule WallyWest.PluginHost do
   end
 
   @impl true
-  def handle_call({:commit_installed, record, asset_map, audit_info}, _from, state) do
-    id = record["id"]
-    version = record["version"]
+  def handle_call({:commit_installed, raw_record, asset_map, audit_info}, _from, state) do
+    id = raw_record["id"]
+    version = raw_record["version"]
+    pkg_sha = raw_record["pkg_sha256"]
     old = lookup_record(id)
     now = now_unix()
+
+    provenance =
+      case :ets.lookup(@plugins_table, {:pending_provenance, pkg_sha}) do
+        [{_, prov}] when is_map(prov) ->
+          prov
+
+        _ ->
+          %{
+            "signature_verified" => raw_record["signature_verified"] == true,
+            "signer_key_id" => raw_record["signer_key_id"],
+            "oci_ref" => raw_record["oci_ref"]
+          }
+      end
+
+    record = Map.merge(raw_record, provenance)
 
     :ets.insert(@plugins_table, {{:plugin, id}, record})
     :ets.insert(@plugins_table, {{:asset_map, id, version}, asset_map})
@@ -745,6 +1027,7 @@ defmodule WallyWest.PluginHost do
     end
 
     # Retém no máximo 2 versões em disco (atual + 1 anterior)
+    mirror_local_pkg_to_postgres(id, version)
     prune_old_versions(record)
     persist_plugins_json!()
 
@@ -781,6 +1064,36 @@ defmodule WallyWest.PluginHost do
     end
 
     {:reply, {:ok, public_summary(record, true)}, state}
+  end
+
+  def handle_call({:attach_provenance, id, pkg_sha, provenance}, _from, state) do
+    case lookup_record(id) do
+      {:ok, %{"pkg_sha256" => ^pkg_sha} = rec} ->
+        updated =
+          rec
+          |> Map.put("signature_verified", provenance["signature_verified"] == true)
+          |> Map.put("signer_key_id", provenance["signer_key_id"])
+          |> then(fn r ->
+            if is_binary(provenance["oci_ref"]) do
+              Map.put(r, "oci_ref", provenance["oci_ref"])
+            else
+              r
+            end
+          end)
+
+        if updated != rec do
+          :ets.insert(@plugins_table, {{:plugin, id}, updated})
+          persist_plugins_json!()
+        end
+
+        {:reply, {:ok, public_summary(updated, true)}, state}
+
+      {:ok, rec} ->
+        {:reply, {:ok, public_summary(rec, true)}, state}
+
+      :error ->
+        {:reply, {:error, :plugin_not_found}, state}
+    end
   end
 
   def handle_call({:enable, id, params, actor}, _from, state) do
@@ -913,9 +1226,14 @@ defmodule WallyWest.PluginHost do
 
         _ = File.rm_rf(Path.join(plugins_dir(), id))
         _ = File.rm(package_tgz_path(id, rec["version"]))
+        delete_pkg_from_postgres(id, rec["version"])
+        _ = WallyWest.PluginStorage.purge_plugin(id)
 
         Enum.each(rec["previous"] || [], fn prev ->
-          if is_binary(prev["version"]), do: _ = File.rm(package_tgz_path(id, prev["version"]))
+          if is_binary(prev["version"]) do
+            _ = File.rm(package_tgz_path(id, prev["version"]))
+            delete_pkg_from_postgres(id, prev["version"])
+          end
         end)
 
         persist_plugins_json!()
@@ -1092,8 +1410,23 @@ defmodule WallyWest.PluginHost do
     {:reply, :ok, state}
   end
 
+  def handle_call(:reload_from_storage, _from, state) do
+    ensure_tables()
+
+    :ets.select_delete(@plugins_table, [
+      {{{:plugin, :_}, :_}, [], [true]},
+      {{{:asset_map, :_, :_}, :_}, [], [true]},
+      {{{:api_key_prefix, :_}, :_}, [], [true]},
+      {{{:highest_seen, :_}, :_}, [], [true]}
+    ])
+
+    load_and_reconcile_plugins(from_invalidation?: true)
+    {:reply, :ok, state}
+  end
+
   def handle_call(:reset, _from, state) do
     ensure_tables()
+    existing_records = all_records()
     :ets.delete_all_objects(@plugins_table)
     :ets.delete_all_objects(@breaker_table)
     :ets.delete_all_objects(@delegations_table)
@@ -1103,6 +1436,25 @@ defmodule WallyWest.PluginHost do
     _ = File.rm_rf(packages_dir())
     _ = File.mkdir_p(plugins_dir())
     _ = File.mkdir_p(packages_dir())
+    _ = WallyWest.PluginStorage.reset_for_test!()
+
+    if WallyWest.Storage.postgres?() do
+      Enum.each(existing_records, fn rec ->
+        delete_pkg_from_postgres(rec["id"], rec["version"])
+
+        Enum.each(rec["previous"] || [], fn prev ->
+          if is_binary(prev["version"]), do: delete_pkg_from_postgres(rec["id"], prev["version"])
+        end)
+      end)
+
+      delete_kv_from_postgres(@kv_registry_key)
+      delete_kv_from_postgres("plugins.json")
+      delete_kv_from_postgres("plugin_sts:keys_v1")
+      delete_kv_from_postgres("plugin-sts-keys.json")
+      delete_kv_from_postgres("plugin-sts-keys")
+      broadcast_plugin_host_invalidation()
+    end
+
     {:ok, _} = WallyWest.PluginSts.load_or_init!()
     {:reply, :ok, state}
   end
@@ -1160,7 +1512,12 @@ defmodule WallyWest.PluginHost do
     sweep_delegations()
     sweep_rate_buckets()
     sweep_highest_seen()
-    _ = WallyWest.PluginSts.maybe_auto_rotate!()
+
+    _ =
+      WallyWest.ClusterLease.with_lease("plugin_sts_auto_rotate", 30_000, fn _epoch ->
+        WallyWest.PluginSts.maybe_auto_rotate!()
+      end)
+
     run_health_checks()
     schedule_tick()
     {:noreply, state}
@@ -1400,6 +1757,10 @@ defmodule WallyWest.PluginHost do
     expected_size = meta["size"]
     expected_sha = meta["sha256"]
 
+    if WallyWest.Storage.postgres?() and not File.regular?(full_path) do
+      _ = ensure_local_extracted_from_postgres(rec)
+    end
+
     with {:ok, %File.Stat{type: :regular, size: ^expected_size}} <- File.lstat(full_path),
          {:ok, body} <- File.read(full_path) do
       now = now_unix()
@@ -1507,8 +1868,20 @@ defmodule WallyWest.PluginHost do
 
   # --- Persistence & Reconcile ---
 
-  defp load_and_reconcile_plugins do
-    case File.read(plugins_json_path()) do
+  defp load_and_reconcile_plugins(opts \\ []) do
+    from_invalidation? = Keyword.get(opts, :from_invalidation?, false) == true
+
+    raw_res =
+      if WallyWest.Storage.postgres?() do
+        case fetch_registry_from_postgres() do
+          bin when is_binary(bin) and bin != "" -> {:ok, bin}
+          _ -> File.read(plugins_json_path())
+        end
+      else
+        File.read(plugins_json_path())
+      end
+
+    case raw_res do
       {:ok, raw} ->
         case Jason.decode(raw) do
           {:ok, %{"v" => 1, "plugins" => list} = data} when is_list(list) ->
@@ -1522,7 +1895,7 @@ defmodule WallyWest.PluginHost do
             end)
 
             Enum.each(list, &reconcile_record/1)
-            persist_plugins_json!()
+            persist_plugins_json!(sync_postgres?: not from_invalidation?, broadcast?: false)
 
           _ ->
             :ok
@@ -1532,7 +1905,9 @@ defmodule WallyWest.PluginHost do
         :ok
     end
 
-    seed_bundled_if_needed()
+    unless from_invalidation? do
+      seed_bundled_if_needed()
+    end
   end
 
   defp read_valid_bundled_packages do
@@ -1587,82 +1962,103 @@ defmodule WallyWest.PluginHost do
 
   defp seed_bundled_if_needed do
     if seed_bundled_enabled?() do
-      entries = read_valid_bundled_packages()
-
-      seeded_count =
-        Enum.reduce(entries, 0, fn %{
-                                     manifest: manifest,
-                                     asset_map: asset_map,
-                                     pkg_sha256: sha,
-                                     bytes: bytes
-                                   },
-                                   acc ->
-          id = manifest["id"]
-          ver = manifest["version"]
-
-          case lookup_record(id) do
-            {:ok, _existing} ->
-              acc
-
-            :error ->
-              if plugin_count() < @max_plugins and
-                   WallyWest.PluginPackages.validate_backend_url_on_install(manifest["backend"]) ==
-                     :ok and
-                   seed_place_bundled_files(id, ver, bytes, sha) == :ok do
-                now_iso = iso_now()
-                now = now_unix()
-
-                record = %{
-                  "id" => id,
-                  "version" => ver,
-                  "pkg_sha256" => sha,
-                  "state" => "disabled",
-                  "bundled" => true,
-                  "pin_to_menu" => false,
-                  "isolation_effective" => "sandboxed",
-                  "granted" => [],
-                  "pipeline_scope" => nil,
-                  "backend_ack" => nil,
-                  "api_key" => nil,
-                  "webhook_secret" => nil,
-                  "webhook_secret_prev" => nil,
-                  "webhook_prev_expires_at" => nil,
-                  "needs_reconsent" => false,
-                  "reconsent_reasons" => [],
-                  "needs_credentials_rotate" => false,
-                  "webhooks_paused" => false,
-                  "installed_at" => now_iso,
-                  "installed_by" => "system",
-                  "enabled_at" => nil,
-                  "previous" => [],
-                  "manifest" => manifest
-                }
-
-                :ets.insert(@plugins_table, {{:plugin, id}, record})
-                :ets.insert(@plugins_table, {{:asset_map, id, ver}, asset_map})
-                :ets.insert(@plugins_table, {{:highest_seen, id}, {ver, now}})
-
-                if Process.whereis(WallyWest.Audit) do
-                  WallyWest.Audit.record(
-                    "system",
-                    "plugin.install",
-                    "plugin",
-                    id,
-                    nil,
-                    record_hash(record)
-                  )
-                end
-
-                acc + 1
-              else
-                acc
-              end
+      _ =
+        WallyWest.ClusterLease.with_lease("plugin_seed_bundled", 15_000, fn _epoch ->
+          if seed_bundled_enabled?() do
+            do_seed_bundled()
           end
-        end)
 
-      if seeded_count > 0 or (entries != [] and not File.exists?(plugins_json_path())) do
-        persist_plugins_json!()
+          :ok
+        end)
+    end
+
+    :ok
+  end
+
+  defp do_seed_bundled do
+    entries = read_valid_bundled_packages()
+
+    seeded_count =
+      Enum.reduce(entries, 0, fn %{
+                                   manifest: manifest,
+                                   asset_map: asset_map,
+                                   pkg_sha256: sha,
+                                   bytes: bytes
+                                 },
+                                 acc ->
+        id = manifest["id"]
+        ver = manifest["version"]
+
+        case lookup_record(id) do
+          {:ok, _existing} ->
+            acc
+
+          :error ->
+            if plugin_count() < @max_plugins and
+                 WallyWest.PluginPackages.validate_backend_url_on_install(manifest["backend"]) ==
+                   :ok and
+                 seed_place_bundled_files(id, ver, bytes, sha) == :ok do
+              now_iso = iso_now()
+              now = now_unix()
+
+              record = %{
+                "id" => id,
+                "version" => ver,
+                "pkg_sha256" => sha,
+                "state" => "disabled",
+                "bundled" => true,
+                "pin_to_menu" => false,
+                "isolation_effective" => "sandboxed",
+                "granted" => [],
+                "pipeline_scope" => nil,
+                "backend_ack" => nil,
+                "api_key" => nil,
+                "webhook_secret" => nil,
+                "webhook_secret_prev" => nil,
+                "webhook_prev_expires_at" => nil,
+                "needs_reconsent" => false,
+                "reconsent_reasons" => [],
+                "needs_credentials_rotate" => false,
+                "webhooks_paused" => false,
+                "installed_at" => now_iso,
+                "installed_by" => "system",
+                "enabled_at" => nil,
+                "previous" => [],
+                "manifest" => manifest
+              }
+
+              :ets.insert(@plugins_table, {{:plugin, id}, record})
+              :ets.insert(@plugins_table, {{:asset_map, id, ver}, asset_map})
+              :ets.insert(@plugins_table, {{:highest_seen, id}, {ver, now}})
+              mirror_pkg_bytes_to_postgres(id, ver, bytes)
+
+              if Process.whereis(WallyWest.Audit) do
+                WallyWest.Audit.record(
+                  "system",
+                  "plugin.install",
+                  "plugin",
+                  id,
+                  nil,
+                  record_hash(record)
+                )
+              end
+
+              acc + 1
+            else
+              acc
+            end
+        end
+      end)
+
+    empty_storage? =
+      if WallyWest.Storage.postgres?() do
+        is_nil(fetch_registry_from_postgres())
+      else
+        not File.exists?(plugins_json_path())
       end
+
+    if seeded_count > 0 or (entries != [] and empty_storage?) do
+      persist_plugins_json!()
     end
 
     :ok
@@ -1748,6 +2144,9 @@ defmodule WallyWest.PluginHost do
       File.regular?(tgz_path) ->
         reextract_from_tgz(rec, tgz_path, ver_dir)
 
+      WallyWest.Storage.postgres?() ->
+        rehydrate_from_postgres_kv(rec, tgz_path, ver_dir)
+
       true ->
         mark_rec_invalid(rec)
     end
@@ -1771,6 +2170,7 @@ defmodule WallyWest.PluginHost do
          :ok <- File.mkdir_p(Path.dirname(ver_dir)),
          :ok <- File.chmod(Path.dirname(ver_dir), 0o700),
          :ok <- File.rename(staging, ver_dir) do
+      mirror_pkg_bytes_to_postgres(id, ver, tgz_bytes)
       :ets.insert(@plugins_table, {{:plugin, id}, rec})
       :ets.insert(@plugins_table, {{:asset_map, id, ver}, asset_map})
       index_api_key(rec)
@@ -1778,6 +2178,95 @@ defmodule WallyWest.PluginHost do
       _ ->
         _ = File.rm_rf(staging)
         mark_rec_invalid(rec)
+    end
+  end
+
+  defp rehydrate_from_postgres_kv(rec, tgz_path, ver_dir) do
+    id = rec["id"]
+    ver = rec["version"]
+    pkg_sha = rec["pkg_sha256"]
+
+    case fetch_pkg_from_postgres(id, ver) do
+      tgz_bytes when is_binary(tgz_bytes) and byte_size(tgz_bytes) > 0 ->
+        staging =
+          Path.join(
+            plugins_dir(),
+            ".staging-rehydrate-#{id}-#{System.unique_integer([:positive])}"
+          )
+
+        tgz_tmp = "#{tgz_path}.tmp.#{System.unique_integer([:positive])}"
+
+        with actual_sha = :crypto.hash(:sha256, tgz_bytes) |> Base.encode16(case: :lower),
+             true <- is_binary(pkg_sha) and Plug.Crypto.secure_compare(actual_sha, pkg_sha),
+             {:ok, %{asset_map: asset_map}} <-
+               WallyWest.PluginPackageExtract.extract_and_validate(tgz_bytes, pkg_sha, staging),
+             :ok <- File.mkdir_p(Path.dirname(ver_dir)),
+             :ok <- File.chmod(Path.dirname(ver_dir), 0o700),
+             :ok <- File.mkdir_p(Path.dirname(tgz_path)),
+             :ok <- File.chmod(Path.dirname(tgz_path), 0o700),
+             :ok <- write_0600_atomic(tgz_tmp, tgz_bytes),
+             :ok <- File.rename(tgz_tmp, tgz_path),
+             _ <- File.rm_rf(ver_dir),
+             :ok <- File.rename(staging, ver_dir) do
+          :ets.insert(@plugins_table, {{:plugin, id}, rec})
+          :ets.insert(@plugins_table, {{:asset_map, id, ver}, asset_map})
+          index_api_key(rec)
+        else
+          _ ->
+            _ = File.rm(tgz_tmp)
+            _ = File.rm_rf(staging)
+            mark_rec_invalid(rec)
+        end
+
+      _ ->
+        mark_rec_invalid(rec)
+    end
+  end
+
+  defp ensure_local_extracted_from_postgres(rec) when is_map(rec) do
+    id = rec["id"]
+    ver = rec["version"]
+    pkg_sha = rec["pkg_sha256"]
+    ver_dir = plugin_version_dir(id, ver)
+    tgz_path = package_tgz_path(id, ver)
+
+    if File.dir?(ver_dir) do
+      :ok
+    else
+      case fetch_pkg_from_postgres(id, ver) do
+        tgz_bytes when is_binary(tgz_bytes) and byte_size(tgz_bytes) > 0 ->
+          staging =
+            Path.join(
+              plugins_dir(),
+              ".staging-ondemand-#{id}-#{System.unique_integer([:positive])}"
+            )
+
+          tgz_tmp = "#{tgz_path}.tmp.#{System.unique_integer([:positive])}"
+
+          with actual_sha = :crypto.hash(:sha256, tgz_bytes) |> Base.encode16(case: :lower),
+               true <- is_binary(pkg_sha) and Plug.Crypto.secure_compare(actual_sha, pkg_sha),
+               {:ok, %{asset_map: asset_map}} <-
+                 WallyWest.PluginPackageExtract.extract_and_validate(tgz_bytes, pkg_sha, staging),
+               :ok <- File.mkdir_p(Path.dirname(ver_dir)),
+               :ok <- File.chmod(Path.dirname(ver_dir), 0o700),
+               :ok <- File.mkdir_p(Path.dirname(tgz_path)),
+               :ok <- File.chmod(Path.dirname(tgz_path), 0o700),
+               :ok <- write_0600_atomic(tgz_tmp, tgz_bytes),
+               :ok <- File.rename(tgz_tmp, tgz_path),
+               _ <- File.rm_rf(ver_dir),
+               :ok <- File.rename(staging, ver_dir) do
+            :ets.insert(@plugins_table, {{:asset_map, id, ver}, asset_map})
+            :ok
+          else
+            _ ->
+              _ = File.rm(tgz_tmp)
+              _ = File.rm_rf(staging)
+              :error
+          end
+
+        _ ->
+          :error
+      end
     end
   end
 
@@ -1826,7 +2315,9 @@ defmodule WallyWest.PluginHost do
     :ets.insert(@plugins_table, {{:plugin, rec["id"]}, invalid})
   end
 
-  defp persist_plugins_json! do
+  defp persist_plugins_json!(opts \\ []) do
+    sync_postgres? = Keyword.get(opts, :sync_postgres?, true) == true
+    broadcast? = Keyword.get(opts, :broadcast?, true) == true
     path = plugins_json_path()
     dir = Path.dirname(path)
     :ok = File.mkdir_p(dir)
@@ -1858,6 +2349,92 @@ defmodule WallyWest.PluginHost do
 
     :ok = File.rename(tmp, path)
     :ok = File.chmod(path, 0o600)
+
+    if WallyWest.Storage.postgres?() and sync_postgres? do
+      _ = WallyWest.Storage.Postgres.put_system_kv(@kv_registry_key, payload)
+      _ = WallyWest.Storage.Postgres.put_system_kv("plugins.json", payload)
+
+      if broadcast? do
+        broadcast_plugin_host_invalidation()
+      end
+    end
+
+    :ok
+  end
+
+  defp kv_pkg_key(id, version), do: "plugins:pkg:#{id}:#{version}"
+  defp legacy_kv_pkg_key(id, version), do: "plugin-packages/#{id}-#{version}.tgz"
+
+  defp fetch_registry_from_postgres do
+    fetch_kv_binary(@kv_registry_key) || fetch_kv_binary("plugins.json")
+  end
+
+  defp fetch_pkg_from_postgres(id, version) do
+    fetch_kv_binary(kv_pkg_key(id, version)) || fetch_kv_binary(legacy_kv_pkg_key(id, version))
+  end
+
+  defp mirror_local_pkg_to_postgres(id, version)
+       when is_binary(id) and is_binary(version) do
+    if WallyWest.Storage.postgres?() do
+      case File.read(package_tgz_path(id, version)) do
+        {:ok, tgz_bytes} when byte_size(tgz_bytes) > 0 ->
+          mirror_pkg_bytes_to_postgres(id, version, tgz_bytes)
+
+        _ ->
+          :ok
+      end
+    else
+      :ok
+    end
+  end
+
+  defp mirror_pkg_bytes_to_postgres(id, version, tgz_bytes)
+       when is_binary(id) and is_binary(version) and is_binary(tgz_bytes) do
+    if WallyWest.Storage.postgres?() do
+      _ = WallyWest.Storage.Postgres.put_system_kv(kv_pkg_key(id, version), tgz_bytes)
+    end
+
+    :ok
+  end
+
+  defp delete_pkg_from_postgres(id, version) when is_binary(id) and is_binary(version) do
+    if WallyWest.Storage.postgres?() do
+      delete_kv_from_postgres(kv_pkg_key(id, version))
+      delete_kv_from_postgres(legacy_kv_pkg_key(id, version))
+    end
+
+    :ok
+  end
+
+  defp delete_pkg_from_postgres(_, _), do: :ok
+
+  defp delete_kv_from_postgres(key) when is_binary(key) do
+    if Code.ensure_loaded?(WallyWest.Storage.Postgres) and
+         function_exported?(WallyWest.Storage.Postgres, :delete_system_kv, 1) do
+      _ = WallyWest.Storage.Postgres.delete_system_kv(key)
+    else
+      _ = WallyWest.Storage.Postgres.put_system_kv(key, "")
+    end
+
+    :ok
+  end
+
+  defp fetch_kv_binary(key) when is_binary(key) do
+    case WallyWest.Storage.Postgres.get_system_kv(key) do
+      {:ok, bin} when is_binary(bin) and bin != "" -> bin
+      bin when is_binary(bin) and bin != "" -> bin
+      _ -> nil
+    end
+  rescue
+    _ -> nil
+  end
+
+  defp broadcast_plugin_host_invalidation do
+    if Code.ensure_loaded?(WallyWest.PubSub) and
+         function_exported?(WallyWest.PubSub, :broadcast_invalidation, 1) do
+      _ = WallyWest.PubSub.broadcast_invalidation(:plugin_host)
+    end
+
     :ok
   end
 
@@ -2117,6 +2694,7 @@ defmodule WallyWest.PluginHost do
           if ver not in keep_versions do
             _ = File.rm_rf(Path.join(plugin_dir, ver))
             _ = File.rm(package_tgz_path(id, ver))
+            delete_pkg_from_postgres(id, ver)
           end
         end)
 
@@ -2170,6 +2748,9 @@ defmodule WallyWest.PluginHost do
         ),
       "backend" => backend_summary,
       "pkg_sha256" => rec["pkg_sha256"],
+      "signature_verified" => rec["signature_verified"] == true,
+      "signer_key_id" => rec["signer_key_id"],
+      "oci_ref" => rec["oci_ref"],
       "reconsent_reasons" => rec["reconsent_reasons"] || [],
       "needs_credentials_rotate" => rec["needs_credentials_rotate"] == true
     }

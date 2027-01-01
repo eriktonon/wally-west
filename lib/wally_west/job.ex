@@ -162,6 +162,8 @@ defmodule WallyWest.Job do
       WallyWest.Capacity.release(slot)
     end
 
+    outcome = maybe_ingest_dynamic_children(job, outcome)
+
     if Process.whereis(WallyWest.Queue) do
       WallyWest.Queue.finish(job.id, outcome)
     end
@@ -180,6 +182,42 @@ defmodule WallyWest.Job do
       WallyWest.Dispatcher.step_finished(job.pipeline_id, job.trigger_id)
     end
   end
+
+  defp maybe_ingest_dynamic_children(job, %{status: "succeeded"} = outcome) do
+    case Map.get(outcome, :dynamic_child_json) do
+      raw when is_binary(raw) and raw != "" ->
+        if Process.whereis(WallyWest.Dispatcher) != nil do
+          case WallyWest.Dispatcher.append_dynamic_steps(job.id, raw) do
+            {:ok, added} ->
+              note = "[dynamic-dag] #{length(added)} step(s) filho(s) anexado(s) ao grafo"
+              next_log = join_dynamic_note(Map.get(outcome, :log, ""), note)
+              %{outcome | log: next_log}
+
+            {:error, reason} ->
+              code = WallyWest.Contract.error_code(reason)
+              note = "[dynamic-dag] recusado .wally.child.json: #{code}"
+              next_log = join_dynamic_note(Map.get(outcome, :log, ""), note)
+
+              outcome
+              |> Map.put(:status, "failed")
+              |> Map.put(:exit_code, 1)
+              |> Map.put(:error, code)
+              |> Map.put(:log, next_log)
+          end
+        else
+          outcome
+        end
+
+      _ ->
+        outcome
+    end
+  end
+
+  defp maybe_ingest_dynamic_children(_job, outcome), do: outcome
+
+  defp join_dynamic_note("", note), do: note
+  defp join_dynamic_note(nil, note), do: note
+  defp join_dynamic_note(log, note), do: log <> "\n" <> note
 
   defp set_logger_meta(job) do
     Logger.metadata(

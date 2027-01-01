@@ -6,6 +6,8 @@ defmodule WallyWest.PluginSts do
   """
 
   @pt_key {__MODULE__, :keys}
+  @kv_keys_v1 "plugin_sts:keys_v1"
+  @sts_aad "plugin_sts:keys_v1"
   @token_ttl_seconds 60
   @retire_window_seconds 86_400
   @max_published_keys 3
@@ -13,7 +15,7 @@ defmodule WallyWest.PluginSts do
   @issuer "wally-west"
   @typ "wally-plugin+jwt"
 
-  @read_perms ~w(pipelines:read runs:read runs:logs:read runs:artifacts:read runners:read events:read)
+  @read_perms ~w(pipelines:read runs:read runs:logs:read runs:artifacts:read runners:read events:read plugin:storage)
 
   def keys_path do
     Path.join(WallyWest.PluginHost.data_dir(), "plugin-sts-keys.json")
@@ -33,25 +35,54 @@ defmodule WallyWest.PluginSts do
   end
 
   @doc """
-  Carrega chaves de `<data_dir>/plugin-sts-keys.json` ou gera o par inicial Ed25519.
-  Garante criação com modo `0600` antes de gravar qualquer conteúdo (E-13).
+  Carrega chaves de `<data_dir>/plugin-sts-keys.json` (modo `:dets`) ou de
+  `wally_system_kv["plugin_sts:keys_v1"]` selado com HKDF-SHA256 + AES-256-GCM (modo `:postgres`),
+  ou gera o par inicial Ed25519.
   """
   def load_or_init! do
-    path = keys_path()
+    if WallyWest.Storage.postgres?() do
+      load_or_init_postgres!()
+    else
+      path = keys_path()
 
-    keys =
-      case read_keys_file(path) do
-        {:ok, list} when list != [] ->
-          prune_retired(list, now_unix())
+      keys =
+        case read_keys_file(path) do
+          {:ok, list} when list != [] ->
+            prune_retired(list, now_unix())
 
-        _ ->
-          [generate_key_entry(now_unix())]
+          _ ->
+            [generate_key_entry(now_unix())]
+        end
+
+      keys = if keys == [], do: [generate_key_entry(now_unix())], else: keys
+      :ok = persist_keys!(path, keys)
+      publish_keys(keys)
+      {:ok, keys}
+    end
+  end
+
+  def reload_from_storage do
+    source =
+      if WallyWest.Storage.postgres?() do
+        read_keys_postgres()
+      else
+        read_keys_file(keys_path())
       end
 
-    keys = if keys == [], do: [generate_key_entry(now_unix())], else: keys
-    :ok = persist_keys!(path, keys)
-    publish_keys(keys)
-    {:ok, keys}
+    case source do
+      {:ok, list} when list != [] ->
+        keys = prune_retired(list, now_unix())
+
+        if keys != [] do
+          publish_keys(keys)
+          {:ok, keys}
+        else
+          load_or_init!()
+        end
+
+      _ ->
+        :ok
+    end
   end
 
   @doc """
@@ -82,8 +113,14 @@ defmodule WallyWest.PluginSts do
         [new_key | retired] |> Enum.take(@max_published_keys)
       end
 
-    :ok = persist_keys!(keys_path(), next_keys)
-    publish_keys(next_keys)
+    if WallyWest.Storage.postgres?() do
+      :ok = persist_keys_postgres!(next_keys)
+      publish_keys(next_keys)
+      broadcast_sts_invalidation()
+    else
+      :ok = persist_keys!(keys_path(), next_keys)
+      publish_keys(next_keys)
+    end
 
     {:ok,
      %{
@@ -116,8 +153,14 @@ defmodule WallyWest.PluginSts do
             pruned = prune_retired(keys, now)
 
             if length(pruned) != length(keys) do
-              :ok = persist_keys!(keys_path(), pruned)
-              publish_keys(pruned)
+              if WallyWest.Storage.postgres?() do
+                :ok = persist_keys_postgres!(pruned)
+                publish_keys(pruned)
+                broadcast_sts_invalidation()
+              else
+                :ok = persist_keys!(keys_path(), pruned)
+                publish_keys(pruned)
+              end
             end
 
             :ok
@@ -425,34 +468,244 @@ defmodule WallyWest.PluginSts do
     :ok
   end
 
+  def seal_keys_json(raw_json) when is_binary(raw_json) do
+    if Code.ensure_loaded?(WallyWest.Storage.Postgres) and
+         function_exported?(WallyWest.Storage.Postgres, :seal_system_secret, 2) do
+      WallyWest.Storage.Postgres.seal_system_secret(raw_json, @sts_aad)
+    else
+      WallyWest.Integrations.encrypt_json_envelope(raw_json, @sts_aad)
+      |> Jason.encode!()
+    end
+  end
+
+  def unseal_keys_blob(sealed_blob) when is_binary(sealed_blob) do
+    pg_try =
+      if Code.ensure_loaded?(WallyWest.Storage.Postgres) and
+           function_exported?(WallyWest.Storage.Postgres, :unseal_system_secret, 2) do
+        Enum.find_value(
+          [@sts_aad, "plugin-sts-keys:v1", "wally_system_kv:v1", "wally:plugin_sts:keys_v1", ""],
+          nil,
+          fn aad ->
+            case WallyWest.Storage.Postgres.unseal_system_secret(sealed_blob, aad) do
+              {:ok, plaintext} -> {:ok, plaintext}
+              :error -> nil
+            end
+          end
+        )
+      else
+        nil
+      end
+
+    case pg_try do
+      {:ok, plaintext} ->
+        {:ok, plaintext}
+
+      nil ->
+        case Jason.decode(sealed_blob) do
+          {:ok, %{"$enc" => _} = env} ->
+            Enum.find_value(
+              [@sts_aad, "wally:plugin_sts:keys_v1", "plugin-sts-keys", ""],
+              :error,
+              fn candidate_aad ->
+                case WallyWest.Integrations.decrypt_json_envelope(env, candidate_aad) do
+                  {:ok, plaintext} -> {:ok, plaintext}
+                  :error -> nil
+                end
+              end
+            )
+
+          {:ok, %{"v" => 1, "keys" => list}} when is_list(list) ->
+            {:ok, sealed_blob}
+
+          _ ->
+            unseal_raw_aead_binary(sealed_blob)
+        end
+    end
+  end
+
+  def unseal_keys_blob(%{"$enc" => _} = env) do
+    Enum.find_value(
+      [@sts_aad, "wally:plugin_sts:keys_v1", "plugin-sts-keys", ""],
+      :error,
+      fn candidate_aad ->
+        case WallyWest.Integrations.decrypt_json_envelope(env, candidate_aad) do
+          {:ok, plaintext} -> {:ok, plaintext}
+          :error -> nil
+        end
+      end
+    )
+  end
+
+  def unseal_keys_blob(_), do: :error
+
+  defp unseal_raw_aead_binary(<<1, iv::binary-12, tag::binary-16, ct::binary>>)
+       when byte_size(ct) > 0 do
+    key32 = derive_fallback_sts_key32()
+
+    Enum.find_value([@sts_aad, "wally:plugin_sts:keys_v1", ""], :error, fn aad ->
+      case :crypto.crypto_one_time_aead(:aes_256_gcm, key32, iv, ct, aad, tag, false) do
+        plaintext when is_binary(plaintext) -> {:ok, plaintext}
+        :error -> nil
+      end
+    end)
+  end
+
+  defp unseal_raw_aead_binary(_), do: :error
+
+  defp derive_fallback_sts_key32 do
+    ikm =
+      case System.get_env("WALLY_MASTER_KEY") do
+        val when is_binary(val) ->
+          trimmed = String.trim(val)
+
+          if trimmed == "" do
+            :crypto.hash(:sha256, "wally-west:local-dev-vault-seed:v1:dev")
+          else
+            cond do
+              byte_size(trimmed) == 64 and match?({:ok, _}, Base.decode16(trimmed, case: :mixed)) ->
+                {:ok, bin} = Base.decode16(trimmed, case: :mixed)
+                bin
+
+              true ->
+                :crypto.hash(:sha256, trimmed)
+            end
+          end
+
+        _ ->
+          :crypto.hash(:sha256, "wally-west:local-dev-vault-seed:v1:dev")
+      end
+
+    WallyWest.Integrations.hkdf_sha256(
+      ikm,
+      "wally-west:integrations:hkdf:v1",
+      "wally-west:aes-256-gcm:aead:v1",
+      32
+    )
+  end
+
+  defp load_or_init_postgres! do
+    case read_keys_postgres() do
+      {:ok, list} when list != [] ->
+        pruned = prune_retired(list, now_unix())
+        keys = if pruned == [], do: [generate_key_entry(now_unix())], else: pruned
+
+        if keys != list do
+          :ok = persist_keys_postgres!(keys)
+          broadcast_sts_invalidation()
+        end
+
+        publish_keys(keys)
+        {:ok, keys}
+
+      _ ->
+        _ =
+          WallyWest.ClusterLease.with_lease("plugin_sts_init", 10_000, fn _epoch ->
+            case read_keys_postgres() do
+              {:ok, existing} when existing != [] ->
+                :ok
+
+              _ ->
+                initial = [generate_key_entry(now_unix())]
+                :ok = persist_keys_postgres!(initial)
+                broadcast_sts_invalidation()
+                :ok
+            end
+          end)
+
+        keys =
+          case read_keys_postgres() do
+            {:ok, loaded} when loaded != [] ->
+              pruned = prune_retired(loaded, now_unix())
+              if pruned == [], do: [generate_key_entry(now_unix())], else: pruned
+
+            _ ->
+              initial = [generate_key_entry(now_unix())]
+              :ok = persist_keys_postgres!(initial)
+              broadcast_sts_invalidation()
+              initial
+          end
+
+        publish_keys(keys)
+        {:ok, keys}
+    end
+  end
+
+  defp read_keys_postgres do
+    raw_blob =
+      Enum.find_value(
+        [@kv_keys_v1, "plugin-sts-keys.json", "plugin-sts-keys"],
+        nil,
+        fn key ->
+          case WallyWest.Storage.Postgres.get_system_kv(key) do
+            {:ok, val} when is_binary(val) and val != "" -> val
+            val when is_binary(val) and val != "" -> val
+            _ -> nil
+          end
+        end
+      )
+
+    with true <- is_binary(raw_blob) or is_map(raw_blob),
+         {:ok, json_str} <- unseal_keys_blob(raw_blob),
+         {:ok, hydrated} <- decode_hydrated_keys_json(json_str) do
+      {:ok, hydrated}
+    else
+      _ -> :error
+    end
+  rescue
+    _ -> :error
+  end
+
+  defp persist_keys_postgres!(keys) do
+    payload = encode_keys_payload(keys)
+    sealed = seal_keys_json(payload)
+    _ = WallyWest.Storage.Postgres.put_system_kv(@kv_keys_v1, sealed)
+    _ = WallyWest.Storage.Postgres.put_system_kv("plugin-sts-keys.json", sealed)
+    :ok
+  end
+
+  defp broadcast_sts_invalidation do
+    if Code.ensure_loaded?(WallyWest.PubSub) and
+         function_exported?(WallyWest.PubSub, :broadcast_invalidation, 1) do
+      _ = WallyWest.PubSub.broadcast_invalidation(:plugin_sts)
+    end
+
+    :ok
+  end
+
   defp read_keys_file(path) do
     with {:ok, raw} <- File.read(path),
-         {:ok, %{"v" => 1, "keys" => list}} when is_list(list) <- Jason.decode(raw) do
-      hydrated =
-        Enum.flat_map(list, fn k ->
-          with x when is_binary(x) <- k["x"],
-               d when is_binary(d) <- k["d"],
-               kid when is_binary(kid) <- k["kid"],
-               {:ok, x_bin} <- Base.url_decode64(x, padding: false),
-               {:ok, d_bin} <- Base.url_decode64(d, padding: false),
-               true <- byte_size(x_bin) == 32 and byte_size(d_bin) == 32 do
-            [Map.merge(k, %{"x_bin" => x_bin, "d_bin" => d_bin})]
-          else
-            _ -> []
-          end
-        end)
-
+         {:ok, hydrated} <- decode_hydrated_keys_json(raw) do
       {:ok, hydrated}
     else
       _ -> :error
     end
   end
 
-  defp persist_keys!(path, keys) do
-    dir = Path.dirname(path)
-    :ok = File.mkdir_p(dir)
-    _ = File.chmod(dir, 0o700)
+  defp decode_hydrated_keys_json(raw) when is_binary(raw) do
+    case Jason.decode(raw) do
+      {:ok, %{"v" => 1, "keys" => list}} when is_list(list) ->
+        hydrated =
+          Enum.flat_map(list, fn k ->
+            with x when is_binary(x) <- k["x"],
+                 d when is_binary(d) <- k["d"],
+                 kid when is_binary(kid) <- k["kid"],
+                 {:ok, x_bin} <- Base.url_decode64(x, padding: false),
+                 {:ok, d_bin} <- Base.url_decode64(d, padding: false),
+                 true <- byte_size(x_bin) == 32 and byte_size(d_bin) == 32 do
+              [Map.merge(k, %{"x_bin" => x_bin, "d_bin" => d_bin})]
+            else
+              _ -> []
+            end
+          end)
 
+        {:ok, hydrated}
+
+      _ ->
+        :error
+    end
+  end
+
+  defp encode_keys_payload(keys) do
     serializable =
       Enum.map(keys, fn k ->
         %{
@@ -464,7 +717,15 @@ defmodule WallyWest.PluginSts do
         }
       end)
 
-    payload = Jason.encode!(%{"v" => 1, "keys" => serializable}, pretty: true) <> "\n"
+    Jason.encode!(%{"v" => 1, "keys" => serializable}, pretty: true) <> "\n"
+  end
+
+  defp persist_keys!(path, keys) do
+    dir = Path.dirname(path)
+    :ok = File.mkdir_p(dir)
+    _ = File.chmod(dir, 0o700)
+
+    payload = encode_keys_payload(keys)
     tmp = "#{path}.tmp.#{System.unique_integer([:positive])}"
 
     # E-13: criar o arquivo vazio e aplicar chmod 0600 ANTES de escrever o conteúdo privado.

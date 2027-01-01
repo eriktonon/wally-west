@@ -126,6 +126,21 @@ defmodule WallyWest.PluginPlug do
 
   def required_permission_for_route("GET", ["api", "v1", "events"]), do: "events:read"
 
+  def required_permission_for_route("GET", ["api", "v1", "plugins", pid, "storage"]) do
+    if WallyWest.PluginStorage.valid_plugin_id?(pid), do: "plugin:storage", else: nil
+  end
+
+  def required_permission_for_route("GET", ["api", "v1", "plugins", pid, "storage-usage"]) do
+    if WallyWest.PluginStorage.valid_plugin_id?(pid), do: "plugin:storage", else: nil
+  end
+
+  def required_permission_for_route(method, ["api", "v1", "plugins", pid, "storage", key])
+      when method in ["GET", "PUT", "DELETE"] do
+    if WallyWest.PluginStorage.valid_plugin_id?(pid) and WallyWest.PluginStorage.valid_key?(key),
+      do: "plugin:storage",
+      else: nil
+  end
+
   def required_permission_for_route(_, _), do: nil
 
   @doc """

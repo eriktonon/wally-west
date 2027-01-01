@@ -599,9 +599,12 @@ defmodule WallyWest.Sandbox do
           commands = Map.get(step, :commands, [])
           timeout = Map.get(step, :timeout_seconds, 60)
           secrets = injection_pairs(records, session, :host)
-          redact_with = redact_pairs(records, session)
+          {oidc_env_map, oidc_redact_tokens} = resolve_oidc_step_env(step, job_id, opts)
+          redact_with = redact_pairs(records, session) ++ oidc_redact_tokens
           secret_names = MapSet.new(secrets, &elem(&1, 0))
-          effective_env = resolve_effective_step_env(step, job_id, secret_names, opts)
+
+          effective_env =
+            resolve_effective_step_env(step, job_id, secret_names, opts, oidc_env_map)
 
           sys_env = System.get_env()
 
@@ -679,6 +682,7 @@ defmodule WallyWest.Sandbox do
             end
 
           result = attach_reports(result, step, dir)
+          result = maybe_attach_dynamic_child(result, step, dir, canonical_artifacts)
 
           total_ms = elapsed_ms(started_ms)
           end_line = summary_line(result, total_ms)
@@ -921,9 +925,10 @@ defmodule WallyWest.Sandbox do
     with_materialized_secrets(step, job_id, nil, opts, fn records, session ->
       sys_env = System.get_env()
       secrets = injection_pairs(records, session, :oci)
-      redact_base = redact_pairs(records, session)
+      {oidc_env_map, oidc_redact_tokens} = resolve_oidc_step_env(step, job_id, opts)
+      redact_base = redact_pairs(records, session) ++ oidc_redact_tokens
       secret_names = MapSet.new(secrets, &elem(&1, 0))
-      effective_env = resolve_effective_step_env(step, job_id, secret_names, opts)
+      effective_env = resolve_effective_step_env(step, job_id, secret_names, opts, oidc_env_map)
 
       forward_vars =
         (effective_env ++ secrets)
@@ -1050,6 +1055,7 @@ defmodule WallyWest.Sandbox do
         end
 
       result = attach_reports(result, step, dir)
+      result = maybe_attach_dynamic_child(result, step, dir, canonical_artifacts)
 
       total_ms = elapsed_ms(started_ms)
       end_line = summary_line(result, total_ms)
@@ -1300,21 +1306,37 @@ defmodule WallyWest.Sandbox do
   end
 
   defp resolve_secret_records(step, job_id, opts) do
-    cond do
-      Keyword.has_key?(opts, :secret_records) ->
-        case Keyword.get(opts, :secret_records) do
-          list when is_list(list) -> list
-          _ -> []
-        end
+    raw_records =
+      cond do
+        Keyword.has_key?(opts, :secret_records) ->
+          case Keyword.get(opts, :secret_records) do
+            list when is_list(list) -> list
+            _ -> []
+          end
 
-      Process.whereis(WallyWest.Integrations) != nil ->
-        context = secret_context(step, job_id)
-        WallyWest.Integrations.secret_records_for(context, System.get_env())
+        Process.whereis(WallyWest.Integrations) != nil ->
+          context = secret_context(step, job_id)
+          WallyWest.Integrations.secret_records_for(context, System.get_env())
 
-      true ->
-        []
-    end
+        true ->
+          []
+      end
+
+    filter_allowed_secret_records(raw_records, Map.get(step, :allowed_secrets))
   end
+
+  defp filter_allowed_secret_records(_records, :none), do: []
+  defp filter_allowed_secret_records(_records, "none"), do: []
+  defp filter_allowed_secret_records(records, nil), do: records
+  defp filter_allowed_secret_records(records, :inherit), do: records
+  defp filter_allowed_secret_records(records, "inherit"), do: records
+
+  defp filter_allowed_secret_records(records, allowlist) when is_list(allowlist) do
+    allowed_set = MapSet.new(allowlist, &to_string/1)
+    Enum.filter(records, fn rec -> MapSet.member?(allowed_set, record_name(rec)) end)
+  end
+
+  defp filter_allowed_secret_records(records, _), do: records
 
   defp with_materialized_secrets(step, job_id, owner, opts, fun) when is_function(fun, 2) do
     records = resolve_secret_records(step, job_id, opts)
@@ -1409,6 +1431,8 @@ defmodule WallyWest.Sandbox do
         (trigger && is_map(Map.get(trigger, :env)) && Map.get(trigger.env, "WALLY_EVENT"))
 
     %{
+      workspace_id:
+        WallyWest.Workspaces.normalize_workspace_id(pipeline && Map.get(pipeline, :workspace_id)),
       pipeline_id: job && job.pipeline_id,
       pipeline_name: pipeline && pipeline.name,
       branch: normalize_branch_ref(raw_branch),
@@ -1423,7 +1447,7 @@ defmodule WallyWest.Sandbox do
 
   defp normalize_branch_ref(_), do: nil
 
-  defp resolve_effective_step_env(step, job_id, secret_names, opts) do
+  defp resolve_effective_step_env(step, job_id, secret_names, opts, oidc_env_map) do
     pipeline_env = resolve_pipeline_env_map(step, job_id, opts)
     step_env = normalize_string_env_map(Map.get(step, :env) || Map.get(step, "env"))
     trigger_env = resolve_trigger_env_map(job_id, opts)
@@ -1431,7 +1455,43 @@ defmodule WallyWest.Sandbox do
     pipeline_env
     |> Map.merge(step_env)
     |> Map.merge(trigger_env)
+    |> Map.merge(oidc_env_map)
     |> filter_effective_env_map(secret_names)
+  end
+
+  defp resolve_oidc_step_env(_step, job_id, opts) do
+    cond do
+      is_map(Keyword.get(opts, :oidc_env)) ->
+        clean = normalize_string_env_map(Keyword.get(opts, :oidc_env))
+
+        tokens =
+          case Map.get(clean, "WALLY_ID_TOKEN_REQUEST_TOKEN") do
+            t when is_binary(t) and t != "" -> [t]
+            _ -> []
+          end
+
+        {clean, tokens}
+
+      is_binary(job_id) and Process.whereis(WallyWest.Queue) != nil and
+          Code.ensure_loaded?(WallyWest.WorkloadOidc) ->
+        with job when is_map(job) <- WallyWest.Queue.get_job(job_id),
+             trigger <- job.trigger_id && WallyWest.Queue.get_trigger(job.trigger_id),
+             pipeline <- job.pipeline_id && WallyWest.Queue.get_pipeline(job.pipeline_id),
+             {:ok, oidc_map} <- WallyWest.WorkloadOidc.mint_request_ticket(job, trigger, pipeline) do
+          tokens =
+            case Map.get(oidc_map, "WALLY_ID_TOKEN_REQUEST_TOKEN") do
+              t when is_binary(t) and t != "" -> [t]
+              _ -> []
+            end
+
+          {oidc_map, tokens}
+        else
+          _ -> {%{}, []}
+        end
+
+      true ->
+        {%{}, []}
+    end
   end
 
   defp resolve_pipeline_env_map(step, job_id, opts) do
@@ -1480,7 +1540,7 @@ defmodule WallyWest.Sandbox do
     env_map
     |> Enum.filter(fn {k, v} ->
       is_binary(k) and is_binary(v) and
-        (k == "WALLY_EVENT" or
+        (k in ["WALLY_EVENT", "WALLY_ID_TOKEN_REQUEST_URL", "WALLY_ID_TOKEN_REQUEST_TOKEN"] or
            WallyWest.Contract.plugin_input_env_key?(k) or
            WallyWest.Integrations.valid_secret_name?(k) or
            WallyWest.Contract.valid_step_env_key?(k)) and
@@ -1635,10 +1695,14 @@ defmodule WallyWest.Sandbox do
       {:ok, [], :skip}
     else
       pipeline_id = pipeline_id_of(step, job_id, opts)
-      %{branch: branch, event: event} = cache_trigger_context(step, job_id)
+      %{branch: branch, event: event} = cache_trigger_context(step, job_id, opts)
       save_mode = if event == "merge_request", do: :nosave, else: {:save, branch, event}
 
-      case WallyWest.Cache.restore(step, dir, pipeline_id, branch: branch) do
+      restore_opts =
+        [branch: branch]
+        |> maybe_put_cache_presigner(opts)
+
+      case WallyWest.Cache.restore(step, dir, pipeline_id, restore_opts) do
         :skip ->
           {:ok, [], :skip}
 
@@ -1665,7 +1729,9 @@ defmodule WallyWest.Sandbox do
 
   defp finish_cache({:save, branch, event}, step, dir, job_id, opts)
        when event != "merge_request" do
-    cache_opts = [branch: branch, event: event]
+    cache_opts =
+      [branch: branch, event: event]
+      |> maybe_put_cache_presigner(opts)
 
     case WallyWest.Cache.save(step, dir, pipeline_id_of(step, job_id, opts), cache_opts) do
       :ok -> ["[cache] gravado"]
@@ -1677,7 +1743,14 @@ defmodule WallyWest.Sandbox do
 
   defp finish_cache(_, _, _, _, _), do: []
 
-  defp cache_trigger_context(step, job_id) do
+  defp maybe_put_cache_presigner(cache_opts, opts) do
+    case Keyword.get(opts, :cache_presigner) do
+      fun when is_function(fun, 1) -> Keyword.put(cache_opts, :cache_presigner, fun)
+      _ -> cache_opts
+    end
+  end
+
+  defp cache_trigger_context(step, job_id, opts) do
     trigger =
       if is_binary(job_id) and Process.whereis(WallyWest.Queue) != nil do
         case WallyWest.Queue.get_job(job_id) do
@@ -1689,12 +1762,21 @@ defmodule WallyWest.Sandbox do
       end
 
     raw_branch =
-      (trigger && Map.get(trigger, :branch)) ||
+      Keyword.get(opts, :cache_branch) ||
+        (trigger && Map.get(trigger, :branch)) ||
         Map.get(step, :branch)
 
+    trigger_opt_event =
+      case Keyword.get(opts, :trigger_env) do
+        m when is_map(m) -> Map.get(m, "WALLY_EVENT")
+        _ -> nil
+      end
+
     event =
-      (trigger && Map.get(trigger, :event)) ||
+      Keyword.get(opts, :cache_event) ||
+        (trigger && Map.get(trigger, :event)) ||
         (trigger && is_map(Map.get(trigger, :env)) && Map.get(trigger.env, "WALLY_EVENT")) ||
+        trigger_opt_event ||
         Map.get(step, :event)
 
     %{
@@ -1977,6 +2059,54 @@ defmodule WallyWest.Sandbox do
       end
     end
   end
+
+  @max_dynamic_child_bytes 262_144
+
+  defp maybe_attach_dynamic_child(%{status: "succeeded"} = result, step, dir, canonical_artifacts) do
+    if Map.get(step, :allow_dynamic_steps) == true do
+      candidates =
+        [
+          is_binary(dir) && Path.join(dir, ".wally.child.json"),
+          is_binary(canonical_artifacts) && Path.join(canonical_artifacts, ".wally.child.json")
+        ]
+        |> Enum.filter(&is_binary/1)
+
+      case Enum.find(candidates, fn path ->
+             match?({:ok, %File.Stat{type: :regular}}, File.lstat(path))
+           end) do
+        nil ->
+          result
+
+        child_path ->
+          case File.lstat(child_path) do
+            {:ok, %File.Stat{type: :regular, size: size}}
+            when size > 0 and size <= @max_dynamic_child_bytes ->
+              case File.read(child_path) do
+                {:ok, bin} -> Map.put(result, :dynamic_child_json, bin)
+                _ -> result
+              end
+
+            {:ok, %File.Stat{type: :regular, size: size}} when size > @max_dynamic_child_bytes ->
+              result
+              |> Map.put(:status, "failed")
+              |> Map.put(:exit_code, 1)
+              |> Map.put(:error, "DYNAMIC_DAG_STEP_BUDGET_EXCEEDED")
+              |> Map.update(
+                :log,
+                "",
+                &join_log(&1, "[dynamic-dag] .wally.child.json excede 256 KiB")
+              )
+
+            _ ->
+              result
+          end
+      end
+    else
+      result
+    end
+  end
+
+  defp maybe_attach_dynamic_child(result, _step, _dir, _canonical_artifacts), do: result
 
   defp report_log_line(%{status: "invalid"} = tests) do
     "[relatorio] invalid #{tests.error || "XML ilegivel"}"

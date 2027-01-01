@@ -9,12 +9,16 @@ defmodule WallyWest.Runners do
   use GenServer
 
   @ets_table :wally_runners_ets
+  @tokens_ets_table :wally_runner_tokens_ets
   @dets_table :wally_runners_dets
   @default_runner_ttl_ms 30_000
   @default_lease_ttl_ms 30_000
   @default_ephemeral_prune_ms 300_000
+  @default_heartbeat_flush_ms 15_000
+  @default_pg_heartbeat_sync_ms 5_000
   @default_remote_slots 4
   @max_slots 64
+  @dummy_token_sha256 :crypto.hash(:sha256, "wally_rnr_dummy_constant_time_token_00000000")
 
   # --- Public API ---
 
@@ -127,6 +131,31 @@ defmodule WallyWest.Runners do
     end
   end
 
+  def reload_from_storage do
+    if Process.whereis(__MODULE__) && Process.whereis(__MODULE__) != self() do
+      GenServer.call(__MODULE__, :reload_from_storage)
+    else
+      :ok
+    end
+  end
+
+  def reload_cache_from_storage, do: reload_from_storage()
+
+  def flush_heartbeats do
+    if Process.whereis(__MODULE__) && Process.whereis(__MODULE__) != self() do
+      GenServer.call(__MODULE__, :flush_heartbeats)
+    else
+      :ok
+    end
+  end
+
+  def heartbeat_flush_ms do
+    case Application.get_env(:wally_west, :runner_heartbeat_flush_ms, @default_heartbeat_flush_ms) do
+      n when is_integer(n) and n >= 10 -> n
+      _ -> @default_heartbeat_flush_ms
+    end
+  end
+
   def list_runners do
     embedded =
       if WallyWest.role() == "all" do
@@ -136,7 +165,7 @@ defmodule WallyWest.Runners do
       end
 
     remotes =
-      remote_records_from_ets()
+      remote_records_source()
       |> Enum.sort_by(& &1.inserted_unix_us)
       |> Enum.map(&to_public_runner/1)
 
@@ -152,7 +181,7 @@ defmodule WallyWest.Runners do
   end
 
   def get_runner(id) when is_binary(id) do
-    case lookup_remote_ets(id) do
+    case lookup_remote_source(id) do
       nil -> nil
       rec -> to_public_runner(rec)
     end
@@ -160,7 +189,7 @@ defmodule WallyWest.Runners do
 
   def get_runner(_), do: nil
 
-  def get_runner_record(id) when is_binary(id), do: lookup_remote_ets(id)
+  def get_runner_record(id) when is_binary(id), do: lookup_remote_source(id)
   def get_runner_record(_), do: nil
 
   def local_runner_spec do
@@ -244,21 +273,10 @@ defmodule WallyWest.Runners do
     if String.starts_with?(trimmed, "wally_rnr_") and byte_size(trimmed) >= 20 do
       candidate_hash = :crypto.hash(:sha256, trimmed)
 
-      matched =
-        remote_records_from_ets()
-        |> Enum.reduce(nil, fn rec, acc ->
-          if is_binary(rec.token_sha256) and
-               byte_size(rec.token_sha256) == byte_size(candidate_hash) and
-               Plug.Crypto.secure_compare(rec.token_sha256, candidate_hash) do
-            rec
-          else
-            acc
-          end
-        end)
-
-      case matched do
-        nil -> {:error, :runner_unauthorized}
-        rec -> {:ok, rec}
+      if WallyWest.Storage.postgres?() do
+        WallyWest.Storage.Postgres.authenticate_runner_sha256(candidate_hash)
+      else
+        authenticate_token_ets(candidate_hash)
       end
     else
       {:error, :runner_unauthorized}
@@ -266,6 +284,26 @@ defmodule WallyWest.Runners do
   end
 
   def authenticate_token(_), do: {:error, :runner_unauthorized}
+
+  defp authenticate_token_ets(candidate_hash) do
+    with true <- :ets.whereis(@tokens_ets_table) != :undefined,
+         [{^candidate_hash, runner_id}] <- :ets.lookup(@tokens_ets_table, candidate_hash),
+         %{} = rec <- lookup_remote_ets(runner_id),
+         true <-
+           is_binary(rec.token_sha256) and
+             byte_size(rec.token_sha256) == byte_size(candidate_hash) and
+             Plug.Crypto.secure_compare(rec.token_sha256, candidate_hash) do
+      {:ok, rec}
+    else
+      _ ->
+        _ = Plug.Crypto.secure_compare(@dummy_token_sha256, candidate_hash)
+        {:error, :runner_unauthorized}
+    end
+  rescue
+    ArgumentError ->
+      _ = Plug.Crypto.secure_compare(@dummy_token_sha256, candidate_hash)
+      {:error, :runner_unauthorized}
+  end
 
   def record_heartbeat(runner_id, attrs) when is_binary(runner_id) and is_map(attrs) do
     if Process.whereis(__MODULE__) do
@@ -378,14 +416,23 @@ defmodule WallyWest.Runners do
   end
 
   def dets_healthy? do
-    not dets_enabled?() or open_dets?()
+    if WallyWest.Storage.postgres?() do
+      WallyWest.Storage.Postgres.healthy?()
+    else
+      not dets_enabled?() or open_dets?()
+    end
   end
 
   def snapshot(dest_path) when is_binary(dest_path) and dest_path != "" do
-    if Process.whereis(__MODULE__) do
-      GenServer.call(__MODULE__, {:snapshot, dest_path})
-    else
-      if dets_enabled?(), do: {:error, :store_not_open}, else: :disabled
+    cond do
+      WallyWest.Storage.postgres?() ->
+        :disabled
+
+      Process.whereis(__MODULE__) != nil ->
+        GenServer.call(__MODULE__, {:snapshot, dest_path})
+
+      true ->
+        if dets_enabled?(), do: {:error, :store_not_open}, else: :disabled
     end
   end
 
@@ -397,61 +444,132 @@ defmodule WallyWest.Runners do
   def init(:ok) do
     Process.flag(:trap_exit, true)
 
-    case open_dets() do
-      {:error, reason} ->
-        {:stop, {:dets_open_failed, @dets_table, reason}}
+    if WallyWest.Storage.postgres?() do
+      table = :ets.new(@ets_table, [:named_table, :set, :protected, read_concurrency: true])
+      ensure_tokens_ets_table()
+      load_postgres_into_ets(table)
 
-      status when status in [:ok, :disabled] ->
-        table = :ets.new(@ets_table, [:named_table, :set, :protected, read_concurrency: true])
-        dets_open? = status == :ok
-        load_dets_into_ets(table, dets_open?)
-        {:ok, %{table: table, dets_open?: dets_open?}}
+      {:ok,
+       %{
+         table: table,
+         dets_open?: false,
+         dirty_heartbeats: MapSet.new(),
+         flush_timer: nil,
+         last_pg_sync_ms: %{}
+       }}
+    else
+      case open_dets() do
+        {:error, reason} ->
+          {:stop, {:dets_open_failed, @dets_table, reason}}
+
+        status when status in [:ok, :disabled] ->
+          table = :ets.new(@ets_table, [:named_table, :set, :protected, read_concurrency: true])
+          ensure_tokens_ets_table()
+          dets_open? = status == :ok
+          load_dets_into_ets(table, dets_open?)
+
+          {:ok,
+           %{
+             table: table,
+             dets_open?: dets_open?,
+             dirty_heartbeats: MapSet.new(),
+             flush_timer: nil,
+             last_pg_sync_ms: %{}
+           }}
+      end
     end
   end
 
   @impl true
-  def terminate(_reason, _state) do
-    close_dets()
+  def terminate(_reason, state) do
+    _state = flush_dirty_heartbeats_sync(state)
+    if not WallyWest.Storage.postgres?(), do: close_dets()
     :ok
   end
 
   @impl true
-  def handle_call(:reset, _from, state) do
-    :ets.delete_all_objects(state.table)
+  def handle_info(:flush_heartbeats, state) do
+    next_state = flush_dirty_heartbeats_sync(%{state | flush_timer: nil})
+    {:noreply, next_state}
+  end
 
-    if open_dets?() do
-      _ = :dets.delete_all_objects(@dets_table)
-      _ = :dets.sync(@dets_table)
-      enforce_permissions(store_path())
+  def handle_info(_other, state), do: {:noreply, state}
+
+  @impl true
+  def handle_call(:flush_heartbeats, _from, state) do
+    {:reply, :ok, flush_dirty_heartbeats_sync(state)}
+  end
+
+  def handle_call(:reset, _from, state) do
+    state = cancel_heartbeat_flush_timer(state)
+    :ets.delete_all_objects(state.table)
+    clear_tokens_ets_table()
+
+    if WallyWest.Storage.postgres?() do
+      Enum.each(WallyWest.Storage.Postgres.list_runners(), fn rec ->
+        _ = WallyWest.Storage.Postgres.delete_runner(rec.id)
+      end)
+
+      _ = WallyWest.Storage.Postgres.put_local_runner_override(nil)
+      broadcast_runners_invalidation()
+    else
+      if open_dets?() do
+        _ = :dets.delete_all_objects(@dets_table)
+        _ = :dets.sync(@dets_table)
+        enforce_permissions(store_path())
+      end
     end
 
-    {:reply, :ok, state}
+    {:reply, :ok, %{state | dirty_heartbeats: MapSet.new(), last_pg_sync_ms: %{}}}
   end
 
   def handle_call(:wipe_memory, _from, state) do
+    state = cancel_heartbeat_flush_timer(state)
     :ets.delete_all_objects(state.table)
-    {:reply, :ok, state}
+    clear_tokens_ets_table()
+    {:reply, :ok, %{state | dirty_heartbeats: MapSet.new(), last_pg_sync_ms: %{}}}
   end
 
   def handle_call(:reload, _from, state) do
+    state = flush_dirty_heartbeats_sync(state)
     :ets.delete_all_objects(state.table)
-    close_dets()
+    clear_tokens_ets_table()
 
-    case open_dets() do
-      {:error, reason} ->
-        {:reply, {:error, reason}, %{state | dets_open?: false}}
+    if WallyWest.Storage.postgres?() do
+      load_postgres_into_ets(state.table)
+      {:reply, :ok, %{state | dets_open?: false, last_pg_sync_ms: %{}}}
+    else
+      close_dets()
 
-      status ->
-        dets_open? = status == :ok
-        load_dets_into_ets(state.table, dets_open?)
-        {:reply, :ok, %{state | dets_open?: dets_open?}}
+      case open_dets() do
+        {:error, reason} ->
+          {:reply, {:error, reason}, %{state | dets_open?: false}}
+
+        status ->
+          dets_open? = status == :ok
+          load_dets_into_ets(state.table, dets_open?)
+          {:reply, :ok, %{state | dets_open?: dets_open?}}
+      end
+    end
+  end
+
+  def handle_call(:reload_from_storage, _from, state) do
+    if WallyWest.Storage.postgres?() do
+      :ets.delete_all_objects(state.table)
+      clear_tokens_ets_table()
+      load_postgres_into_ets(state.table)
+      {:reply, :ok, state}
+    else
+      handle_call(:reload, nil, state)
     end
   end
 
   def handle_call({:snapshot, dest_path}, _from, state) do
+    state = flush_dirty_heartbeats_sync(state)
+
     reply =
       cond do
-        not dets_enabled?() ->
+        WallyWest.Storage.postgres?() or not dets_enabled?() ->
           :disabled
 
         open_dets?() ->
@@ -507,6 +625,7 @@ defmodule WallyWest.Runners do
         tags: clean_tags,
         state: "active",
         ephemeral: Map.get(attrs, "ephemeral", Map.get(attrs, :ephemeral, false)) == true,
+        workspace_id: normalize_runner_workspace(attrs),
         slots: clean_slots,
         reported_busy_slots: 0,
         hostname: nil,
@@ -585,6 +704,7 @@ defmodule WallyWest.Runners do
         tags: clean_tags,
         state: "active",
         ephemeral: ephemeral?,
+        workspace_id: normalize_runner_workspace(attrs),
         slots: clean_slots,
         reported_busy_slots: 0,
         hostname: clean_hostname,
@@ -623,7 +743,7 @@ defmodule WallyWest.Runners do
     if WallyWest.role() != "all" do
       {:reply, {:error, :runner_not_found}, state}
     else
-      current = lookup_local_override(state.table)
+      current = lookup_local_override_source(state.table)
 
       with {:ok, next_name} <-
              optional_runner_name(attrs, Map.get(current, :name) || "local"),
@@ -654,7 +774,7 @@ defmodule WallyWest.Runners do
   end
 
   def handle_call({:update_runner, id, attrs}, _from, state) do
-    case lookup_table(state.table, {:runner, id}) do
+    case lookup_runner_for_mutation(state.table, id) do
       nil ->
         {:reply, {:error, :runner_not_found}, state}
 
@@ -670,9 +790,10 @@ defmodule WallyWest.Runners do
           }
 
           persist_entry(state.table, {:runner, id}, updated)
+          next_dirty = MapSet.delete(state.dirty_heartbeats, id)
           runner_json = to_public_runner(updated)
           WallyWest.Events.broadcast("runner_updated", runner_json)
-          {:reply, {:ok, runner_json}, state}
+          {:reply, {:ok, runner_json}, %{state | dirty_heartbeats: next_dirty}}
         else
           {:error, reason} ->
             {:reply, {:error, reason}, state}
@@ -689,7 +810,7 @@ defmodule WallyWest.Runners do
   end
 
   def handle_call({:delete_runner, id}, _from, state) do
-    case lookup_table(state.table, {:runner, id}) do
+    case lookup_runner_for_mutation(state.table, id) do
       nil ->
         {:reply, {:error, :runner_not_found}, state}
 
@@ -698,14 +819,15 @@ defmodule WallyWest.Runners do
           {:reply, {:error, :runner_busy}, state}
         else
           before_json = to_public_runner(rec)
-          delete_entry(state.table, {:runner, id})
+          delete_entry(state.table, {:runner, id}, rec)
+          next_state = drop_runner_tracking(state, id)
 
           WallyWest.Events.broadcast("runner_updated", %{
             "id" => id,
             "deleted" => true
           })
 
-          {:reply, {:ok, %{"deleted" => true, "id" => id}, before_json}, state}
+          {:reply, {:ok, %{"deleted" => true, "id" => id}, before_json}, next_state}
         end
     end
   end
@@ -715,7 +837,7 @@ defmodule WallyWest.Runners do
   end
 
   def handle_call({:deregister_runner, runner_id}, _from, state) do
-    case lookup_table(state.table, {:runner, runner_id}) do
+    case lookup_runner_for_mutation(state.table, runner_id) do
       nil ->
         {:reply, {:error, :runner_not_found}, state}
 
@@ -724,14 +846,15 @@ defmodule WallyWest.Runners do
           {:reply, {:error, :runner_busy}, state}
         else
           before_json = to_public_runner(rec)
-          delete_entry(state.table, {:runner, runner_id})
+          delete_entry(state.table, {:runner, runner_id}, rec)
+          next_state = drop_runner_tracking(state, runner_id)
 
           WallyWest.Events.broadcast("runner_updated", %{
             "id" => runner_id,
             "deleted" => true
           })
 
-          {:reply, {:ok, %{"deleted" => true, "id" => runner_id}, before_json}, state}
+          {:reply, {:ok, %{"deleted" => true, "id" => runner_id}, before_json}, next_state}
         end
     end
   end
@@ -740,32 +863,38 @@ defmodule WallyWest.Runners do
     now_ms = if is_integer(now_ms), do: now_ms, else: System.system_time(:millisecond)
     cutoff_ms = ephemeral_prune_ms()
 
-    pruned_ids =
-      :ets.select(state.table, [{{{:runner, :_}, :"$1"}, [], [:"$1"]}])
-      |> Enum.reduce([], fn rec, acc ->
+    candidates =
+      if WallyWest.Storage.postgres?() do
+        WallyWest.Storage.Postgres.list_runners()
+      else
+        :ets.select(state.table, [{{{:runner, :_}, :"$1"}, [], [:"$1"]}])
+      end
+
+    {pruned_ids, next_state} =
+      Enum.reduce(candidates, {[], state}, fn rec, {acc, st} ->
         if Map.get(rec, :ephemeral, false) == true and
              is_integer(Map.get(rec, :last_seen_unix_ms)) and
              now_ms - rec.last_seen_unix_ms > cutoff_ms and
              running_leases_count(rec.id) == 0 do
-          delete_entry(state.table, {:runner, rec.id})
+          delete_entry(st.table, {:runner, rec.id}, rec)
+          st2 = drop_runner_tracking(st, rec.id)
 
           WallyWest.Events.broadcast("runner_updated", %{
             "id" => rec.id,
             "deleted" => true
           })
 
-          [rec.id | acc]
+          {[rec.id | acc], st2}
         else
-          acc
+          {acc, st}
         end
       end)
-      |> Enum.reverse()
 
-    {:reply, pruned_ids, state}
+    {:reply, Enum.reverse(pruned_ids), next_state}
   end
 
   def handle_call({:record_heartbeat, runner_id, attrs}, _from, state) do
-    case lookup_table(state.table, {:runner, runner_id}) do
+    case lookup_runner_for_mutation(state.table, runner_id) do
       nil ->
         {:reply, {:error, :runner_unauthorized}, state}
 
@@ -789,7 +918,10 @@ defmodule WallyWest.Runners do
               last_heartbeat_iso: now_iso
           }
 
-          persist_entry(state.table, {:runner, runner_id}, updated)
+          sync_immediately? = not was_online? or rec.slots != next_slots
+
+          next_state =
+            coalesce_or_persist_heartbeat(state, runner_id, updated, now_ms, sync_immediately?)
 
           cancel_leases =
             if Process.whereis(WallyWest.Queue) do
@@ -810,7 +942,7 @@ defmodule WallyWest.Runners do
               "status" => "ok",
               "state" => updated.state,
               "cancel_leases" => cancel_leases
-            }}, state}
+            }}, next_state}
         else
           {:error, reason} ->
             {:reply, {:error, reason}, state}
@@ -819,7 +951,7 @@ defmodule WallyWest.Runners do
   end
 
   def handle_call({:touch_activity, runner_id, attrs}, _from, state) do
-    case lookup_table(state.table, {:runner, runner_id}) do
+    case lookup_runner_for_mutation(state.table, runner_id) do
       nil ->
         {:reply, {:error, :runner_unauthorized}, state}
 
@@ -838,14 +970,14 @@ defmodule WallyWest.Runners do
             last_heartbeat_iso: now_iso
         }
 
-        :ets.insert(state.table, {{:runner, runner_id}, updated})
+        next_state =
+          coalesce_or_persist_heartbeat(state, runner_id, updated, now_ms, not was_online?)
 
         if not was_online? do
-          persist_dets({:runner, runner_id}, updated)
           WallyWest.Events.broadcast("runner_updated", to_public_runner(updated))
         end
 
-        {:reply, {:ok, updated}, state}
+        {:reply, {:ok, updated}, next_state}
     end
   end
 
@@ -923,6 +1055,7 @@ defmodule WallyWest.Runners do
     %{
       "id" => rec.id,
       "name" => rec.name,
+      "workspace_id" => Map.get(rec, :workspace_id) || "shared",
       "kind" => "remote",
       "status" => status,
       "state" => rec.state,
@@ -953,6 +1086,54 @@ defmodule WallyWest.Runners do
     WallyWest.Queue.count_running_for_runner(runner_id)
   end
 
+  defp remote_records_source do
+    if WallyWest.Storage.postgres?() do
+      WallyWest.Storage.Postgres.list_runners()
+    else
+      remote_records_from_ets()
+    end
+  end
+
+  defp lookup_remote_source(id) when is_binary(id) do
+    if WallyWest.Storage.postgres?() do
+      WallyWest.Storage.Postgres.get_runner(id)
+    else
+      lookup_remote_ets(id)
+    end
+  end
+
+  defp lookup_runner_for_mutation(table, id) when is_binary(id) do
+    case lookup_table(table, {:runner, id}) do
+      %{} = rec ->
+        rec
+
+      nil ->
+        if WallyWest.Storage.postgres?() do
+          case WallyWest.Storage.Postgres.get_runner(id) do
+            %{} = rec ->
+              insert_runner_ets(table, rec)
+              rec
+
+            _ ->
+              nil
+          end
+        else
+          nil
+        end
+    end
+  end
+
+  defp lookup_local_override_source(table) do
+    if WallyWest.Storage.postgres?() do
+      case WallyWest.Storage.Postgres.get_local_runner_override() do
+        map when is_map(map) -> map
+        _ -> lookup_local_override(table)
+      end
+    else
+      lookup_local_override(table)
+    end
+  end
+
   defp remote_records_from_ets do
     if :ets.whereis(@ets_table) != :undefined do
       :ets.select(@ets_table, [{{{:runner, :_}, :"$1"}, [], [:"$1"]}])
@@ -977,6 +1158,19 @@ defmodule WallyWest.Runners do
   end
 
   defp lookup_local_override_ets do
+    if WallyWest.Storage.postgres?() do
+      case WallyWest.Storage.Postgres.get_local_runner_override() do
+        map when is_map(map) -> map
+        _ -> lookup_local_override_ets_only()
+      end
+    else
+      lookup_local_override_ets_only()
+    end
+  rescue
+    _ -> lookup_local_override_ets_only()
+  end
+
+  defp lookup_local_override_ets_only do
     if :ets.whereis(@ets_table) != :undefined do
       case :ets.lookup(@ets_table, {:local_override, "local"}) do
         [{{:local_override, "local"}, map}] when is_map(map) -> map
@@ -1003,9 +1197,79 @@ defmodule WallyWest.Runners do
     end
   end
 
-  defp persist_entry(table, key, value) do
+  defp ensure_tokens_ets_table do
+    case :ets.whereis(@tokens_ets_table) do
+      :undefined ->
+        :ets.new(@tokens_ets_table, [:named_table, :set, :public, read_concurrency: true])
+
+      tid ->
+        tid
+    end
+  end
+
+  defp clear_tokens_ets_table do
+    if :ets.whereis(@tokens_ets_table) != :undefined do
+      :ets.delete_all_objects(@tokens_ets_table)
+    end
+
+    :ok
+  end
+
+  defp index_runner_token(%{id: id, token_sha256: hash})
+       when is_binary(id) and is_binary(hash) and byte_size(hash) == 32 do
+    if :ets.whereis(@tokens_ets_table) != :undefined do
+      :ets.insert(@tokens_ets_table, {hash, id})
+    end
+
+    :ok
+  end
+
+  defp index_runner_token(_), do: :ok
+
+  defp unindex_runner_token(%{token_sha256: hash})
+       when is_binary(hash) and byte_size(hash) == 32 do
+    if :ets.whereis(@tokens_ets_table) != :undefined do
+      :ets.delete(@tokens_ets_table, hash)
+    end
+
+    :ok
+  end
+
+  defp unindex_runner_token(_), do: :ok
+
+  defp insert_runner_ets(table, %{id: id} = rec) when is_binary(id) do
+    case lookup_table(table, {:runner, id}) do
+      %{} = prev when prev.token_sha256 != rec.token_sha256 -> unindex_runner_token(prev)
+      _ -> :ok
+    end
+
+    :ets.insert(table, {{:runner, id}, rec})
+    index_runner_token(rec)
+    :ok
+  end
+
+  defp persist_entry(table, {:runner, id} = key, value) do
+    insert_runner_ets(table, value)
+
+    if WallyWest.Storage.postgres?() do
+      _ = WallyWest.Storage.Postgres.put_runner(id, value)
+      broadcast_runners_invalidation()
+      :ok
+    else
+      persist_dets(key, value)
+    end
+  end
+
+  defp persist_entry(table, {:local_override, "local"} = key, value) do
     :ets.insert(table, {key, value})
-    persist_dets(key, value)
+
+    if WallyWest.Storage.postgres?() do
+      _ = WallyWest.Storage.Postgres.put_local_runner_override(value)
+      broadcast_runners_invalidation()
+      :ok
+    else
+      persist_dets(key, value)
+    end
   end
 
   defp persist_dets(key, value) do
@@ -1024,13 +1288,155 @@ defmodule WallyWest.Runners do
     end
   end
 
-  defp delete_entry(table, key) do
+  defp delete_entry(table, {:runner, id} = key, rec) do
+    old = rec || lookup_table(table, key)
+    unindex_runner_token(old)
     :ets.delete(table, key)
 
-    if open_dets?() do
-      _ = :dets.delete(@dets_table, key)
-      _ = :dets.sync(@dets_table)
-      enforce_permissions(store_path())
+    if WallyWest.Storage.postgres?() do
+      _ = WallyWest.Storage.Postgres.delete_runner(id)
+      broadcast_runners_invalidation()
+    else
+      if open_dets?() do
+        _ = :dets.delete(@dets_table, key)
+        _ = :dets.sync(@dets_table)
+        enforce_permissions(store_path())
+      end
+    end
+
+    :ok
+  end
+
+  defp drop_runner_tracking(state, runner_id) do
+    next_dirty = MapSet.delete(state.dirty_heartbeats, runner_id)
+    next_pg = Map.delete(state.last_pg_sync_ms, runner_id)
+
+    if MapSet.size(next_dirty) == 0 do
+      cancel_heartbeat_flush_timer(%{
+        state
+        | dirty_heartbeats: next_dirty,
+          last_pg_sync_ms: next_pg
+      })
+    else
+      %{state | dirty_heartbeats: next_dirty, last_pg_sync_ms: next_pg}
+    end
+  end
+
+  defp coalesce_or_persist_heartbeat(state, runner_id, updated, now_ms, force_sync?) do
+    insert_runner_ets(state.table, updated)
+
+    if WallyWest.Storage.postgres?() do
+      last_sync = Map.get(state.last_pg_sync_ms, runner_id, 0)
+
+      if force_sync? or now_ms - last_sync >= @default_pg_heartbeat_sync_ms do
+        _ = WallyWest.Storage.Postgres.put_runner(runner_id, updated)
+        next_dirty = MapSet.delete(state.dirty_heartbeats, runner_id)
+        next_pg = Map.put(state.last_pg_sync_ms, runner_id, now_ms)
+        %{state | dirty_heartbeats: next_dirty, last_pg_sync_ms: next_pg}
+      else
+        next_dirty = MapSet.put(state.dirty_heartbeats, runner_id)
+        timer = ensure_heartbeat_flush_timer(state.flush_timer)
+        %{state | dirty_heartbeats: next_dirty, flush_timer: timer}
+      end
+    else
+      if force_sync? do
+        persist_dets({:runner, runner_id}, updated)
+        next_dirty = MapSet.delete(state.dirty_heartbeats, runner_id)
+        %{state | dirty_heartbeats: next_dirty}
+      else
+        next_dirty = MapSet.put(state.dirty_heartbeats, runner_id)
+        timer = ensure_heartbeat_flush_timer(state.flush_timer)
+        %{state | dirty_heartbeats: next_dirty, flush_timer: timer}
+      end
+    end
+  end
+
+  defp ensure_heartbeat_flush_timer(nil) do
+    Process.send_after(self(), :flush_heartbeats, heartbeat_flush_ms())
+  end
+
+  defp ensure_heartbeat_flush_timer(ref) when is_reference(ref), do: ref
+
+  defp cancel_heartbeat_flush_timer(state) do
+    if is_reference(state.flush_timer) do
+      _ = Process.cancel_timer(state.flush_timer)
+    end
+
+    drain_heartbeat_flush_messages()
+    %{state | flush_timer: nil}
+  end
+
+  defp drain_heartbeat_flush_messages do
+    receive do
+      :flush_heartbeats -> drain_heartbeat_flush_messages()
+    after
+      0 -> :ok
+    end
+  end
+
+  defp flush_dirty_heartbeats_sync(state) do
+    state = cancel_heartbeat_flush_timer(state)
+
+    if MapSet.size(state.dirty_heartbeats) == 0 do
+      state
+    else
+      rows =
+        Enum.flat_map(state.dirty_heartbeats, fn runner_id ->
+          case lookup_table(state.table, {:runner, runner_id}) do
+            %{} = rec -> [{{:runner, runner_id}, rec}]
+            _ -> []
+          end
+        end)
+
+      if WallyWest.Storage.postgres?() do
+        now_ms = System.system_time(:millisecond)
+
+        next_pg =
+          Enum.reduce(rows, state.last_pg_sync_ms, fn {{:runner, id}, rec}, acc ->
+            _ = WallyWest.Storage.Postgres.put_runner(id, rec)
+            Map.put(acc, id, now_ms)
+          end)
+
+        %{state | dirty_heartbeats: MapSet.new(), last_pg_sync_ms: next_pg}
+      else
+        if rows != [] and open_dets?() do
+          case :dets.insert(@dets_table, rows) do
+            :ok ->
+              _ = :dets.sync(@dets_table)
+              enforce_permissions(store_path())
+
+            {:error, _} ->
+              :ok
+          end
+        end
+
+        %{state | dirty_heartbeats: MapSet.new()}
+      end
+    end
+  end
+
+  defp load_postgres_into_ets(table) do
+    Enum.each(WallyWest.Storage.Postgres.list_runners(), fn rec ->
+      if is_map(rec) and is_binary(Map.get(rec, :id)) do
+        insert_runner_ets(table, rec)
+      end
+    end)
+
+    case WallyWest.Storage.Postgres.get_local_runner_override() do
+      override when is_map(override) ->
+        :ets.insert(table, {{:local_override, "local"}, override})
+
+      _ ->
+        :ok
+    end
+
+    :ok
+  end
+
+  defp broadcast_runners_invalidation do
+    if Code.ensure_loaded?(WallyWest.PubSub) and
+         function_exported?(WallyWest.PubSub, :broadcast_invalidation, 1) do
+      _ = WallyWest.PubSub.broadcast_invalidation(:runners)
     end
 
     :ok
@@ -1039,6 +1445,27 @@ defmodule WallyWest.Runners do
   defp dets_enabled? do
     path = store_path()
     is_binary(path) and path != ""
+  end
+
+  defp normalize_runner_workspace(attrs) when is_map(attrs) do
+    case Map.get(attrs, "workspace_id", Map.get(attrs, :workspace_id)) do
+      val when is_binary(val) ->
+        trimmed = String.trim(val)
+
+        cond do
+          trimmed in ["", "shared", "*"] ->
+            "shared"
+
+          match?({:ok, _}, WallyWest.Workspaces.validate_workspace_id(trimmed)) ->
+            trimmed
+
+          true ->
+            "shared"
+        end
+
+      _ ->
+        "shared"
+    end
   end
 
   defp open_dets do
@@ -1088,7 +1515,7 @@ defmodule WallyWest.Runners do
       :dets.foldl(
         fn
           {{:runner, id}, rec}, :ok when is_binary(id) and is_map(rec) ->
-            :ets.insert(table, {{:runner, id}, rec})
+            insert_runner_ets(table, Map.put(rec, :id, id))
             :ok
 
           {{:local_override, "local"}, rec}, :ok when is_map(rec) ->

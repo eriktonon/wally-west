@@ -1,7 +1,7 @@
 defmodule WallyWest.Plugins do
   @moduledoc """
   Catálogo de Step Plugins Tipados (`uses: "<nome>@<versao>"`, `kind: "plugin"`).
-  Combina os 6 plugins built-in curados e imutáveis (`source: "builtin"`) com
+  Combina os 7 plugins built-in curados e imutáveis (`source: "builtin"`) com
   plugins customizados publicados via `POST /api/v1/plugins` (`source: "custom"`).
 
   Invariante AppSec: nenhum plugin interpola texto bruto `${{ ... }}` em `commands`.
@@ -641,7 +641,7 @@ defmodule WallyWest.Plugins do
 
   defp opt_string(_, _, _), do: nil
 
-  # --- 6 Curated Immutable Built-in Plugins ---
+  # --- 7 Curated Immutable Built-in Plugins ---
 
   def builtin_definitions do
     [
@@ -650,7 +650,8 @@ defmodule WallyWest.Plugins do
       builtin_oci_hardened_build(),
       builtin_eks_rollout(),
       builtin_aks_rollout(),
-      builtin_node_ci_guard()
+      builtin_node_ci_guard(),
+      builtin_cosign_attest()
     ]
   end
 
@@ -1116,6 +1117,83 @@ defmodule WallyWest.Plugins do
         }
       ],
       steps: [builtin_step("node_guard", "Node.js CI Guard", 300, commands)]
+    }
+  end
+
+  defp builtin_cosign_attest do
+    commands = [
+      sh(~S"""
+      set +x; if [ -z "${WALLY_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${WALLY_ID_TOKEN_REQUEST_TOKEN:-}" ]; then echo "[cosign-attest] missing WALLY_ID_TOKEN_REQUEST_URL or WALLY_ID_TOKEN_REQUEST_TOKEN (enable id_token: \"write\" on a non-fork run)" >&2; exit 2; fi
+      """),
+      sh(~S"""
+      command -v curl >/dev/null 2>&1 || { echo "[cosign-attest] curl CLI not found in PATH" >&2; exit 127; }
+      """),
+      sh(~S"""
+      command -v cosign >/dev/null 2>&1 || { echo "[cosign-attest] cosign CLI not found in PATH" >&2; exit 127; }
+      """),
+      sh(~S"""
+      if [ -n "${WALLY_INPUT_PREDICATE_PATH:-}" ]; then case "$WALLY_INPUT_PREDICATE_PATH" in /*|-*|*../*|../*|*/..|..) echo "[cosign-attest] invalid predicate_path" >&2; exit 2 ;; esac; test -f "$WALLY_INPUT_PREDICATE_PATH" || { echo "[cosign-attest] predicate_path not found: $WALLY_INPUT_PREDICATE_PATH" >&2; exit 2; }; fi
+      """),
+      sh(~S"""
+      set +x; umask 077; __hdr="$(mktemp "${TMPDIR:-/tmp}/wally-oidc-hdr.XXXXXX")"; __resp="$(mktemp "${TMPDIR:-/tmp}/wally-oidc-resp.XXXXXX")"; __jwt="$(mktemp "${TMPDIR:-/tmp}/wally-oidc-jwt.XXXXXX")"; trap 'rm -f "$__hdr" "$__resp" "$__jwt"' EXIT; case "$WALLY_ID_TOKEN_REQUEST_URL" in *\?*) __sep="&" ;; *) __sep="?" ;; esac; __url="${WALLY_ID_TOKEN_REQUEST_URL}${__sep}audience=${WALLY_INPUT_OIDC_AUDIENCE:-sigstore}"; printf 'header = "Authorization: Bearer %s"\n' "$WALLY_ID_TOKEN_REQUEST_TOKEN" > "$__hdr"; curl -fsS --config "$__hdr" "$__url" -o "$__resp" || { echo "[cosign-attest] failed to exchange workload OIDC token from controller" >&2; exit 1; }; rm -f "$__hdr"; if command -v jq >/dev/null 2>&1; then jq -er '.value // .token' "$__resp" > "$__jwt"; else sed -n 's/.*"value"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$__resp" | head -n 1 > "$__jwt"; fi; rm -f "$__resp"; __tok="$(cat "$__jwt")"; case "$__tok" in *.*.*) ;; *) echo "[cosign-attest] controller returned malformed OIDC JWT" >&2; exit 1 ;; esac; cosign sign --yes --identity-token "$__jwt" "$WALLY_INPUT_IMAGE_DIGEST"; if [ -n "${WALLY_INPUT_PREDICATE_PATH:-}" ]; then cosign attest --yes --identity-token "$__jwt" --type "${WALLY_INPUT_PREDICATE_TYPE:-slsaprovenance}" --predicate "$WALLY_INPUT_PREDICATE_PATH" "$WALLY_INPUT_IMAGE_DIGEST"; fi
+      """)
+    ]
+
+    %{
+      kind: "plugin",
+      source: "builtin",
+      name: "cosign-attest",
+      version: 1,
+      title: "Sigstore Cosign Keyless Sign & SLSA Attest",
+      description:
+        "Solicita JWT OIDC efêmero do workload (id_token: write) sem vazamento em logs e assina/atesta digests OCI via Sigstore Cosign.",
+      category: "supply-chain",
+      tags: ["cosign", "sigstore", "slsa", "oidc", "supply-chain"],
+      inputs: [
+        %{
+          name: "image_digest",
+          type: "string",
+          required: true,
+          pattern: "^[A-Za-z0-9][A-Za-z0-9._/:-]{0,255}@sha256:[0-9a-fA-F]{64}$",
+          description:
+            "Referência OCI imutável com digest SHA-256 (ex.: ghcr.io/org/app@sha256:...)."
+        },
+        %{
+          name: "oidc_audience",
+          type: "string",
+          default: "sigstore",
+          required: false,
+          pattern: "^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,255}$",
+          description: "Audience OIDC solicitado em WALLY_ID_TOKEN_REQUEST_URL."
+        },
+        %{
+          name: "predicate_path",
+          type: "string",
+          default: "",
+          required: false,
+          pattern: "^((?!\\.\\.(?:/|$))(?!.*/\\.\\.(?:/|$))[A-Za-z0-9.][A-Za-z0-9._/-]{0,127})?$",
+          description:
+            "Caminho relativo opcional do predicado JSON (SLSA/SBOM) para cosign attest."
+        },
+        %{
+          name: "predicate_type",
+          type: "choice",
+          choices: [
+            "slsaprovenance",
+            "slsaprovenance02",
+            "slsaprovenance1",
+            "spdx",
+            "spdxjson",
+            "cyclonedx",
+            "vuln",
+            "custom"
+          ],
+          default: "slsaprovenance",
+          required: false,
+          description: "Tipo de predicado in-toto para cosign attest (--type)."
+        }
+      ],
+      steps: [builtin_step("cosign_attest", "Cosign Keyless Sign & Attest", 300, commands)]
     }
   end
 end

@@ -36,24 +36,31 @@ defmodule WallyWest.Contract do
   @with_key ~r/\A[a-z][a-z0-9_]{0,63}\z/
   @max_with_entries 32
   @max_with_value_bytes 4096
-  @plugin_input_env_key ~r/\AWALLY_INPUT_[A-Z][A-Z0-9_]*\z/
+  @plugin_input_env_key ~r/\A(?:WALLY_INPUT_[A-Z][A-Z0-9_]*|WALLY_MATRIX_[A-Z_][A-Z0-9_]*)\z/
   @service_alias ~r/\A[a-z][a-z0-9-]{0,31}\z/
   @max_services 4
   @max_service_env_entries 32
   @service_env_key ~r/\A[A-Za-z_][A-Za-z0-9_]*\z/
   @image_regex ~r/\A[A-Za-z0-9][A-Za-z0-9._\/:@-]{0,255}\z/
   @runs_on_tag ~r/\A[a-z0-9][a-z0-9._:-]{0,31}\z/
+  @matrix_runs_on_tag ~r/\A[a-z0-9][a-z0-9._:-]{0,47}\z/
   @max_runs_on 16
+  @environment_slug ~r/\A[a-z0-9][a-z0-9._-]{0,63}\z/
+  @step_secret_name ~r/\A[A-Z][A-Z0-9_]{0,63}\z/
+  @max_step_secrets 64
   @known_pipeline_keys MapSet.new(~w(
     $schema name env steps branches every_seconds schedule concurrency on
-    parameters keep_runs keep_days acl runs_on id inserted_at created_at
-    updated_at schema_version definition_hash origin provider repo file_path
-    last_run next_fire_at action
+    parameters keep_runs keep_days acl runs_on workspace_id priority id inserted_at
+    created_at updated_at schema_version definition_hash origin provider repo
+    file_path last_run next_fire_at action
   ))
   @known_step_keys MapSet.new(~w(
     key name commands uses with approval needs timeout_seconds max_log_bytes
     image network services if continue_on_error paths cache retry reports
-    runs_on env source
+    runs_on env source strategy allow_dynamic_steps id_token permissions
+    environment secrets matrix_group matrix_index matrix_total matrix_values
+    matrix_fail_fast matrix_max_parallel dynamic_depth parent_step_key
+    allowed_secrets
   ))
 
   def providers, do: @providers
@@ -162,23 +169,36 @@ defmodule WallyWest.Contract do
          {:ok, keep_runs} <- keep_runs_ok(raw_keep(attrs, "keep_runs", :keep_runs)),
          {:ok, keep_days} <- keep_days_ok(raw_keep(attrs, "keep_days", :keep_days)),
          {:ok, acl} <- acl_ok(raw_acl(attrs)),
-         {:ok, runs_on} <- runs_on_ok(raw_runs_on(attrs)) do
-      {:ok,
-       %{
-         name: String.trim(name),
-         env: env,
-         steps: normalized,
-         branches: branches,
-         every_seconds: every,
-         schedule: schedule,
-         concurrency: concurrency,
-         on: on,
-         parameters: parameters,
-         keep_runs: keep_runs,
-         keep_days: keep_days,
-         acl: acl,
-         runs_on: runs_on
-       }}
+         {:ok, runs_on} <- runs_on_ok(raw_runs_on(attrs)),
+         {:ok, workspace_id} <- parse_optional_workspace_id(attrs),
+         {:ok, priority} <- parse_optional_priority(attrs) do
+      base_pipeline = %{
+        name: String.trim(name),
+        env: env,
+        steps: normalized,
+        branches: branches,
+        every_seconds: every,
+        schedule: schedule,
+        concurrency: concurrency,
+        on: on,
+        parameters: parameters,
+        keep_runs: keep_runs,
+        keep_days: keep_days,
+        acl: acl,
+        runs_on: runs_on
+      }
+
+      base_pipeline =
+        if workspace_id != "default",
+          do: Map.put(base_pipeline, :workspace_id, workspace_id),
+          else: base_pipeline
+
+      base_pipeline =
+        if priority != "normal",
+          do: Map.put(base_pipeline, :priority, priority),
+          else: base_pipeline
+
+      {:ok, base_pipeline}
     end
   end
 
@@ -372,10 +392,50 @@ defmodule WallyWest.Contract do
           :invalid
       end
 
-    do_parse_trigger(normalized_kind, attrs)
+    case do_parse_trigger(normalized_kind, attrs) do
+      {:ok, parsed} ->
+        case parse_optional_priority(attrs) do
+          {:ok, "normal"} -> {:ok, parsed}
+          {:ok, prio} -> {:ok, Map.put(parsed, :priority, prio)}
+          {:error, reason} -> {:error, reason}
+        end
+
+      other ->
+        other
+    end
   end
 
   def parse_trigger(_), do: {:error, :invalid_trigger}
+
+  defp parse_optional_workspace_id(attrs) when is_map(attrs) do
+    raw = Map.get(attrs, "workspace_id", Map.get(attrs, :workspace_id))
+
+    cond do
+      is_nil(raw) or raw == "" ->
+        {:ok, "default"}
+
+      is_binary(raw) ->
+        WallyWest.Workspaces.validate_workspace_id(raw)
+
+      true ->
+        {:error, :invalid_workspace_id}
+    end
+  end
+
+  defp parse_optional_priority(attrs) when is_map(attrs) do
+    raw = Map.get(attrs, "priority", Map.get(attrs, :priority))
+
+    cond do
+      is_nil(raw) or raw == "" ->
+        {:ok, "normal"}
+
+      is_binary(raw) and String.trim(raw) in ["critical-hotfix", "normal", "batch-nightly"] ->
+        {:ok, String.trim(raw)}
+
+      true ->
+        {:error, :invalid_priority}
+    end
+  end
 
   defp do_parse_trigger("manual", attrs) do
     with {:ok, revision} <-
@@ -617,6 +677,43 @@ defmodule WallyWest.Contract do
   def error_code(:mcp_mode_locked_by_env), do: "MCP_MODE_LOCKED_BY_ENV"
   def error_code(:mcp_mode_forbidden), do: "MCP_MODE_FORBIDDEN"
   def error_code(:invalid_mcp_mode), do: "INVALID_MCP_MODE"
+  def error_code(:invalid_matrix), do: "INVALID_MATRIX"
+  def error_code(:matrix_empty), do: "MATRIX_EMPTY"
+  def error_code(:matrix_too_large), do: "MATRIX_TOO_LARGE"
+  def error_code(:unpinned_reusable_workflow), do: "UNPINNED_REUSABLE_WORKFLOW"
+  def error_code(:reusable_workflow_fetch_failed), do: "REUSABLE_WORKFLOW_FETCH_FAILED"
+  def error_code(:dynamic_steps_not_allowed), do: "DYNAMIC_STEPS_NOT_ALLOWED"
+  def error_code(:fork_dynamic_steps_forbidden), do: "FORK_DYNAMIC_STEPS_FORBIDDEN"
+  def error_code(:dynamic_dag_too_deep), do: "DYNAMIC_DAG_TOO_DEEP"
+  def error_code(:dynamic_dag_step_budget_exceeded), do: "DYNAMIC_DAG_STEP_BUDGET_EXCEEDED"
+  def error_code(:invalid_id_token_permission), do: "INVALID_ID_TOKEN_PERMISSION"
+  def error_code(:invalid_environment), do: "INVALID_ENVIRONMENT"
+  def error_code(:invalid_step_secrets), do: "INVALID_STEP_SECRETS"
+  def error_code(:invalid_catalog), do: "INVALID_CATALOG"
+  def error_code(:catalog_sync_failed), do: "CATALOG_SYNC_FAILED"
+  def error_code(:invalid_oidc_ticket), do: "INVALID_OIDC_TICKET"
+  def error_code(:expired_oidc_ticket), do: "EXPIRED_OIDC_TICKET"
+  def error_code(:fork_oidc_forbidden), do: "FORK_OIDC_FORBIDDEN"
+  def error_code(:oidc_permission_denied), do: "OIDC_PERMISSION_DENIED"
+  def error_code(:job_not_running), do: "JOB_NOT_RUNNING"
+  def error_code(:invalid_audience), do: "INVALID_AUDIENCE"
+  def error_code(:unsupported_alg), do: "UNSUPPORTED_ALG"
+  def error_code(:oidc_keys_unavailable), do: "OIDC_KEYS_UNAVAILABLE"
+  def error_code(:invalid_workspace_id), do: "INVALID_WORKSPACE_ID"
+  def error_code(:invalid_priority), do: "INVALID_PRIORITY"
+  def error_code(:workspace_quota_exceeded), do: "WORKSPACE_QUOTA_EXCEEDED"
+  def error_code(:cannot_delete_default_workspace), do: "CANNOT_DELETE_DEFAULT_WORKSPACE"
+  def error_code(:workspace_already_exists), do: "WORKSPACE_ALREADY_EXISTS"
+  def error_code(:environment_frozen), do: "ENVIRONMENT_FROZEN"
+  def error_code(:environment_branch_forbidden), do: "ENVIRONMENT_BRANCH_FORBIDDEN"
+  def error_code(:environment_cooldown_active), do: "ENVIRONMENT_COOLDOWN_ACTIVE"
+  def error_code(:unpinned_oci_digest), do: "UNPINNED_OCI_DIGEST"
+  def error_code(:signature_required), do: "SIGNATURE_REQUIRED"
+  def error_code(:invalid_package_signature), do: "INVALID_PACKAGE_SIGNATURE"
+  def error_code(:invalid_storage_key), do: "INVALID_STORAGE_KEY"
+  def error_code(:storage_value_too_large), do: "STORAGE_VALUE_TOO_LARGE"
+  def error_code(:plugin_storage_quota_exceeded), do: "PLUGIN_STORAGE_QUOTA_EXCEEDED"
+  def error_code(:etag_mismatch), do: "ETAG_MISMATCH"
   def error_code({:unknown_pipeline_field, _}), do: "UNKNOWN_PIPELINE_FIELD"
   def error_code({:unknown_step_field, _, _}), do: "UNKNOWN_STEP_FIELD"
   def error_code(other), do: "INVALID_#{other |> to_string() |> String.upcase()}"
@@ -885,6 +982,77 @@ defmodule WallyWest.Contract do
     do:
       "Alteração de origin (scheme://host:port) da URL exige reenvio explícito da credencial/auth_secret."
 
+  def error_detail(:invalid_matrix),
+    do:
+      "Bloco strategy.matrix inválido (verifique eixos ^[A-Za-z_][A-Za-z0-9_]{0,47}$, listas escalares, include/exclude, fail_fast booleano e max_parallel >= 1)."
+
+  def error_detail(:matrix_empty),
+    do: "A combinação efetiva de strategy.matrix após exclude/include resultou em 0 células."
+
+  def error_detail(:matrix_too_large),
+    do:
+      "A expansão de strategy.matrix excede o limite de células (WALLY_MAX_MATRIX_CELLS) ou de steps por execução (WALLY_MAX_RUN_STEPS)."
+
+  def error_detail(:unpinned_reusable_workflow),
+    do:
+      "Reusable workflow cross-repo exige ref imutável (@<sha_40_hex> ou @vX.Y.Z); branches mutáveis como @main ou @HEAD são proibidas."
+
+  def error_detail(:reusable_workflow_fetch_failed),
+    do: "Falha ao buscar o manifesto remoto do reusable workflow cross-repo no conector SCM."
+
+  def error_detail(:dynamic_steps_not_allowed),
+    do: "Emissão de .wally.child.json recusada: o step pai não declarou allow_dynamic_steps=true."
+
+  def error_detail(:fork_dynamic_steps_forbidden),
+    do:
+      "Emissão dinâmica de child DAGs (.wally.child.json) é proibida em Merge/Pull Requests de fork."
+
+  def error_detail(:dynamic_dag_too_deep),
+    do: "Profundidade máxima de child DAGs dinâmicas excedida (limite: 2 níveis)."
+
+  def error_detail(:dynamic_dag_step_budget_exceeded),
+    do: "Orçamento máximo de steps acumulados por execução excedido (WALLY_MAX_RUN_STEPS)."
+
+  def error_detail(:invalid_id_token_permission),
+    do: "Permissão OIDC id_token inválida no step (esperado 'none' ou 'write')."
+
+  def error_detail(:invalid_environment),
+    do: "Campo environment inválido no step (esperado slug ^[a-z0-9][a-z0-9._-]{0,63}$)."
+
+  def error_detail(:invalid_step_secrets),
+    do:
+      "Campo secrets inválido no step (esperado 'inherit' ou lista de nomes de segredos válidos)."
+
+  def error_detail(:invalid_catalog),
+    do: "Catálogo remoto de Marketplace inválido ou contendo blueprints malformados."
+
+  def error_detail(:catalog_sync_failed),
+    do: "Falha ao sincronizar o arquivo wally-marketplace.json do catálogo organizacional."
+
+  def error_detail(:invalid_oidc_ticket),
+    do: "Ticket de requisição OIDC ausente, malformado ou com assinatura inválida."
+
+  def error_detail(:expired_oidc_ticket),
+    do: "Ticket de requisição OIDC expirado."
+
+  def error_detail(:fork_oidc_forbidden),
+    do: "Emissão de id_token OIDC bloqueada por política Zero-Trust em execuções de Fork PR/MR."
+
+  def error_detail(:oidc_permission_denied),
+    do: "O step não declarou permissão id_token: 'write'."
+
+  def error_detail(:job_not_running),
+    do: "O job vinculado ao ticket OIDC não está mais em estado running."
+
+  def error_detail(:invalid_audience),
+    do: "Parâmetro audience OIDC ausente ou inválido (1..256 bytes UTF-8 limpos)."
+
+  def error_detail(:unsupported_alg),
+    do: "Algoritmo de assinatura OIDC não suportado (esperado RS256 ou EdDSA)."
+
+  def error_detail(:oidc_keys_unavailable),
+    do: "Chaves de assinatura OIDC temporariamente indisponíveis."
+
   def error_detail({:unknown_pipeline_field, field}) do
     hint = pipeline_field_typo_hint(field)
 
@@ -1035,14 +1203,25 @@ defmodule WallyWest.Contract do
   defp step_env_ok(env) when env == %{}, do: {:ok, %{}}
 
   defp step_env_ok(env) when is_map(env) and not is_struct(env) do
+    step_env_ok(env, false)
+  end
+
+  defp step_env_ok(_), do: {:error, :invalid_env}
+
+  defp step_env_ok(nil, _allow_plugin_inputs?), do: {:ok, %{}}
+  defp step_env_ok(env, _allow_plugin_inputs?) when env == %{}, do: {:ok, %{}}
+
+  defp step_env_ok(env, allow_plugin_inputs?) when is_map(env) and not is_struct(env) do
     if map_size(env) > @max_step_env_entries do
       {:error, :invalid_env}
     else
       Enum.reduce_while(env, {:ok, %{}}, fn {key, value}, {:ok, acc} ->
         clean_key = to_string(key)
+        allowed_runtime_input? = allow_plugin_inputs? and plugin_input_env_key?(clean_key)
 
         cond do
-          not Regex.match?(@step_env_key, clean_key) or reserved_step_env_key?(clean_key) ->
+          not Regex.match?(@step_env_key, clean_key) or
+              (reserved_step_env_key?(clean_key) and not allowed_runtime_input?) ->
             {:halt, {:error, :invalid_env}}
 
           not is_binary(value) ->
@@ -1059,7 +1238,7 @@ defmodule WallyWest.Contract do
     end
   end
 
-  defp step_env_ok(_), do: {:error, :invalid_env}
+  defp step_env_ok(_, _allow_plugin_inputs?), do: {:error, :invalid_env}
 
   def reserved_step_env_key?(key) when is_binary(key) do
     up = String.upcase(key)
@@ -1151,7 +1330,35 @@ defmodule WallyWest.Contract do
     end)
   end
 
-  defp normalize_step(%{"key" => key, "name" => name} = raw) when is_binary(key) do
+  @doc """
+  Re-hidrata um step expandido persistido (preservando `WALLY_INPUT_*`, `WALLY_MATRIX_*`
+  e metadados internos de matrix, child DAG e isolamento de segredos).
+  """
+  def hydrate_persisted_step(raw) when is_map(raw) and not is_struct(raw) do
+    stringified = stringify_template_value(raw)
+    needs_backup = Map.get(stringified, "needs") || []
+    probe = Map.put(stringified, "needs", [])
+
+    with {:ok, step} <- normalize_step(probe, true),
+         {:ok, needs} <- needs_ok(needs_backup) do
+      {:ok, Map.put(step, :needs, needs)}
+    end
+  end
+
+  def hydrate_persisted_step(_), do: {:error, :invalid_step_key}
+
+  defp normalize_step(%{key: key, name: name} = raw) when is_binary(key) and is_binary(name) do
+    normalize_step(stringify_template_value(raw), has_persisted_runtime_meta?(raw))
+  end
+
+  defp normalize_step(%{"key" => key, "name" => _name} = raw) when is_binary(key) do
+    normalize_step(raw, has_persisted_runtime_meta?(raw))
+  end
+
+  defp normalize_step(_), do: {:error, :invalid_step_key}
+
+  defp normalize_step(%{"key" => key, "name" => name} = raw, persisted_runtime?)
+       when is_binary(key) do
     commands = Map.get(raw, "commands", [])
     raw_uses = step_field(raw, "uses") || Map.get(raw, "uses")
     raw_with = step_field(raw, "with") || Map.get(raw, "with")
@@ -1161,6 +1368,13 @@ defmodule WallyWest.Contract do
          :ok <- text_ok(name),
          {:ok, uses} <- uses_ok(raw_uses),
          {:ok, with_map} <- with_ok(uses, raw_with),
+         {:ok, strategy} <- WallyWest.Matrix.parse_strategy(step_field(raw, "strategy")),
+         {:ok, allow_dynamic} <- allow_dynamic_steps_ok(step_field(raw, "allow_dynamic_steps")),
+         {:ok, id_token, permissions} <-
+           id_token_permissions_ok(step_field(raw, "id_token"), step_field(raw, "permissions")),
+         {:ok, environment} <- environment_ok(step_field(raw, "environment")),
+         {:ok, secrets} <- step_secrets_ok(step_field(raw, "secrets")),
+         {:ok, runtime_meta} <- persisted_runtime_meta_ok(raw),
          {:ok, approval} <- approval_ok(Map.get(raw, "approval", false)),
          {:ok, cmds} <- commands_ok(commands, gate?(approval) or is_binary(uses)),
          {:ok, needs} <- needs_ok(raw["needs"] || []),
@@ -1176,8 +1390,8 @@ defmodule WallyWest.Contract do
          {:ok, cache} <- cache_ok(Map.get(raw, "cache")),
          {:ok, retry} <- retry_ok(Map.get(raw, "retry")),
          {:ok, reports} <- reports_ok(step_field(raw, "reports") || Map.get(raw, "reports")),
-         {:ok, runs_on} <- runs_on_ok(raw_runs_on(raw)),
-         {:ok, step_env} <- step_env_ok(raw_env(raw)),
+         {:ok, runs_on} <- step_runs_on_ok(raw_runs_on(raw), strategy, persisted_runtime?),
+         {:ok, step_env} <- step_env_ok(raw_env(raw), persisted_runtime?),
          {:ok, source} <- source_ok(raw["source"]) do
       step = %{
         key: key,
@@ -1203,11 +1417,17 @@ defmodule WallyWest.Contract do
        |> maybe_put_retry(retry)
        |> maybe_put_max_log_bytes(max_log_bytes)
        |> maybe_put_reports(reports)
-       |> maybe_put_uses(uses, with_map)}
+       |> maybe_put_uses(uses, with_map)
+       |> maybe_put_strategy(strategy)
+       |> maybe_put_allow_dynamic_steps(allow_dynamic)
+       |> maybe_put_id_token_permissions(id_token, permissions)
+       |> maybe_put_environment(environment)
+       |> maybe_put_step_secrets(secrets)
+       |> Map.merge(runtime_meta)}
     end
   end
 
-  defp normalize_step(_), do: {:error, :invalid_step_key}
+  defp normalize_step(_, _), do: {:error, :invalid_step_key}
 
   defp key_ok(key) do
     if Regex.match?(@key, key), do: :ok, else: {:error, :invalid_step_key}
@@ -1311,7 +1531,7 @@ defmodule WallyWest.Contract do
   defp step_field_typo_hint(field) when field in ["timeout", "timeout_minutes"],
     do: "No step, use 'timeout_seconds' (inteiro >= #{@min_timeout})."
 
-  defp step_field_typo_hint(field) when field in ["variables", "environment"],
+  defp step_field_typo_hint("variables"),
     do: "Para variáveis do step, use 'env': {\"CHAVE\": \"valor\"}."
 
   defp step_field_typo_hint("allow_failure"),
@@ -1426,6 +1646,21 @@ defmodule WallyWest.Contract do
         "uses" -> :uses
         "with" -> :with
         "services" -> :services
+        "strategy" -> :strategy
+        "allow_dynamic_steps" -> :allow_dynamic_steps
+        "id_token" -> :id_token
+        "permissions" -> :permissions
+        "environment" -> :environment
+        "secrets" -> :secrets
+        "matrix_group" -> :matrix_group
+        "matrix_index" -> :matrix_index
+        "matrix_total" -> :matrix_total
+        "matrix_values" -> :matrix_values
+        "matrix_fail_fast" -> :matrix_fail_fast
+        "matrix_max_parallel" -> :matrix_max_parallel
+        "dynamic_depth" -> :dynamic_depth
+        "parent_step_key" -> :parent_step_key
+        "allowed_secrets" -> :allowed_secrets
         _ -> nil
       end
 
@@ -1650,13 +1885,242 @@ defmodule WallyWest.Contract do
     end
   end
 
+  defp maybe_put_strategy(step, nil), do: step
+
+  defp maybe_put_strategy(step, strategy) when is_map(strategy),
+    do: Map.put(step, :strategy, strategy)
+
+  defp maybe_put_allow_dynamic_steps(step, true), do: Map.put(step, :allow_dynamic_steps, true)
+  defp maybe_put_allow_dynamic_steps(step, _), do: step
+
+  defp maybe_put_id_token_permissions(step, id_token, permissions) do
+    step =
+      if id_token == "write" do
+        Map.put(step, :id_token, "write")
+      else
+        step
+      end
+
+    if is_map(permissions) and Map.get(permissions, "id_token") == "write" do
+      Map.put(step, :permissions, permissions)
+    else
+      step
+    end
+  end
+
+  defp maybe_put_environment(step, nil), do: step
+
+  defp maybe_put_environment(step, env_name) when is_binary(env_name),
+    do: Map.put(step, :environment, env_name)
+
+  defp maybe_put_step_secrets(step, nil), do: step
+  defp maybe_put_step_secrets(step, secrets), do: Map.put(step, :secrets, secrets)
+
+  defp allow_dynamic_steps_ok(nil), do: {:ok, false}
+  defp allow_dynamic_steps_ok(flag) when is_boolean(flag), do: {:ok, flag}
+  defp allow_dynamic_steps_ok(_), do: {:error, :invalid_pipeline}
+
+  defp id_token_permissions_ok(raw_id_token, raw_permissions) do
+    with {:ok, direct_val, has_direct?} <- parse_id_token_val(raw_id_token),
+         {:ok, perm_val, perm_map, has_perm?} <- parse_permissions_map(raw_permissions) do
+      if has_direct? and has_perm? and direct_val != perm_val do
+        {:error, :invalid_id_token_permission}
+      else
+        effective =
+          cond do
+            direct_val == "write" or perm_val == "write" -> "write"
+            true -> "none"
+          end
+
+        {:ok, effective, perm_map}
+      end
+    end
+  end
+
+  defp parse_id_token_val(nil), do: {:ok, "none", false}
+  defp parse_id_token_val("none"), do: {:ok, "none", true}
+  defp parse_id_token_val("write"), do: {:ok, "write", true}
+  defp parse_id_token_val(_), do: {:error, :invalid_id_token_permission}
+
+  defp parse_permissions_map(nil), do: {:ok, "none", nil, false}
+
+  defp parse_permissions_map(raw) when is_map(raw) and not is_struct(raw) do
+    keys = raw |> Map.keys() |> Enum.map(&to_string/1)
+
+    if Enum.any?(keys, &(&1 != "id_token")) do
+      {:error, :invalid_id_token_permission}
+    else
+      val =
+        cond do
+          Map.has_key?(raw, "id_token") -> Map.get(raw, "id_token")
+          Map.has_key?(raw, :id_token) -> Map.get(raw, :id_token)
+          true -> "none"
+        end
+
+      case val do
+        v when v in ["none", "write"] ->
+          {:ok, v, %{"id_token" => v},
+           Map.has_key?(raw, "id_token") or Map.has_key?(raw, :id_token)}
+
+        _ ->
+          {:error, :invalid_id_token_permission}
+      end
+    end
+  end
+
+  defp parse_permissions_map(_), do: {:error, :invalid_id_token_permission}
+
+  defp environment_ok(nil), do: {:ok, nil}
+
+  defp environment_ok(raw) when is_binary(raw) do
+    trimmed = String.trim(raw)
+
+    cond do
+      trimmed == "" -> {:ok, nil}
+      Regex.match?(@environment_slug, trimmed) -> {:ok, trimmed}
+      true -> {:error, :invalid_environment}
+    end
+  end
+
+  defp environment_ok(_), do: {:error, :invalid_environment}
+
+  defp step_secrets_ok(nil), do: {:ok, nil}
+  defp step_secrets_ok("inherit"), do: {:ok, "inherit"}
+  defp step_secrets_ok(:inherit), do: {:ok, "inherit"}
+  defp step_secrets_ok([]), do: {:ok, []}
+
+  defp step_secrets_ok(list) when is_list(list) and length(list) <= @max_step_secrets do
+    Enum.reduce_while(list, {:ok, []}, fn
+      item, {:ok, acc} when is_binary(item) ->
+        trimmed = String.trim(item)
+
+        if Regex.match?(@step_secret_name, trimmed) and
+             not WallyWest.Integrations.reserved_env_name?(trimmed) do
+          {:cont, {:ok, [trimmed | acc]}}
+        else
+          {:halt, {:error, :invalid_step_secrets}}
+        end
+
+      _, _ ->
+        {:halt, {:error, :invalid_step_secrets}}
+    end)
+    |> case do
+      {:ok, rev} -> {:ok, rev |> Enum.reverse() |> Enum.uniq()}
+      err -> err
+    end
+  end
+
+  defp step_secrets_ok(_), do: {:error, :invalid_step_secrets}
+
+  defp has_persisted_runtime_meta?(raw) when is_map(raw) do
+    Enum.any?(
+      ~w(matrix_group matrix_index matrix_total matrix_values dynamic_depth parent_step_key allowed_secrets),
+      fn k -> not is_nil(step_field(raw, k)) end
+    )
+  end
+
+  defp persisted_runtime_meta_ok(raw) when is_map(raw) do
+    with {:ok, m_group} <- opt_key_meta_ok(step_field(raw, "matrix_group")),
+         {:ok, m_idx} <- opt_non_neg_int_ok(step_field(raw, "matrix_index")),
+         {:ok, m_tot} <- opt_pos_int_ok(step_field(raw, "matrix_total")),
+         {:ok, m_vals} <- opt_matrix_values_ok(step_field(raw, "matrix_values")),
+         {:ok, m_ff} <- opt_bool_ok(step_field(raw, "matrix_fail_fast")),
+         {:ok, m_mp} <- opt_pos_int_ok(step_field(raw, "matrix_max_parallel")),
+         {:ok, d_depth} <- opt_non_neg_int_ok(step_field(raw, "dynamic_depth")),
+         {:ok, p_key} <- opt_key_meta_ok(step_field(raw, "parent_step_key")),
+         {:ok, allowed_sec} <- opt_allowed_secrets_ok(step_field(raw, "allowed_secrets")) do
+      meta =
+        %{}
+        |> maybe_put_meta(:matrix_group, m_group)
+        |> maybe_put_meta(:matrix_index, m_idx)
+        |> maybe_put_meta(:matrix_total, m_tot)
+        |> maybe_put_meta(:matrix_values, m_vals)
+        |> maybe_put_meta(:matrix_fail_fast, m_ff)
+        |> maybe_put_meta(:matrix_max_parallel, m_mp)
+        |> maybe_put_meta(:dynamic_depth, d_depth)
+        |> maybe_put_meta(:parent_step_key, p_key)
+        |> maybe_put_meta(:allowed_secrets, allowed_sec)
+
+      {:ok, meta}
+    end
+  end
+
+  defp maybe_put_meta(map, _key, nil), do: map
+  defp maybe_put_meta(map, key, val), do: Map.put(map, key, val)
+
+  defp opt_key_meta_ok(nil), do: {:ok, nil}
+
+  defp opt_key_meta_ok(k) when is_binary(k) do
+    if Regex.match?(@key, k), do: {:ok, k}, else: {:error, :invalid_step_key}
+  end
+
+  defp opt_key_meta_ok(_), do: {:error, :invalid_step_key}
+
+  defp opt_non_neg_int_ok(nil), do: {:ok, nil}
+  defp opt_non_neg_int_ok(n) when is_integer(n) and n >= 0, do: {:ok, n}
+  defp opt_non_neg_int_ok(_), do: {:error, :invalid_pipeline}
+
+  defp opt_pos_int_ok(nil), do: {:ok, nil}
+  defp opt_pos_int_ok(n) when is_integer(n) and n >= 1, do: {:ok, n}
+  defp opt_pos_int_ok(_), do: {:error, :invalid_pipeline}
+
+  defp opt_bool_ok(nil), do: {:ok, nil}
+  defp opt_bool_ok(b) when is_boolean(b), do: {:ok, b}
+  defp opt_bool_ok(_), do: {:error, :invalid_pipeline}
+
+  defp opt_matrix_values_ok(nil), do: {:ok, nil}
+
+  defp opt_matrix_values_ok(m) when is_map(m) and not is_struct(m) do
+    if map_size(m) <= 64 and
+         Enum.all?(m, fn {k, v} ->
+           ks = to_string(k)
+           ks != "" and is_binary(v) and String.valid?(v) and not String.contains?(v, <<0>>)
+         end) do
+      {:ok, Map.new(m, fn {k, v} -> {to_string(k), v} end)}
+    else
+      {:error, :invalid_matrix}
+    end
+  end
+
+  defp opt_matrix_values_ok(_), do: {:error, :invalid_matrix}
+
+  defp opt_allowed_secrets_ok(nil), do: {:ok, nil}
+  defp opt_allowed_secrets_ok(:none), do: {:ok, :none}
+  defp opt_allowed_secrets_ok("none"), do: {:ok, :none}
+  defp opt_allowed_secrets_ok(:inherit), do: {:ok, :inherit}
+  defp opt_allowed_secrets_ok("inherit"), do: {:ok, :inherit}
+
+  defp opt_allowed_secrets_ok(list) when is_list(list) do
+    case step_secrets_ok(list) do
+      {:ok, []} -> {:ok, :none}
+      {:ok, cleaned} -> {:ok, cleaned}
+      {:error, _} = err -> err
+    end
+  end
+
+  defp opt_allowed_secrets_ok(_), do: {:error, :invalid_step_secrets}
+
   defp uses_ok(nil), do: {:ok, nil}
   defp uses_ok(""), do: {:ok, nil}
 
   defp uses_ok(uses) when is_binary(uses) do
-    case parse_uses(uses) do
-      {:ok, name, version} -> {:ok, "#{name}@#{version}"}
-      {:error, _} = err -> err
+    trimmed = String.trim(uses)
+
+    cond do
+      trimmed == "" ->
+        {:ok, nil}
+
+      WallyWest.ReusableWorkflow.cross_repo_ref?(trimmed) ->
+        case WallyWest.ReusableWorkflow.parse_ref(trimmed) do
+          {:ok, _} -> {:ok, trimmed}
+          {:error, _} = err -> err
+        end
+
+      true ->
+        case parse_uses(trimmed) do
+          {:ok, name, version} -> {:ok, "#{name}@#{version}"}
+          {:error, _} = err -> err
+        end
     end
   end
 
@@ -2401,6 +2865,44 @@ defmodule WallyWest.Contract do
     end
   end
 
+  defp step_runs_on_ok(raw, nil, false), do: runs_on_ok(raw)
+
+  defp step_runs_on_ok(nil, _strategy, _persisted?), do: {:ok, []}
+  defp step_runs_on_ok([], _strategy, _persisted?), do: {:ok, []}
+
+  defp step_runs_on_ok(tags, nil, true)
+       when is_list(tags) and length(tags) <= @max_runs_on do
+    if Enum.all?(tags, &(is_binary(&1) and Regex.match?(@matrix_runs_on_tag, &1))) do
+      {:ok, Enum.uniq(tags)}
+    else
+      {:error, :invalid_runs_on}
+    end
+  end
+
+  defp step_runs_on_ok(tags, strategy, _persisted?)
+       when is_list(tags) and length(tags) <= @max_runs_on and is_map(strategy) do
+    if Enum.any?(tags, &WallyWest.Matrix.contains_matrix_placeholder?/1) do
+      with true <- Enum.all?(tags, &is_binary/1),
+           {:ok, cells} <- WallyWest.Matrix.compute_cells(strategy),
+           :ok <-
+             Enum.reduce_while(cells, :ok, fn cell, :ok ->
+               case WallyWest.Matrix.resolve_cell_runs_on(tags, cell) do
+                 {:ok, _} -> {:cont, :ok}
+                 {:error, _} = err -> {:halt, err}
+               end
+             end) do
+        {:ok, Enum.uniq(tags)}
+      else
+        {:error, _} = err -> err
+        _ -> {:error, :invalid_runs_on}
+      end
+    else
+      runs_on_ok(tags)
+    end
+  end
+
+  defp step_runs_on_ok(_, _strategy, _persisted?), do: {:error, :invalid_runs_on}
+
   defp runs_on_ok(nil), do: {:ok, []}
   defp runs_on_ok([]), do: {:ok, []}
 
@@ -2952,5 +3454,9 @@ defmodule WallyWest.Contract do
   end
 
   defp json(value) when is_list(value), do: Enum.map(value, &json/1)
+
+  defp json(value) when is_atom(value) and value not in [true, false, nil],
+    do: Atom.to_string(value)
+
   defp json(value), do: value
 end

@@ -24,8 +24,9 @@ defmodule WallyWest.PluginManifest do
     runs:trigger
     runners:read
     events:read
+    plugin:storage
   )
-  @reserved_permissions ~w(plugin:storage)
+  @reserved_permissions ~w(plugin:future_reserved)
   @allowed_events ~w(run_created run_started run_finished approval_pending pipeline_updated)
   @allowed_icons ~w(puzzle chart catalog shield finops terminal rocket)
   @allowed_run_statuses ~w(queued running waiting_approval succeeded failed cancelled)

@@ -1,12 +1,12 @@
 {
-  "version": "0.9.0",
+  "version": "1.2.0",
   "default_slug": "introducao-e-arquitetura",
   "categories": [
     {
       "id": "visao-geral",
       "title": "Overview & Architecture",
       "order": 1,
-      "description": "How the Elixir/OTP DAG engine works, what v0.9.0 covers, the optional web console and BEAM supervision."
+      "description": "How the Elixir/OTP DAG engine works, what v1.2.0 covers, the optional web console and BEAM supervision."
     },
     {
       "id": "operacao-e-deploy",
@@ -107,16 +107,52 @@
       "tags": ["backup", "restore", "upgrade", "rollback", "rotation"]
     },
     {
-      "slug": "roadmap-limites-e-features",
-      "title": "Roadmap, limits and features that are not supported yet",
-      "summary": "Matrix of capabilities delivered in v0.9.0 (CI/CD-First Plugin SDK #/plugins, 3 bundled Layer 1 plugins, strict :verify_peer TLS + PQC, fail-closed RBAC hardening, 14-tool MCP Server, Studio Templates & Actions, outbound ScmPoller, k8s, vault rekey) versus the v1.0.0+ roadmap.",
+      "slug": "modo-cluster-ha-postgres-s3-e-migracao",
+      "title": "Stateless Cluster HA Mode, PostgreSQL 16, Direct S3 and Migration",
+      "summary": "Decision matrix across the 3 operational modes, active-active Cluster HA with PostgreSQL 16 + PgBouncer, lossless wally storage migrate (DETS -> Postgres), direct 5-minute SigV4 Pre-Signed S3, L1/L2 .tar.gz build cache, and KEDA ScaledJob ephemeral runners.",
       "category": "operacao-e-deploy",
       "order": 6,
+      "file": "02-operacao-e-deploy/modo-cluster-ha-postgres-s3-e-migracao.md",
+      "reading_minutes": 10,
+      "related_route": "#/integracoes",
+      "related_label": "Inspect Storage & Cluster",
+      "tags": ["cluster-ha", "postgres", "pgbouncer", "s3-presigned", "keda"]
+    },
+    {
+      "slug": "roadmap-limites-e-features",
+      "title": "Roadmap, limits and features that are not supported yet",
+      "summary": "Synchronized matrix of shipped waves (v0.9.0 multi-arch, v1.0.0 Cluster HA PostgreSQL 16 + Pre-Signed S3 + KEDA, v1.1.0 WebSocket /runners/stream, OIDC Workload Identity + Cosign/SLSA L3 and strategy.matrix, and v1.2.0 Multi-Tenant Workspaces + Fair-Share WFQ + Protected Environments, Plugin SDK OCI/Ed25519 + plugin:storage, and MCP SSE + wally_simulate_dag).",
+      "category": "operacao-e-deploy",
+      "order": 7,
       "file": "02-operacao-e-deploy/roadmap-limites-e-features.md",
       "reading_minutes": 5,
       "related_route": "#/docs/backup-restore-upgrade-e-rotacao",
       "related_label": "Open the backup runbook",
-      "tags": ["roadmap", "feature", "limits", "kubernetes", "v0.9.0"]
+      "tags": ["roadmap", "feature", "limits", "kubernetes", "cluster-ha"]
+    },
+    {
+      "slug": "oidc-workload-identity-aws-gcp-azure-vault",
+      "title": "OIDC Workload Identity: Secretless Deployments to AWS, GCP, Azure, Vault, K8s and Cosign",
+      "summary": "Copy-paste setup for WALLY_OIDC_ISSUER_URL, /.well-known/openid-configuration, RS256 + EdDSA JWKS, id_token: write step opt-in, fork denial, AWS STS, GCP WIF, Azure AD, Vault/OpenBao, Kubernetes API, and cosign-attest@1 keyless signing.",
+      "category": "operacao-e-deploy",
+      "order": 8,
+      "file": "02-operacao-e-deploy/oidc-workload-identity-aws-gcp-azure-vault.md",
+      "reading_minutes": 9,
+      "related_route": "#/integracoes",
+      "related_label": "Open Integrations & Vault",
+      "tags": ["oidc", "workload-identity", "aws-sts", "cosign", "zero-secret"]
+    },
+    {
+      "slug": "workspaces-ambientes-protegidos-e-fair-share",
+      "title": "Multi-Tenant Workspaces, Protected Environments and Fair-Share Scheduling",
+      "summary": "Zero-config Day-0 default workspace, isolated /api/v1/workspaces/:slug/* tenants with workspace_id AES-256-GCM AAD, Salus IAM Zanzibar tuples + OIDC groups, monthly FinOps minute quotas, Weighted Fair-Queueing (critical-hotfix, normal, batch-nightly), and Protected Environments with allowed_branches, freeze windows, cooldowns, SoD gates, and a 50-entry deployment ledger.",
+      "category": "operacao-e-deploy",
+      "order": 9,
+      "file": "02-operacao-e-deploy/workspaces-ambientes-protegidos-e-fair-share.md",
+      "reading_minutes": 9,
+      "related_route": "#/pipelines",
+      "related_label": "Open Pipeline Catalog",
+      "tags": ["workspaces", "multi-tenant", "fair-share", "environments", "zanzibar"]
     },
     {
       "slug": "criando-pipeline-e-step-shell",
@@ -275,6 +311,18 @@
       "tags": ["marketplace", "step-actions", "plugins", "wally-input", "v0.7.0"]
     },
     {
+      "slug": "matrix-dags-dinamicos-e-workflows-reusaveis",
+      "title": "Matrix Builds, Dynamic Child DAGs and Reusable Workflows",
+      "summary": "Complete .wally.json examples for strategy.matrix (include, exclude, fail_fast, max_parallel, WALLY_MATRIX_*, 256-cell cap, needs fan-in), bounded .wally.child.json monorepo subgraphs, tag/SHA-pinned cross-repo reusable workflows, and read-only wally-marketplace.json catalog federation.",
+      "category": "guia-de-steps-e-dag",
+      "order": 14,
+      "file": "03-construindo-pipelines/matrix-dags-dinamicos-e-workflows-reusaveis.md",
+      "reading_minutes": 9,
+      "related_route": "#/pipelines/new",
+      "related_label": "Model Matrix & Workflows in Studio",
+      "tags": ["matrix", "dynamic-dag", "reusable-workflows", "monorepo", "marketplace"]
+    },
+    {
       "slug": "visao-geral-cofre-aes-256-gcm",
       "title": "Local AES-256-GCM Vault and Notifications Overview",
       "summary": "Review AEAD with HKDF-SHA256 and contextual AAD, pluggable IAM (Salus PQC, OIDC/JWKS and LocalBearer), the write-only contract, encrypted outbound channels and SSRF protections.",
@@ -313,11 +361,11 @@
     {
       "slug": "conector-azure-devops",
       "title": "Configuring the Azure DevOps Connector",
-      "summary": "Use organization URLs with automatic /_git/ resolution, set up a Code (Read) PAT, test connectivity and configure Code pushed Service Hooks with Basic Auth or X-Wally-Token.",
+      "summary": "Step-by-step visual walkthrough covering organization URLs (automatic /_git/ resolution), Code (Read & Status) PATs, live git ls-remote probes, auto-routed x-wally-token Service Hooks, and FORK_MR_BLOCKED guards.",
       "category": "integracoes-e-cofre",
       "order": 4,
       "file": "04-integracoes-e-cofre/04-conector-azure-devops.md",
-      "reading_minutes": 3,
+      "reading_minutes": 5,
       "related_route": "#/integracoes",
       "related_label": "Configure Azure DevOps",
       "tags": ["azure-devops", "pat", "service-hooks", "scm"]
@@ -325,11 +373,11 @@
     {
       "slug": "conector-bitbucket",
       "title": "Configuring the Bitbucket Connector",
-      "summary": "Use a repository access token on Bitbucket Cloud or an HTTP access token on Data Center, test git ls-remote and configure a repo:push webhook signed with HMAC-SHA256.",
+      "summary": "Step-by-step visual walkthrough for Bitbucket Cloud and Data Center with Repository/Workspace Access Tokens, live git ls-remote probes, Commit Build Status callbacks, and X-Hub-Signature HMAC-SHA256 webhooks.",
       "category": "integracoes-e-cofre",
       "order": 5,
       "file": "04-integracoes-e-cofre/05-conector-bitbucket.md",
-      "reading_minutes": 3,
+      "reading_minutes": 5,
       "related_route": "#/integracoes",
       "related_label": "Configure Bitbucket",
       "tags": ["bitbucket", "access-token", "hmac-sha256", "webhook"]
@@ -361,7 +409,7 @@
     {
       "slug": "servidor-mcp-controle-llms",
       "title": "MCP Server and Secure LLM Control Plane",
-      "summary": "Configure the #/mcp station (POST /api/v1/mcp, GET/PUT /api/v1/mcp/config and wally mcp), WALLY_MCP_MODE rings (read_only, author_only, full), the 14-tool matrix with SoD gates, 4 wally://* resources, and snippets for Claude Code, Cursor, VS Code, and Antigravity.",
+      "summary": "Configure the #/mcp station (POST /api/v1/mcp, proactive SSE GET /api/v1/mcp, GET/PUT /api/v1/mcp/config and wally mcp), WALLY_MCP_MODE rings (read_only, author_only, full), the 15-tool matrix including wally_simulate_dag dry-runs and SoD gates, 4 wally://* resources, and snippets for Claude Code, Cursor, VS Code, and Antigravity.",
       "category": "integracoes-e-cofre",
       "order": 8,
       "file": "04-integracoes-e-cofre/08-servidor-mcp-controle-llms.md",
@@ -373,7 +421,7 @@
     {
       "slug": "sdk-plugins-acoplamento-codigo",
       "title": "Layered Plugin SDK (Code-Level Coupling)",
-      "summary": "CI/CD-First Plugin SDK 100% disabled on Day 0 (#/plugins: Catalog & Installed and Develop), Layer 1 zero-daemon (3 bundled .tgz plugins) + Layer 2 (/api/v1/x/<id>/*, Ed25519 STS + JWKS, wally_plg_ + OBO, 7 permissions, and pin_to_menu: false).",
+      "summary": "CI/CD-First Plugin SDK 100% disabled on Day 0 (#/plugins), Layer 1 zero-daemon (3 bundled .tgz plugins) + Layer 2 (/api/v1/x/<id>/*, Ed25519 STS + JWKS, wally_plg_ + OBO), 8 permissions including plugin:storage CAS KV (<= 1 MiB/key, <= 32 MiB/plugin), @sha256:-pinned OCI pull + Ed25519 signing (WALLY_PLUGIN_TRUSTED_PUBKEYS), and wally:plugins:install RBAC.",
       "category": "integracoes-e-cofre",
       "order": 9,
       "file": "04-integracoes-e-cofre/09-sdk-plugins-acoplamento-codigo.md",
