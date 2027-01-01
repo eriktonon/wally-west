@@ -557,7 +557,7 @@ defmodule WallyWest.RunnerInstaller do
         kill "$(cat "${DATA_ROOT}/runner.pid")" 2>/dev/null || true
       fi
       if command -v pkill >/dev/null 2>&1; then
-        pkill -f "${INSTALL_DIR}/release" 2>/dev/null || true
+        pkill -f "${INSTALL_DIR}/release/erts-" 2>/dev/null || true
       fi
       for rt in docker podman; do
         if command -v "$rt" >/dev/null 2>&1; then
@@ -796,7 +796,7 @@ defmodule WallyWest.RunnerInstaller do
       systemctl stop wally-runner.service 2>/dev/null || true
     else
       [ -f "${DATA_ROOT}/runner.pid" ] && kill "$(cat "${DATA_ROOT}/runner.pid")" 2>/dev/null || true
-      command -v pkill >/dev/null 2>&1 && pkill -f "${INSTALL_DIR}/release" 2>/dev/null || true
+      command -v pkill >/dev/null 2>&1 && pkill -f "${INSTALL_DIR}/release/erts-" 2>/dev/null || true
     fi
 
     RUNNER_USER="root"
@@ -865,7 +865,7 @@ defmodule WallyWest.RunnerInstaller do
       systemctl daemon-reload 2>/dev/null || true
     fi
     [ -f "${DATA_ROOT}/runner.pid" ] && kill "\\$(cat "${DATA_ROOT}/runner.pid")" 2>/dev/null || true
-    command -v pkill >/dev/null 2>&1 && pkill -f "${INSTALL_DIR}/release" 2>/dev/null || true
+    command -v pkill >/dev/null 2>&1 && pkill -f "${INSTALL_DIR}/release/erts-" 2>/dev/null || true
     [ -d /opt/wally-west ] || rm -f /usr/local/bin/wally-step-helper
     rm -rf "${INSTALL_DIR}" "${ENV_FILE}" "${DATA_ROOT}"
     printf '[wally-runner] Runner desinstalado com sucesso.\\n'
