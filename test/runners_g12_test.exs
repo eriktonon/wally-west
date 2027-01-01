@@ -764,6 +764,106 @@ defmodule WallyWest.RunnersG12Test do
     end
   end
 
+  test "G-12+: instalador 1-comando GET /install-runner.sh, install_commands multi-modo e /runners/dist/* com SHA-256 e zero leak de token na URL" do
+    tmp_dist =
+      Path.join(
+        System.tmp_dir!(),
+        "wally_runner_dist_test_#{System.unique_integer([:positive])}"
+      )
+
+    prev_dist = System.get_env("WALLY_RUNNER_DIST_DIR")
+    prev_self = System.get_env("WALLY_RUNNER_SELF_BUNDLE")
+
+    on_exit(fn ->
+      restore_sys_env("WALLY_RUNNER_DIST_DIR", prev_dist)
+      restore_sys_env("WALLY_RUNNER_SELF_BUNDLE", prev_self)
+      File.rm_rf(tmp_dist)
+    end)
+
+    File.mkdir_p!(tmp_dist)
+    System.put_env("WALLY_RUNNER_DIST_DIR", tmp_dist)
+    System.put_env("WALLY_RUNNER_SELF_BUNDLE", "false")
+
+    ver = WallyWest.version()
+    fake_tgz_name = "wally-west-#{ver}-linux-x86_64-gnu.tar.gz"
+    fake_tgz_bytes = :zlib.gzip("fake-wally-runner-bundle-payload")
+    expected_sha = :crypto.hash(:sha256, fake_tgz_bytes) |> Base.encode16(case: :lower)
+    File.write!(Path.join(tmp_dist, fake_tgz_name), fake_tgz_bytes)
+
+    reg =
+      json_conn(:post, "/api/v1/runners", %{
+        "name" => "pve1",
+        "tags" => ["linux", "oci"],
+        "slots" => 4
+      })
+      |> Map.merge(%{host: "wally.example.internal", port: 443, scheme: :https})
+      |> put_req_header("x-forwarded-proto", "https")
+      |> Router.call(@opts)
+      |> decode_json!(201)
+
+    tok = reg["token"]
+
+    assert reg["connect_command"] =~
+             "curl -fsSL 'https://wally.example.internal/install-runner.sh' | env WALLY_ROLE=runner"
+
+    refute reg["connect_command"] =~ "install-runner.sh?"
+    assert reg["connect_command"] =~ "WALLY_ROLE=runner"
+    assert reg["connect_command"] =~ "WALLY_RUNNER_TOKEN='#{tok}'"
+    assert reg["connect_command"] =~ "--name 'pve1' --tags 'linux,oci' --slots 4"
+
+    cmds = reg["install_commands"]
+    assert is_map(cmds)
+    assert cmds["linux"] == reg["connect_command"]
+    assert cmds["docker"] =~ "docker run -d --name wally-runner-pve1"
+    assert cmds["docker"] =~ "0600"
+    assert cmds["podman"] =~ "podman run -d --name wally-runner-pve1"
+    assert cmds["binary"] =~ "/opt/wally-runner/release/bin/wally_west start"
+
+    script_conn =
+      conn(:get, "/install-runner.sh")
+      |> Map.merge(%{host: "wally.example.internal", port: 443, scheme: :https})
+      |> Router.call(@opts)
+
+    assert script_conn.status == 200
+    assert get_resp_header(script_conn, "x-content-type-options") == ["nosniff"]
+    assert script_conn.resp_body =~ "#!/usr/bin/env bash"
+    assert script_conn.resp_body =~ "RELEASE_DISTRIBUTION=none"
+    assert script_conn.resp_body =~ "WALLY_OCI_RUNTIME=auto"
+    assert script_conn.resp_body =~ "WALLY_SUDO_ESCALATED=1"
+    assert script_conn.resp_body =~ "chmod 0600"
+
+    script_tmp = Path.join(tmp_dist, "check-install.sh")
+    File.write!(script_tmp, script_conn.resp_body)
+    assert {_, 0} = System.cmd("bash", ["-n", script_tmp])
+
+    man_json =
+      conn(:get, "/runners/dist/manifest.json")
+      |> Router.call(@opts)
+      |> decode_json!(200)
+
+    assert [
+             %{
+               "filename" => ^fake_tgz_name,
+               "arch" => "x86_64",
+               "libc" => "gnu",
+               "sha256" => ^expected_sha
+             }
+           ] =
+             man_json["bundles"]
+
+    man_txt = conn(:get, "/runners/dist/manifest.txt") |> Router.call(@opts)
+    assert man_txt.status == 200
+    assert man_txt.resp_body == "x86_64\tgnu\t#{expected_sha}\t#{fake_tgz_name}\n"
+
+    dl_conn = conn(:get, "/runners/dist/#{fake_tgz_name}") |> Router.call(@opts)
+    assert dl_conn.status == 200
+    assert get_resp_header(dl_conn, "x-wally-sha256") == [expected_sha]
+    assert dl_conn.resp_body == fake_tgz_bytes
+
+    trav_conn = conn(:get, "/runners/dist/..%2Fsecret.tar.gz") |> Router.call(@opts)
+    assert trav_conn.status == 404
+  end
+
   defp wait_idle_local_jobs do
     if Process.whereis(WallyWest.JobSupervisor) do
       Enum.reduce_while(1..100, :ok, fn _, :ok ->

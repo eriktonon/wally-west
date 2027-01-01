@@ -357,7 +357,7 @@ defmodule WallyWest.ApprovalG11Test do
 
     index = File.read!("frontend/index.html")
     app = File.read!("frontend/app.js")
-    assert index =~ "app.js?v=craft53"
+    assert index =~ "app.js?v=craft54"
     assert app =~ "approval_expires_at"
     assert app =~ "function isGateApproval"
   end

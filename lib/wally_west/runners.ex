@@ -643,16 +643,15 @@ defmodule WallyWest.Runners do
       WallyWest.Events.broadcast("runner_updated", runner_json)
 
       safe_base = String.replace(to_string(base_url), ~r/['"\\\s[:cntrl:]]/u, "")
-
-      connect_cmd =
-        "WALLY_ROLE=runner WALLY_CONTROLLER_URL='#{safe_base}' WALLY_RUNNER_TOKEN='#{raw_token}' /app/bin/wally_west start"
+      cmds = WallyWest.RunnerInstaller.build_commands(safe_base, raw_token, rec)
 
       {:reply,
        {:ok,
         %{
           "data" => runner_json,
           "token" => raw_token,
-          "connect_command" => connect_cmd
+          "connect_command" => cmds["connect_command"],
+          "install_commands" => cmds["install_commands"]
         }}, state}
     else
       {:error, reason} ->
@@ -722,16 +721,15 @@ defmodule WallyWest.Runners do
       WallyWest.Events.broadcast("runner_updated", runner_json)
 
       safe_base = String.replace(to_string(base_url), ~r/['"\\\s[:cntrl:]]/u, "")
-
-      connect_cmd =
-        "WALLY_ROLE=runner WALLY_CONTROLLER_URL='#{safe_base}' WALLY_RUNNER_TOKEN='#{raw_token}' /app/bin/wally_west start"
+      cmds = WallyWest.RunnerInstaller.build_commands(safe_base, raw_token, rec)
 
       {:reply,
        {:ok,
         %{
           "data" => runner_json,
           "token" => raw_token,
-          "connect_command" => connect_cmd
+          "connect_command" => cmds["connect_command"],
+          "install_commands" => cmds["install_commands"]
         }}, state}
     else
       {:error, reason} ->
