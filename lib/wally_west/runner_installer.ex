@@ -839,8 +839,18 @@ defmodule WallyWest.RunnerInstaller do
       install -m 0755 -o 0 -g 0 "${EXTRACTED_ROOT_DIR}/bin/wally" /usr/local/bin/wally
     fi
 
+    run_as_runner_user() {
+      if command -v setpriv >/dev/null 2>&1; then
+        setpriv --reuid="${RUNNER_USER}" --regid="${RUNNER_GROUP}" --init-groups "$@"
+      elif command -v su-exec >/dev/null 2>&1; then
+        su-exec "${RUNNER_USER}:${RUNNER_GROUP}" "$@"
+      else
+        su -s /bin/sh "${RUNNER_USER}" -c '"$@"' -- sh "$@"
+      fi
+    }
+
     if [ "${RUNNER_USER}" = "wally" ] && [ -x /usr/local/bin/wally-step-helper ] && id -u wally-step >/dev/null 2>&1; then
-      if su -s /bin/sh wally -c '/usr/local/bin/wally-step-helper exec wally-step true' >/dev/null 2>&1; then
+      if run_as_runner_user /usr/local/bin/wally-step-helper exec wally-step true </dev/null >/dev/null 2>&1; then
         STEP_ISOLATION_OK=1
       fi
     fi
@@ -897,10 +907,16 @@ defmodule WallyWest.RunnerInstaller do
         # shellcheck disable=SC1090
         . "${ENV_FILE}"
         set +a
-        if [ "${RUNNER_USER}" != "root" ] && command -v su >/dev/null 2>&1; then
-          nohup su -m -s /bin/sh "${RUNNER_USER}" -c "cd '${INSTALL_DIR}' && export HOME='${INSTALL_DIR}' USER='${RUNNER_USER}' LOGNAME='${RUNNER_USER}' && exec '${INSTALL_DIR}/release/bin/wally_west' start" >"${DATA_ROOT}/runner.log" 2>&1 &
+        export HOME="${INSTALL_DIR}" USER="${RUNNER_USER}" LOGNAME="${RUNNER_USER}"
+        cd "${INSTALL_DIR}"
+        SETSID_BIN=""
+        command -v setsid >/dev/null 2>&1 && SETSID_BIN="setsid"
+        if [ "${RUNNER_USER}" != "root" ] && command -v setpriv >/dev/null 2>&1; then
+          nohup ${SETSID_BIN} setpriv --reuid="${RUNNER_USER}" --regid="${RUNNER_GROUP}" --init-groups "${INSTALL_DIR}/release/bin/wally_west" start </dev/null >"${DATA_ROOT}/runner.log" 2>&1 &
+        elif [ "${RUNNER_USER}" != "root" ] && command -v su-exec >/dev/null 2>&1; then
+          nohup ${SETSID_BIN} su-exec "${RUNNER_USER}:${RUNNER_GROUP}" "${INSTALL_DIR}/release/bin/wally_west" start </dev/null >"${DATA_ROOT}/runner.log" 2>&1 &
         else
-          nohup "${INSTALL_DIR}/release/bin/wally_west" start >"${DATA_ROOT}/runner.log" 2>&1 &
+          nohup ${SETSID_BIN} "${INSTALL_DIR}/release/bin/wally_west" start </dev/null >"${DATA_ROOT}/runner.log" 2>&1 &
         fi
         echo "$!" > "${DATA_ROOT}/runner.pid"
       )
