@@ -15,7 +15,7 @@ defmodule WallyWest.PluginSts do
   @issuer "wally-west"
   @typ "wally-plugin+jwt"
 
-  @read_perms ~w(pipelines:read runs:read runs:logs:read runs:artifacts:read runners:read events:read)
+  @read_perms ~w(pipelines:read runs:read runs:logs:read runs:artifacts:read runners:read events:read plugin:storage)
 
   def keys_path do
     Path.join(WallyWest.PluginHost.data_dir(), "plugin-sts-keys.json")

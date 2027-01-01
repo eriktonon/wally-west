@@ -187,6 +187,11 @@ defmodule WallyWest.Storage.Postgres do
 
           ensure_partitions_in_tx!(tx, DateTime.utc_now())
 
+          if Code.ensure_loaded?(WallyWest.PluginStorage) and
+               function_exported?(WallyWest.PluginStorage, :ensure_pg_table!, 1) do
+            WallyWest.PluginStorage.ensure_pg_table!(tx)
+          end
+
           Postgrex.query!(
             tx,
             """
@@ -258,6 +263,11 @@ defmodule WallyWest.Storage.Postgres do
   @spec reset!() :: :ok
   def reset! do
     if Process.whereis(@pool) do
+      if Code.ensure_loaded?(WallyWest.PluginStorage) and
+           function_exported?(WallyWest.PluginStorage, :ensure_pg_table!, 1) do
+        _ = WallyWest.PluginStorage.ensure_pg_table!(@pool)
+      end
+
       query!(
         """
         TRUNCATE
@@ -270,7 +280,8 @@ defmodule WallyWest.Storage.Postgres do
           wally_audit_events,
           wally_artifacts_meta,
           wally_scheduler_leases,
-          wally_pubsub_overflow
+          wally_pubsub_overflow,
+          wally_plugin_kv
         RESTART IDENTITY
         """,
         []
@@ -1259,31 +1270,22 @@ defmodule WallyWest.Storage.Postgres do
 
   @impl WallyWest.Storage.Adapter
   def claim_next_local(local_runner, slot) when is_map(local_runner) do
+    _ = WallyWest.Workspaces.list_workspaces()
+
     runner_tags =
       normalize_tags(Map.get(local_runner, :tags) || Map.get(local_runner, "tags") || [])
 
     {:ok, result} =
       transaction(fn tx ->
-        case Postgrex.query!(
-               tx,
-               """
-               SELECT id, inserted_at, lease_epoch, payload
-               FROM wally_jobs
-               WHERE status = 'queued'
-                 AND superseded = FALSE
-                 AND runs_on <@ $1::text[]
-               ORDER BY inserted_at ASC, id ASC
-               FOR UPDATE SKIP LOCKED
-               LIMIT 1
-               """,
-               [runner_tags]
-             ).rows do
-          [] ->
+        candidates = pg_wfq_candidates(tx, runner_tags, local_runner)
+        running_counts = pg_running_counts_by_workspace(tx)
+
+        case pg_lock_next_fair_candidate(tx, candidates, running_counts) do
+          :empty ->
             :empty
 
-          [[_id, inserted_at, db_epoch, payload_bin]] ->
+          {:ok, inserted_at, db_epoch, job} ->
             now_dt = normalize_dt(DateTime.utc_now())
-            job = decode_job_payload(payload_bin)
             next_epoch = max(db_epoch || 0, Map.get(job, :lease_epoch, 0)) + 1
 
             claimed =
@@ -1315,29 +1317,21 @@ defmodule WallyWest.Storage.Postgres do
   @impl WallyWest.Storage.Adapter
   def claim_for_runner(runner_rec, slot_index, lease_ttl_ms)
       when is_map(runner_rec) and is_integer(lease_ttl_ms) do
+    _ = WallyWest.Workspaces.list_workspaces()
     runner_tags = normalize_tags(Map.get(runner_rec, :tags) || Map.get(runner_rec, "tags") || [])
 
     {:ok, result} =
       transaction(fn tx ->
-        case Postgrex.query!(
-               tx,
-               """
-               SELECT id, inserted_at, pipeline_id, trigger_id, lease_epoch, payload
-               FROM wally_jobs
-               WHERE status = 'queued'
-                 AND superseded = FALSE
-                 AND runs_on <@ $1::text[]
-               ORDER BY inserted_at ASC, id ASC
-               FOR UPDATE SKIP LOCKED
-               LIMIT 1
-               """,
-               [runner_tags]
-             ).rows do
-          [] ->
+        candidates = pg_wfq_candidates(tx, runner_tags, runner_rec)
+        running_counts = pg_running_counts_by_workspace(tx)
+
+        case pg_lock_next_fair_candidate(tx, candidates, running_counts) do
+          :empty ->
             :empty
 
-          [[_id, inserted_at, pipeline_id, trigger_id, db_epoch, payload_bin]] ->
-            job = decode_job_payload(payload_bin)
+          {:ok, inserted_at, db_epoch, job} ->
+            pipeline_id = job.pipeline_id
+            trigger_id = job.trigger_id
 
             pipeline =
               case Postgrex.query!(
@@ -1391,6 +1385,85 @@ defmodule WallyWest.Storage.Postgres do
       end)
 
     result
+  end
+
+  defp pg_wfq_candidates(tx, runner_tags, runner_rec) do
+    Postgrex.query!(
+      tx,
+      """
+      SELECT id, inserted_at, lease_epoch, payload
+      FROM wally_jobs
+      WHERE status = 'queued'
+        AND superseded = FALSE
+        AND runs_on <@ $1::text[]
+      ORDER BY inserted_at ASC, id ASC
+      LIMIT 2048
+      """,
+      [runner_tags]
+    ).rows
+    |> Enum.flat_map(fn [id, inserted_at, db_epoch, payload_bin] ->
+      job = decode_job_payload(payload_bin)
+      ws = WallyWest.Workspaces.normalize_workspace_id(Map.get(job, :workspace_id))
+
+      if WallyWest.Workspaces.runner_allowed_for_workspace?(runner_rec, ws) do
+        [
+          %{
+            id: id,
+            workspace_id: ws,
+            priority: WallyWest.Workspaces.normalize_priority(Map.get(job, :priority)),
+            inserted_at: inserted_at,
+            db_epoch: db_epoch,
+            job: job
+          }
+        ]
+      else
+        []
+      end
+    end)
+  end
+
+  defp pg_running_counts_by_workspace(tx) do
+    Postgrex.query!(
+      tx,
+      "SELECT payload FROM wally_jobs WHERE status = 'running' AND superseded = FALSE",
+      []
+    ).rows
+    |> Enum.reduce(%{}, fn [payload_bin], acc ->
+      job = decode_job_payload(payload_bin)
+      ws = WallyWest.Workspaces.normalize_workspace_id(Map.get(job, :workspace_id))
+      Map.update(acc, ws, 1, &(&1 + 1))
+    end)
+  end
+
+  defp pg_lock_next_fair_candidate(_tx, [], _running_counts), do: :empty
+
+  defp pg_lock_next_fair_candidate(tx, candidates, running_counts) do
+    case WallyWest.Workspaces.select_next_fair_job(candidates, running_counts) do
+      nil ->
+        :empty
+
+      selected ->
+        case Postgrex.query!(
+               tx,
+               """
+               SELECT inserted_at, lease_epoch, payload
+               FROM wally_jobs
+               WHERE id = $1
+                 AND status = 'queued'
+                 AND superseded = FALSE
+               FOR UPDATE SKIP LOCKED
+               LIMIT 1
+               """,
+               [selected.id]
+             ).rows do
+          [[inserted_at, db_epoch, payload_bin]] ->
+            {:ok, inserted_at, db_epoch, decode_job_payload(payload_bin)}
+
+          [] ->
+            rest = Enum.reject(candidates, &(&1.id == selected.id))
+            pg_lock_next_fair_candidate(tx, rest, running_counts)
+        end
+    end
   end
 
   @impl WallyWest.Storage.Adapter

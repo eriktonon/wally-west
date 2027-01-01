@@ -1,5 +1,8 @@
 const state = {
   health: null,
+  activeWorkspace: "default",
+  workspaces: [{ id: "default", slug: "default", name: "Default Workspace" }],
+  workspacesLoaded: false,
   pipelines: [],
   jobs: [],
   runs: null,
@@ -1018,11 +1021,83 @@ function setAdminToken(token, shouldRestartSse = true) {
   }
 }
 
+const WORKSPACE_STORAGE_KEY = "wally_workspace";
+const WORKSPACE_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,47}$/;
+
+function normalizeWorkspaceSlug(raw) {
+  const clean = String(raw || "").trim();
+  return WORKSPACE_SLUG_RE.test(clean) ? clean : "default";
+}
+
+function getActiveWorkspace() {
+  try {
+    const saved = window.sessionStorage.getItem(WORKSPACE_STORAGE_KEY);
+    return normalizeWorkspaceSlug(saved || state.activeWorkspace || "default");
+  } catch (_err) {
+    return normalizeWorkspaceSlug(state.activeWorkspace || "default");
+  }
+}
+
+function writeStoredWorkspace(slug) {
+  const clean = normalizeWorkspaceSlug(slug);
+  state.activeWorkspace = clean;
+  try {
+    window.sessionStorage.setItem(WORKSPACE_STORAGE_KEY, clean);
+  } catch (_err) {
+    // Ignore storage failures in restricted contexts
+  }
+  try {
+    if (
+      typeof document !== "undefined" &&
+      document.documentElement &&
+      typeof document.documentElement.setAttribute === "function"
+    ) {
+      document.documentElement.setAttribute("data-workspace", clean);
+    }
+  } catch (_err) {
+    // Ignore DOM attribute sync errors in headless contexts
+  }
+  return clean;
+}
+
+function effectiveWorkspacesList() {
+  const raw = Array.isArray(state.workspaces) && state.workspaces.length > 0
+    ? state.workspaces
+    : [{ id: "default", slug: "default", name: "Default Workspace" }];
+  const seen = new Set();
+  const list = [];
+  raw.forEach((item) => {
+    const slug = normalizeWorkspaceSlug(item && (item.slug || item.id));
+    if (!seen.has(slug)) {
+      seen.add(slug);
+      list.push({ ...(item || {}), id: slug, slug });
+    }
+  });
+  if (!seen.has("default")) {
+    list.unshift({ id: "default", slug: "default", name: "Default Workspace" });
+    seen.add("default");
+  }
+  const active = getActiveWorkspace();
+  if (!seen.has(active)) {
+    list.push({ id: active, slug: active, name: active });
+  }
+  return list;
+}
+
 function authHeaders(extra) {
   const headers = { ...(extra || {}) };
   const adminToken = getAdminToken();
   if (adminToken && !headers.Authorization && !headers.authorization) {
     headers.Authorization = `Bearer ${adminToken}`;
+  }
+  const activeWs = getActiveWorkspace();
+  if (
+    activeWs &&
+    activeWs !== "default" &&
+    !headers["X-Wally-Workspace"] &&
+    !headers["x-wally-workspace"]
+  ) {
+    headers["X-Wally-Workspace"] = activeWs;
   }
   return headers;
 }
@@ -1248,6 +1323,26 @@ function humanApiErrorFallback(code) {
     PIPELINE_FILE_TOO_LARGE: wwText(
       "O manifesto .wally.json remoto excede o tamanho máximo permitido pelo motor.",
       "The remote .wally.json manifest exceeds the maximum size allowed by the engine."
+    ),
+    WORKSPACE_QUOTA_EXCEEDED: wwText(
+      "A cota mensal de minutos de computação deste workspace foi atingida.",
+      "The monthly compute minutes quota for this workspace has been reached."
+    ),
+    CANNOT_DELETE_DEFAULT_WORKSPACE: wwText(
+      "O workspace padrão 'default' é reservado e não pode ser removido.",
+      "The 'default' workspace is reserved and cannot be deleted."
+    ),
+    ENVIRONMENT_FROZEN: wwText(
+      "Este ambiente de deploy está em janela de congelamento (freeze/lock) ativa.",
+      "This deployment environment is currently under an active freeze/lock window."
+    ),
+    ENVIRONMENT_BRANCH_FORBIDDEN: wwText(
+      "A branch ou tag deste disparo não está autorizada pela política allowed_branches do ambiente.",
+      "The trigger branch or tag is not permitted by this environment's allowed_branches policy."
+    ),
+    ENVIRONMENT_COOLDOWN_ACTIVE: wwText(
+      "Janela de cooldown pós-deploy ainda ativa neste ambiente protegido.",
+      "Post-deployment cooldown window is still active for this protected environment."
     )
   };
   return map[code] || "";
@@ -1304,6 +1399,57 @@ async function api(path, options) {
     throw error;
   }
   return body;
+}
+
+async function apiFetch(path, options) {
+  return api(path, options);
+}
+
+async function loadWorkspaces() {
+  try {
+    const res = await apiFetch("/api/v1/workspaces");
+    const rawList = Array.isArray(res && res.data)
+      ? res.data
+      : (Array.isArray(res && res.workspaces) ? res.workspaces : (Array.isArray(res) ? res : null));
+    if (Array.isArray(rawList) && rawList.length > 0) {
+      const seen = new Set();
+      const normalized = [];
+      rawList.forEach((item) => {
+        const slug = normalizeWorkspaceSlug(item && (item.slug || item.id));
+        if (!seen.has(slug)) {
+          seen.add(slug);
+          normalized.push({ ...(item || {}), id: slug, slug });
+        }
+      });
+      if (!seen.has("default")) {
+        normalized.unshift({ id: "default", slug: "default", name: "Default Workspace" });
+      }
+      state.workspaces = normalized;
+      state.workspacesLoaded = true;
+    }
+  } catch (_err) {
+    // Graceful fallback to ["default"] when endpoint is unavailable or restricted
+  }
+  return effectiveWorkspacesList();
+}
+
+async function setActiveWorkspace(nextSlug, shouldReload = true) {
+  const clean = normalizeWorkspaceSlug(nextSlug);
+  const prev = getActiveWorkspace();
+  writeStoredWorkspace(clean);
+  state.focusId = "wally-workspace-select";
+  if (clean !== prev) {
+    state.vaultLoaded = false;
+    state.auditLoaded = false;
+    announce(wwText(`Workspace ativo: ${clean}.`, `Active workspace: ${clean}.`));
+    if (shouldReload && !state.authBootstrapping && !isAuthGateActive()) {
+      restartEventsStream();
+      await refresh();
+      return clean;
+    }
+  }
+  render();
+  return clean;
 }
 
 function mergeLightJobsPreservingInlineLog(incomingJobs) {
@@ -1393,7 +1539,8 @@ async function loadAll() {
     api("/api/v1/pipelines"),
     api("/api/v1/jobs?include_log=false"),
     api("/api/v1/runs"),
-    api("/api/v1/runners").catch(() => null)
+    api("/api/v1/runners").catch(() => null),
+    loadWorkspaces()
   ]);
   state.health = health;
   syncWebhookProviderDefault();
@@ -2282,6 +2429,20 @@ function railSessionMeta() {
   };
 }
 
+function workspaceSelectorHtml() {
+  const active = getActiveWorkspace();
+  const options = effectiveWorkspacesList().map((ws) => {
+    const slug = normalizeWorkspaceSlug(ws && (ws.slug || ws.id));
+    const selected = slug === active ? " selected" : "";
+    return `<option value="${esc(slug)}"${selected}>${esc(`Workspace: ${slug}`)}</option>`;
+  }).join("");
+  const labelText = wwText("Selecionar workspace ativo", "Select active workspace");
+  return `<div class="rail-workspace">
+    <label class="sr-only" for="wally-workspace-select">${labelText}</label>
+    <select id="wally-workspace-select" class="ww-language" data-focus-id="wally-workspace-select" aria-label="${labelText}">${options}</select>
+  </div>`;
+}
+
 function railSessionCardHtml() {
   const meta = railSessionMeta();
   const logoutBtn = meta.canLogout
@@ -2298,6 +2459,7 @@ function railSessionCardHtml() {
       </div>
       <span class="rail-method-badge${meta.badgeCls ? ` ${meta.badgeCls}` : ""}">${esc(meta.badge)}</span>
     </div>
+    ${workspaceSelectorHtml()}
     <div class="rail-session-actions">
       <a class="rail-session-link" href="#/auth" data-focus-id="rail-auth-config">Manager</a>
       ${logoutBtn}
@@ -5584,6 +5746,9 @@ async function bootstrapSession() {
     }
     state.authGateForced = false;
     state.error = "";
+    loadWorkspaces().then(() => {
+      if (!state.authBootstrapping && !isAuthGateActive()) render();
+    });
     render();
     if (typeof hydratePostLoginRoute === "function") {
       await hydratePostLoginRoute();
@@ -8657,6 +8822,10 @@ document.body.addEventListener("click", (event) => {
 
 document.body.addEventListener("change", (event) => {
   const target = event.target;
+  if (target && target.id === "wally-workspace-select") {
+    setActiveWorkspace(target.value, true);
+    return;
+  }
   if (typeof handlePlatformExtensionsChange === "function" && handlePlatformExtensionsChange(target, event)) {
     return;
   }
@@ -9951,6 +10120,7 @@ function resetFallbackPollTimer() {
   }, intervalMs);
 }
 
+state.activeWorkspace = getActiveWorkspace();
 state.gateDraft.actor = getSavedGateActor();
 draft.steps = defaultSteps();
 normalizeLegacyHash();

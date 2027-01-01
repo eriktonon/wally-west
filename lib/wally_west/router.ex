@@ -30,6 +30,12 @@ defmodule WallyWest.Router do
        ),
        do: conn
 
+  defp parse_body_plug(
+         %{method: "PUT", path_info: ["api", "v1", "plugins", _, "storage", _]} = conn,
+         _opts
+       ),
+       do: conn
+
   defp parse_body_plug(%{path_info: ["api", "v1", "x" | _]} = conn, _opts), do: conn
 
   defp parse_body_plug(conn, _opts) do
@@ -598,6 +604,107 @@ defmodule WallyWest.Router do
     end)
   end
 
+  # --- Quota-Bounded Plugin KV Storage (plugin:storage — Issue #11; MUST precede /api/v1/plugins/:name/:version) ---
+
+  get "/api/v1/plugins/:plugin_id/storage" do
+    with_plugin_storage_auth(conn, plugin_id, fn ->
+      conn = fetch_query_params(conn)
+      prefix = conn.query_params["prefix"]
+
+      case WallyWest.PluginStorage.list_keys(plugin_id, prefix: prefix) do
+        {:ok, payload} -> send_json_no_store(conn, 200, payload)
+        {:error, reason} -> send_plugin_storage_error(conn, reason)
+      end
+    end)
+  end
+
+  get "/api/v1/plugins/:plugin_id/storage-usage" do
+    with_plugin_storage_auth(conn, plugin_id, fn ->
+      case WallyWest.PluginStorage.usage(plugin_id) do
+        {:ok, usage} -> send_json_no_store(conn, 200, usage)
+        {:error, reason} -> send_plugin_storage_error(conn, reason)
+      end
+    end)
+  end
+
+  get "/api/v1/plugins/:plugin_id/storage/:key" do
+    with_plugin_storage_auth(conn, plugin_id, fn ->
+      if_none_match = blank_param(req_header(conn, "if-none-match"))
+      opts = if is_binary(if_none_match), do: [if_none_match: if_none_match], else: []
+
+      case WallyWest.PluginStorage.get_value(plugin_id, key, opts) do
+        {:ok, entry} ->
+          conn
+          |> put_resp_header("etag", entry["etag"])
+          |> send_json_no_store(200, entry)
+
+        {:not_modified, etag} ->
+          conn
+          |> put_security_headers()
+          |> put_resp_header("cache-control", "no-store")
+          |> put_resp_header("etag", etag)
+          |> send_resp(304, "")
+
+        {:error, :not_found} ->
+          send_plugin_error(conn, 404, "not_found", "chave não encontrada em plugin:storage")
+
+        {:error, reason} ->
+          send_plugin_storage_error(conn, reason)
+      end
+    end)
+  end
+
+  put "/api/v1/plugins/:plugin_id/storage/:key" do
+    with_plugin_storage_auth(conn, plugin_id, fn ->
+      if_match = blank_param(req_header(conn, "if-match"))
+      if_none_match = blank_param(req_header(conn, "if-none-match"))
+      ctype = blank_param(req_header(conn, "content-type")) || "application/json"
+
+      case Plug.Conn.read_body(conn, length: 1_048_577, read_length: 65_536) do
+        {:ok, raw_bytes, conn} ->
+          opts =
+            [content_type: ctype]
+            |> then(fn o ->
+              if is_binary(if_match), do: Keyword.put(o, :if_match, if_match), else: o
+            end)
+            |> then(fn o ->
+              if is_binary(if_none_match),
+                do: Keyword.put(o, :if_none_match, if_none_match),
+                else: o
+            end)
+
+          case WallyWest.PluginStorage.put_value(plugin_id, key, raw_bytes, opts) do
+            {:ok, meta} ->
+              conn
+              |> put_resp_header("etag", meta["etag"])
+              |> send_json_no_store(200, meta)
+
+            {:error, reason} ->
+              send_plugin_storage_error(conn, reason)
+          end
+
+        {:more, _partial, conn} ->
+          send_plugin_error(conn, 413, "storage_value_too_large", "valor excede 1 MiB")
+
+        {:error, _} ->
+          send_plugin_error(conn, 400, "bad_request", "falha ao ler corpo do valor")
+      end
+    end)
+  end
+
+  delete "/api/v1/plugins/:plugin_id/storage/:key" do
+    with_plugin_storage_auth(conn, plugin_id, fn ->
+      if_match = blank_param(req_header(conn, "if-match"))
+      opts = if is_binary(if_match), do: [if_match: if_match], else: []
+
+      case WallyWest.PluginStorage.delete_value(plugin_id, key, opts) do
+        {:ok, meta} -> send_json_no_store(conn, 200, meta)
+        {:error, :not_found} -> send_plugin_error(conn, 404, "not_found", "chave não encontrada")
+        {:error, reason} -> send_plugin_storage_error(conn, reason)
+      end
+    end)
+  end
+
   get "/api/v1/plugins/:name/:version" do
     with_permission(conn, :read, fn ->
       case Integer.parse(version) do
@@ -792,10 +899,16 @@ defmodule WallyWest.Router do
   end
 
   get "/api/v1/mcp" do
-    with_permission(conn, :read, fn _ctx ->
-      conn
-      |> put_resp_header("allow", "POST")
-      |> send_json_no_store(405, WallyWest.Mcp.info_payload())
+    with_permission(conn, :read, fn ctx ->
+      accept = req_header(conn, "accept") |> to_string() |> String.downcase()
+
+      if String.contains?(accept, "text/event-stream") do
+        send_mcp_sse_stream(conn, ctx)
+      else
+        conn
+        |> put_resp_header("allow", "POST")
+        |> send_json_no_store(405, WallyWest.Mcp.info_payload())
+      end
     end)
   end
 
@@ -826,6 +939,252 @@ defmodule WallyWest.Router do
             {:reply, response} ->
               send_json_no_store(conn, 200, response)
           end
+      end
+    end)
+  end
+
+  # --- Multi-Tenant Workspaces & Protected Deployment Environments (Issue #10) ---
+
+  get "/api/v1/workspaces" do
+    with_permission(conn, :read, fn ctx ->
+      items = WallyWest.Workspaces.visible_workspaces(ctx)
+      send_json_no_store(conn, 200, %{"data" => items})
+    end)
+  end
+
+  post "/api/v1/workspaces" do
+    with_permission(conn, :iam_admin, fn ctx ->
+      actor = WallyWest.Audit.actor_from_ctx(ctx)
+
+      case WallyWest.Workspaces.create_workspace(map_body(conn), actor) do
+        {:ok, ws} ->
+          send_json_no_store(conn, 201, ws)
+
+        {:error, reason} when reason in [:conflict, :workspace_already_exists] ->
+          send_error(conn, 409, :workspace_already_exists)
+
+        {:error, reason} ->
+          send_error(conn, 422, reason)
+      end
+    end)
+  end
+
+  get "/api/v1/workspaces/:slug" do
+    with_permission(conn, :read, fn ctx ->
+      with :ok <- authorize_workspace_route(ctx, slug, :read),
+           {:ok, ws} <- WallyWest.Workspaces.fetch_workspace(slug) do
+        send_json_no_store(conn, 200, ws)
+      else
+        {:error, :forbidden} -> send_error(conn, 403, :forbidden)
+        {:error, :not_found} -> send_error(conn, 404, :not_found)
+        {:error, reason} -> send_error(conn, 422, reason)
+      end
+    end)
+  end
+
+  patch "/api/v1/workspaces/:slug" do
+    with_permission(conn, :iam_admin, fn ctx ->
+      actor = WallyWest.Audit.actor_from_ctx(ctx)
+
+      case WallyWest.Workspaces.update_workspace(slug, map_body(conn), actor) do
+        {:ok, ws} -> send_json_no_store(conn, 200, ws)
+        {:error, :not_found} -> send_error(conn, 404, :not_found)
+        {:error, reason} -> send_error(conn, 422, reason)
+      end
+    end)
+  end
+
+  delete "/api/v1/workspaces/:slug" do
+    with_permission(conn, :iam_admin, fn ctx ->
+      actor = WallyWest.Audit.actor_from_ctx(ctx)
+
+      case WallyWest.Workspaces.delete_workspace(slug, actor) do
+        {:ok, res} ->
+          send_json_no_store(conn, 200, res)
+
+        :ok ->
+          send_json_no_store(conn, 200, %{"deleted" => true, "id" => slug})
+
+        {:error, :cannot_delete_default_workspace} ->
+          send_error(conn, 409, :cannot_delete_default_workspace)
+
+        {:error, :not_found} ->
+          send_error(conn, 404, :not_found)
+
+        {:error, reason} ->
+          send_error(conn, 422, reason)
+      end
+    end)
+  end
+
+  get "/api/v1/workspaces/:slug/pipelines" do
+    with_permission(conn, :read, fn ctx ->
+      case authorize_workspace_route(ctx, slug, :read) do
+        :ok ->
+          ws = WallyWest.Workspaces.normalize_workspace_id(slug)
+
+          items =
+            WallyWest.list_pipelines()
+            |> Enum.filter(fn p ->
+              WallyWest.Workspaces.normalize_workspace_id(Map.get(p, :workspace_id)) == ws and
+                readable_pipeline_id?(ctx, p.id)
+            end)
+            |> Enum.map(&WallyWest.Contract.to_json/1)
+
+          send_json_no_store(conn, 200, %{"data" => items})
+
+        {:error, :forbidden} ->
+          send_error(conn, 403, :forbidden)
+      end
+    end)
+  end
+
+  post "/api/v1/workspaces/:slug/pipelines" do
+    with_permission(conn, :read, fn ctx ->
+      case authorize_workspace_route(ctx, slug, :write) do
+        :ok ->
+          actor = WallyWest.Audit.actor_from_ctx(ctx)
+          attrs = Map.put(map_body(conn), "workspace_id", slug)
+
+          case WallyWest.create_pipeline(attrs, actor) do
+            {:ok, pipeline} -> send_json_no_store(conn, 201, pipeline)
+            {:error, reason} -> send_error(conn, 422, reason)
+          end
+
+        {:error, :forbidden} ->
+          send_error(conn, 403, :forbidden)
+      end
+    end)
+  end
+
+  get "/api/v1/workspaces/:slug/secrets" do
+    with_permission(conn, :read, fn ctx ->
+      case authorize_workspace_route(ctx, slug, :read) do
+        :ok ->
+          send_json_no_store(conn, 200, %{
+            "data" => WallyWest.Integrations.list_workspace_secrets(slug)
+          })
+
+        {:error, :forbidden} ->
+          send_error(conn, 403, :forbidden)
+      end
+    end)
+  end
+
+  post "/api/v1/workspaces/:slug/secrets" do
+    with_permission(conn, :read, fn ctx ->
+      case authorize_workspace_route(ctx, slug, :write) do
+        :ok ->
+          body = map_body(conn)
+          name = body["name"] || ""
+          val = body["value"] || ""
+
+          case WallyWest.Integrations.put_workspace_secret(slug, name, val, body) do
+            {:ok, meta} -> send_json_no_store(conn, 201, meta)
+            {:error, reason} -> send_error(conn, 422, reason)
+          end
+
+        {:error, :forbidden} ->
+          send_error(conn, 403, :forbidden)
+      end
+    end)
+  end
+
+  delete "/api/v1/workspaces/:slug/secrets/:name" do
+    with_permission(conn, :read, fn ctx ->
+      case authorize_workspace_route(ctx, slug, :write) do
+        :ok ->
+          case WallyWest.Integrations.delete_workspace_secret(slug, name) do
+            {:ok, meta} -> send_json_no_store(conn, 200, meta)
+            {:error, reason} -> send_error(conn, 422, reason)
+          end
+
+        {:error, :forbidden} ->
+          send_error(conn, 403, :forbidden)
+      end
+    end)
+  end
+
+  get "/api/v1/workspaces/:slug/environments" do
+    with_permission(conn, :read, fn ctx ->
+      case authorize_workspace_route(ctx, slug, :read) do
+        :ok ->
+          send_json_no_store(conn, 200, %{
+            "data" => WallyWest.Environments.list_environments(slug)
+          })
+
+        {:error, :forbidden} ->
+          send_error(conn, 403, :forbidden)
+      end
+    end)
+  end
+
+  post "/api/v1/workspaces/:slug/environments" do
+    with_permission(conn, :read, fn ctx ->
+      case authorize_workspace_route(ctx, slug, :write) do
+        :ok ->
+          actor = WallyWest.Audit.actor_from_ctx(ctx)
+
+          case WallyWest.Environments.upsert_environment(slug, map_body(conn), actor) do
+            {:ok, env} -> send_json_no_store(conn, 201, env)
+            {:error, reason} -> send_error(conn, 422, reason)
+          end
+
+        {:error, :forbidden} ->
+          send_error(conn, 403, :forbidden)
+      end
+    end)
+  end
+
+  get "/api/v1/workspaces/:slug/environments/:env_slug" do
+    with_permission(conn, :read, fn ctx ->
+      with :ok <- authorize_workspace_route(ctx, slug, :read),
+           {:ok, env} <- WallyWest.Environments.fetch_environment(slug, env_slug) do
+        send_json_no_store(conn, 200, env)
+      else
+        {:error, :forbidden} -> send_error(conn, 403, :forbidden)
+        {:error, :not_found} -> send_error(conn, 404, :not_found)
+        {:error, reason} -> send_error(conn, 422, reason)
+      end
+    end)
+  end
+
+  get "/api/v1/workspaces/:slug/environments/:env_slug/deployments" do
+    with_permission(conn, :read, fn ctx ->
+      with :ok <- authorize_workspace_route(ctx, slug, :read),
+           {:ok, env} <- WallyWest.Environments.fetch_environment(slug, env_slug) do
+        send_json_no_store(conn, 200, %{
+          "workspace_id" => Map.get(env, :workspace_id) || Map.get(env, "workspace_id") || slug,
+          "environment" => Map.get(env, :slug) || Map.get(env, "slug") || env_slug,
+          "rollback_revision" =>
+            Map.get(env, :rollback_revision) || Map.get(env, "rollback_revision"),
+          "active_deployment" =>
+            Map.get(env, :active_deployment) || Map.get(env, "active_deployment"),
+          "data" => Map.get(env, :deployments) || Map.get(env, "deployments") || []
+        })
+      else
+        {:error, :forbidden} -> send_error(conn, 403, :forbidden)
+        {:error, :not_found} -> send_error(conn, 404, :not_found)
+        {:error, reason} -> send_error(conn, 422, reason)
+      end
+    end)
+  end
+
+  delete "/api/v1/workspaces/:slug/environments/:env_slug" do
+    with_permission(conn, :read, fn ctx ->
+      case authorize_workspace_route(ctx, slug, :write) do
+        :ok ->
+          actor = WallyWest.Audit.actor_from_ctx(ctx)
+
+          case WallyWest.Environments.delete_environment(slug, env_slug, actor) do
+            {:ok, res} -> send_json_no_store(conn, 200, res)
+            :ok -> send_json_no_store(conn, 200, %{"deleted" => true, "slug" => env_slug})
+            {:error, :not_found} -> send_error(conn, 404, :not_found)
+            {:error, reason} -> send_error(conn, 422, reason)
+          end
+
+        {:error, :forbidden} ->
+          send_error(conn, 403, :forbidden)
       end
     end)
   end
@@ -1823,7 +2182,7 @@ defmodule WallyWest.Router do
   # --- Plugin SDK v0.8.0 (ADR-119 §5.1) ---
 
   post "/api/v1/plugin-packages" do
-    with_permission(conn, :iam_admin, fn ctx ->
+    with_permission(conn, :plugins_install, fn ctx ->
       cond do
         WallyWest.PluginHost.disabled_by_env?() ->
           send_plugin_error(conn, 404, "plugin_not_found", "SDK de plugins desabilitado")
@@ -1853,12 +2212,17 @@ defmodule WallyWest.Router do
             conn = fetch_query_params(conn)
             force_downgrade? = conn.query_params["force_downgrade"] in ["1", "true"]
             claimed_actor = blank_param(req_header(conn, "x-wally-actor"))
+            sig_hdr = blank_param(req_header(conn, "x-wally-package-signature"))
+            kid_hdr = blank_param(req_header(conn, "x-wally-package-key-id"))
 
             case read_plugin_package_body(conn) do
               {:ok, tgz_bytes, conn} ->
-                case WallyWest.PluginPackages.install_from_tgz(tgz_bytes, sha_hdr, ctx,
+                case WallyWest.PluginHost.install_package(tgz_bytes, sha_hdr, ctx,
                        force_downgrade: force_downgrade?,
-                       claimed_actor: claimed_actor
+                       claimed_actor: claimed_actor,
+                       signature: sig_hdr,
+                       key_id: kid_hdr,
+                       signer_key_id: kid_hdr
                      ) do
                   {:ok, status, summary} ->
                     send_json_no_store(conn, status, summary)
@@ -1882,6 +2246,38 @@ defmodule WallyWest.Router do
     end)
   end
 
+  post "/api/v1/plugin-packages/oci" do
+    with_permission(conn, :plugins_install, fn ctx ->
+      body = map_body(conn)
+      oci_ref = body["oci_ref"] || ""
+      force_downgrade? = body["force_downgrade"] == true
+      claimed_actor = blank_param(req_header(conn, "x-wally-actor")) || blank_param(body["actor"])
+
+      sig =
+        blank_param(body["signature"]) ||
+          blank_param(req_header(conn, "x-wally-package-signature"))
+
+      kid =
+        blank_param(body["signer_key_id"]) ||
+          blank_param(req_header(conn, "x-wally-package-key-id"))
+
+      case WallyWest.PluginHost.install_from_oci(oci_ref, ctx,
+             force_downgrade: force_downgrade?,
+             claimed_actor: claimed_actor,
+             signature: sig,
+             key_id: kid,
+             signer_key_id: kid
+           ) do
+        {:ok, status, summary} ->
+          send_json_no_store(conn, status, summary)
+
+        {:error, status, code, msg, details} ->
+          extra = if details != [], do: %{"details" => details}, else: %{}
+          send_plugin_error(conn, status, to_string(code), msg, extra)
+      end
+    end)
+  end
+
   get "/api/v1/plugin-packages" do
     with_permission(conn, :read, fn ctx ->
       is_admin? = permission_allowed?(ctx, :iam_admin)
@@ -1896,7 +2292,7 @@ defmodule WallyWest.Router do
   end
 
   post "/api/v1/plugin-packages/catalog/:id/install" do
-    with_permission(conn, :iam_admin, fn ctx ->
+    with_permission(conn, :plugins_install, fn ctx ->
       cond do
         WallyWest.PluginHost.disabled_by_env?() ->
           send_plugin_error(conn, 404, "plugin_not_found", "SDK de plugins desabilitado")
@@ -2307,7 +2703,14 @@ defmodule WallyWest.Router do
   defp permission_allowed?(%{method: "admin_token"}, _permission), do: true
 
   defp permission_allowed?(%{method: "local_network"}, :iam_admin), do: false
+  defp permission_allowed?(%{method: "local_network"}, :plugins_install), do: false
   defp permission_allowed?(%{method: "local_network"}, _permission), do: true
+
+  defp permission_allowed?(%{method: method} = ctx, :plugins_install)
+       when method in ["salus_session", "salus_bearer", "oidc_bearer"] do
+    roles = extract_roles(ctx)
+    Enum.any?(roles, &(&1 in ["iam:admin", "wally:admin", "wally:plugins:install"]))
+  end
 
   defp permission_allowed?(%{method: "salus_session"} = ctx, :iam_admin) do
     roles = extract_roles(ctx)
@@ -2911,7 +3314,7 @@ defmodule WallyWest.Router do
   @scope_role_allowlist ~w(
     wally:api wally:viewer wally:operator wally:release wally:admin
     wally:pipelines:read wally:pipelines:write wally:runners:read
-    wally:runs:trigger wally:runs:approve wally:vault:manage
+    wally:runs:trigger wally:runs:approve wally:vault:manage wally:plugins:install
     iam:admin iam:authz:check iam:users:read iam:users:write
   )
 
@@ -2955,6 +3358,9 @@ defmodule WallyWest.Router do
       "amr" => amr,
       "mfa_totp_enabled" => mfa_totp_enabled,
       "direct_roles" => roles,
+      "groups" =>
+        if(is_list(claims["groups"]), do: Enum.map(claims["groups"], &to_string/1), else: []),
+      "workspaces" => claims["workspaces"],
       "transport_pqc_suite" =>
         claims["transport_pqc_suite"] || claims["suite_id"] || claims["token_format"] || "EdDSA"
     }
@@ -3235,7 +3641,7 @@ defmodule WallyWest.Router do
   @csp_header Enum.join(
                 [
                   "default-src 'self'",
-                  "script-src 'self' 'sha256-C4dYGfsUe6LtDcS3K0/0A7y6GTor9tFmqjrATlN/QHs='",
+                  "script-src 'self' 'sha256-uUdgBqmex6FS3C4gDnWBgUe2uaJnFSWSNqXwjLzkDDs='",
                   "style-src 'self'",
                   "img-src 'self' data:",
                   "font-src 'self'",
@@ -3328,6 +3734,7 @@ defmodule WallyWest.Router do
 
   defp pipeline_definition_route?(["api", "v1", "pipelines"]), do: true
   defp pipeline_definition_route?(["api", "v1", "pipelines", id]) when id != "lint", do: true
+  defp pipeline_definition_route?(["api", "v1", "workspaces", _slug, "pipelines"]), do: true
   defp pipeline_definition_route?(_), do: false
 
   defp json_req_content_type?(conn) do
@@ -3722,6 +4129,155 @@ defmodule WallyWest.Router do
     end
   end
 
+  defp authorize_workspace_route(ctx, slug, action) do
+    case WallyWest.Workspaces.authorize(ctx, slug, action) do
+      :ok -> :ok
+      {:error, _} -> {:error, :forbidden}
+    end
+  end
+
+  defp with_plugin_storage_auth(conn, plugin_id, fun) when is_function(fun, 0) do
+    case resolve_auth_context(conn) do
+      {:error, status, reason} ->
+        send_error(conn, status, reason)
+
+      {:ok, %{method: "plugin_key"} = ctx} ->
+        caller_pid = get_in(ctx, [:principal, "plugin_id"])
+        hdr_pid = blank_param(req_header(conn, "x-wally-plugin-id"))
+        effective_perms = Map.get(ctx, :obo_perms) || get_in(ctx, [:principal, "perms"]) || []
+
+        cond do
+          not WallyWest.PluginStorage.valid_plugin_id?(plugin_id) ->
+            send_plugin_error(conn, 422, "invalid_plugin_id", "plugin_id inválido")
+
+          caller_pid != plugin_id or (is_binary(hdr_pid) and hdr_pid != caller_pid) ->
+            send_plugin_error(
+              conn,
+              403,
+              "plugin_scope_denied",
+              "token pertence a outro plugin_id"
+            )
+
+          true ->
+            case WallyWest.PluginStorage.authorize_plugin_storage(plugin_id, effective_perms) do
+              :ok ->
+                fun.()
+
+              {:error, :plugin_not_found} ->
+                send_plugin_error(conn, 404, "plugin_not_found", "plugin não encontrado")
+
+              {:error, code} ->
+                send_plugin_error(conn, 403, to_string(code), "acesso negado ao plugin:storage")
+            end
+        end
+
+      {:ok, ctx} ->
+        if permission_allowed?(ctx, :iam_admin) do
+          case WallyWest.PluginStorage.authorize_plugin_storage(plugin_id) do
+            :ok ->
+              fun.()
+
+            {:error, :invalid_plugin_id} ->
+              send_plugin_error(conn, 422, "invalid_plugin_id", "plugin_id inválido")
+
+            {:error, :plugin_not_found} ->
+              send_plugin_error(conn, 404, "plugin_not_found", "plugin não encontrado")
+
+            {:error, code} ->
+              send_plugin_error(conn, 403, to_string(code), "acesso negado ao plugin:storage")
+          end
+        else
+          send_plugin_error(conn, 403, "forbidden", "acesso negado ao plugin:storage")
+        end
+    end
+  end
+
+  defp send_plugin_storage_error(conn, :etag_mismatch),
+    do: send_plugin_error(conn, 412, "etag_mismatch", "precondição ETag falhou")
+
+  defp send_plugin_storage_error(conn, :storage_value_too_large),
+    do: send_plugin_error(conn, 413, "storage_value_too_large", "valor excede 1 MiB")
+
+  defp send_plugin_storage_error(conn, :plugin_storage_quota_exceeded),
+    do:
+      send_plugin_error(
+        conn,
+        413,
+        "plugin_storage_quota_exceeded",
+        "quota de 32 MiB do plugin excedida"
+      )
+
+  defp send_plugin_storage_error(conn, :invalid_storage_key),
+    do: send_plugin_error(conn, 422, "invalid_storage_key", "chave inválida em plugin:storage")
+
+  defp send_plugin_storage_error(conn, :not_found),
+    do: send_plugin_error(conn, 404, "not_found", "chave não encontrada")
+
+  defp send_plugin_storage_error(conn, reason),
+    do: send_plugin_error(conn, 422, to_string(reason), "operação recusada em plugin:storage")
+
+  defp send_mcp_sse_stream(conn, ctx) do
+    conn = fetch_query_params(conn)
+    max_events = parse_optional_max_events(conn.query_params["max_events"])
+    keepalive_ms = Application.get_env(:wally_west, :sse_keepalive_ms, 15_000)
+
+    _ = WallyWest.Events.subscribe()
+
+    conn =
+      conn
+      |> put_security_headers()
+      |> put_resp_header("content-type", "text/event-stream; charset=utf-8")
+      |> put_resp_header("cache-control", "no-cache")
+      |> put_resp_header("x-accel-buffering", "no")
+      |> send_chunked(200)
+
+    ready_frame =
+      WallyWest.Mcp.encode_sse_frame(%{
+        "jsonrpc" => "2.0",
+        "method" => "notifications/wally/connected",
+        "params" => %{"transport" => "streamable-http", "protocolVersion" => "2025-03-26"}
+      })
+
+    case chunk(conn, ready_frame) do
+      {:ok, ready_conn} ->
+        mcp_sse_loop(ready_conn, ctx, max_events, 0, keepalive_ms)
+
+      {:error, _} ->
+        conn
+    end
+  end
+
+  defp mcp_sse_loop(conn, _ctx, max_events, sent_count, _keepalive_ms)
+       when is_integer(max_events) and sent_count >= max_events do
+    conn
+  end
+
+  defp mcp_sse_loop(conn, ctx, max_events, sent_count, keepalive_ms) do
+    receive do
+      {:wally_event, event_type, payload} ->
+        with true <- WallyWest.Acl.sse_allowed?(ctx, event_type, payload),
+             notif when is_map(notif) <-
+               WallyWest.Mcp.sse_notification_for_event(event_type, payload) do
+          case chunk(conn, WallyWest.Mcp.encode_sse_frame(notif)) do
+            {:ok, next_conn} ->
+              mcp_sse_loop(next_conn, ctx, max_events, sent_count + 1, keepalive_ms)
+
+            {:error, _} ->
+              conn
+          end
+        else
+          _ ->
+            mcp_sse_loop(conn, ctx, max_events, sent_count, keepalive_ms)
+        end
+    after
+      keepalive_ms ->
+        case chunk(conn, ": keepalive\n\n") do
+          {:ok, next_conn} -> mcp_sse_loop(next_conn, ctx, max_events, sent_count, keepalive_ms)
+          {:error, _} -> conn
+        end
+    end
+  end
+
   defp send_sse_stream(conn, ctx) do
     conn = fetch_query_params(conn)
     max_events = parse_optional_max_events(conn.query_params["max_events"])
@@ -4022,6 +4578,8 @@ defmodule WallyWest.Router do
         (trigger && is_map(Map.get(trigger, :env)) && Map.get(trigger.env, "WALLY_EVENT"))
 
     context = %{
+      workspace_id:
+        WallyWest.Workspaces.normalize_workspace_id(pipeline && Map.get(pipeline, :workspace_id)),
       pipeline_id: claimed.pipeline_id,
       pipeline_name: pipeline && Map.get(pipeline, :name),
       branch: clean_branch,

@@ -795,6 +795,8 @@ defmodule WallyWest.Queue do
     WallyWest.ColdArchive.reset()
     WallyWest.CommitStatus.reset()
     WallyWest.Runners.reset()
+    WallyWest.Workspaces.reset_for_test!()
+    WallyWest.Environments.reset_for_test!()
     {:reply, :ok, %{state | dirty_jobs: MapSet.new()}}
   end
 
@@ -872,6 +874,8 @@ defmodule WallyWest.Queue do
         keep_days: Map.get(attrs, :keep_days),
         acl: Map.get(attrs, :acl),
         runs_on: Map.get(attrs, :runs_on, []),
+        workspace_id: WallyWest.Workspaces.normalize_workspace_id(Map.get(attrs, :workspace_id)),
+        priority: WallyWest.Workspaces.normalize_priority(Map.get(attrs, :priority)),
         inserted_at: DateTime.utc_now(),
         schema_version: @schema_version
       }
@@ -909,7 +913,7 @@ defmodule WallyWest.Queue do
 
   def handle_call({:enqueue, pipeline, trigger, step, opts}, _from, state) do
     runs_on = effective_runs_on(pipeline, step)
-    job = build_job(pipeline.id, trigger.id, step, attempt_from(opts), runs_on)
+    job = build_job(pipeline.id, trigger.id, step, attempt_from(opts), runs_on, pipeline, trigger)
     key = {:job, job.id}
     put_job_ets(state.table, job)
     WallyWest.Store.put(key, job)
@@ -934,7 +938,7 @@ defmodule WallyWest.Queue do
          trigger when is_map(trigger) <- lookup(state.table, {:trigger, trigger_id}),
          false <- active_step_exists?(state.table, trigger_id, step.key) do
       runs_on = effective_runs_on(pipeline, step)
-      job = build_job(pipeline.id, trigger.id, step, 1, runs_on)
+      job = build_job(pipeline.id, trigger.id, step, 1, runs_on, pipeline, trigger)
       key = {:job, job.id}
       put_job_ets(state.table, job)
       WallyWest.Store.put(key, job)
@@ -999,8 +1003,11 @@ defmodule WallyWest.Queue do
     runner_tags = Map.get(local_runner, :tags, [])
 
     next =
-      find_first_ready_job(state.table, fn runs_on, _job ->
-        WallyWest.Runners.tags_match?(runs_on, runner_tags)
+      find_first_ready_job(state.table, fn runs_on, job ->
+        ws = WallyWest.Workspaces.normalize_workspace_id(Map.get(job, :workspace_id))
+
+        WallyWest.Runners.tags_match?(runs_on, runner_tags) and
+          WallyWest.Workspaces.runner_allowed_for_workspace?(local_runner, ws)
       end)
 
     reply =
@@ -1042,7 +1049,7 @@ defmodule WallyWest.Queue do
     runner_tags = Map.get(runner_rec, :tags, [])
 
     matched =
-      find_first_ready_job_bundle(state.table, runner_tags)
+      find_first_ready_job_bundle(state.table, runner_tags, runner_rec)
 
     reply =
       case matched do
@@ -1192,6 +1199,14 @@ defmodule WallyWest.Queue do
         persisted = WallyWest.LogStore.offload_terminal_job(updated)
         put_job_ets(state.table, persisted)
         state = %{state | dirty_jobs: MapSet.put(state.dirty_jobs, job.id)} |> flush_dirty_sync()
+
+        record_terminal_workspace_and_env(
+          persisted,
+          duration_ms,
+          lookup(state.table, {:pipeline, persisted.pipeline_id}),
+          lookup(state.table, {:trigger, persisted.trigger_id})
+        )
+
         {_pruned, state} = do_prune_retention(state, now, MapSet.new([job.id]))
         WallyWest.Events.broadcast("job_updated", WallyWest.Events.job_summary(persisted))
         broadcast_run_updated_for_job(state.table, persisted)
@@ -1299,6 +1314,15 @@ defmodule WallyWest.Queue do
         persisted = WallyWest.LogStore.offload_terminal_job(updated)
         put_job_ets(state.table, persisted)
         state = %{state | dirty_jobs: MapSet.put(state.dirty_jobs, id)} |> flush_dirty_sync()
+        dur_ms = job_duration_ms(persisted)
+
+        record_terminal_workspace_and_env(
+          persisted,
+          dur_ms,
+          lookup(state.table, {:pipeline, persisted.pipeline_id}),
+          lookup(state.table, {:trigger, persisted.trigger_id})
+        )
+
         {_pruned, state} = do_prune_retention(state, DateTime.utc_now(), MapSet.new())
         WallyWest.Events.broadcast("job_updated", WallyWest.Events.job_summary(persisted))
         broadcast_run_updated_for_job(state.table, persisted)
@@ -1322,28 +1346,54 @@ defmodule WallyWest.Queue do
         approve_line = format_gate_audit_line("aprovado", actor, note)
         next_log = append_audit_line(job.log, approve_line, job_log_limit(job))
         delta = compute_log_delta(job.log, next_log)
+        pipeline = lookup(state.table, {:pipeline, job.pipeline_id})
+        trigger = lookup(state.table, {:trigger, job.trigger_id})
+        step = find_step_in_records(trigger, pipeline, job.step_key)
 
-        updated =
-          job
-          |> Map.merge(%{
-            status: "succeeded",
-            approved_by: actor,
-            approval_note: note,
-            log: next_log,
-            finished_at: DateTime.utc_now(),
-            schema_version: @schema_version
-          })
+        if step_has_executable_work?(step) do
+          updated =
+            job
+            |> Map.merge(%{
+              status: "queued",
+              approved_by: actor,
+              approval_note: note,
+              approval_expires_at: nil,
+              log: next_log,
+              schema_version: @schema_version
+            })
 
-        maybe_broadcast_job_log(updated, delta)
-        persisted = WallyWest.LogStore.offload_terminal_job(updated)
-        put_job_ets(state.table, persisted)
-        state = %{state | dirty_jobs: MapSet.put(state.dirty_jobs, id)} |> flush_dirty_sync()
-        {_pruned, state} = do_prune_retention(state, DateTime.utc_now(), MapSet.new())
-        WallyWest.Events.broadcast("job_updated", WallyWest.Events.job_summary(persisted))
-        broadcast_run_updated_for_job(state.table, persisted)
-        maybe_notify_job(state.table, "job.succeeded", persisted)
-        WallyWest.CommitStatus.enqueue(persisted.trigger_id)
-        {:reply, {:ok, persisted}, state}
+          maybe_broadcast_job_log(updated, delta)
+          put_job_ets(state.table, updated)
+          state = %{state | dirty_jobs: MapSet.put(state.dirty_jobs, id)} |> flush_dirty_sync()
+          WallyWest.Events.broadcast("job_updated", WallyWest.Events.job_summary(updated))
+          broadcast_run_updated_for_job(state.table, updated)
+          WallyWest.RunnerStream.notify_job_queued(updated.runs_on || [])
+          WallyWest.CommitStatus.enqueue(updated.trigger_id)
+          {:reply, {:ok, updated}, state}
+        else
+          updated =
+            job
+            |> Map.merge(%{
+              status: "succeeded",
+              approved_by: actor,
+              approval_note: note,
+              log: next_log,
+              finished_at: DateTime.utc_now(),
+              schema_version: @schema_version
+            })
+
+          maybe_broadcast_job_log(updated, delta)
+          persisted = WallyWest.LogStore.offload_terminal_job(updated)
+          put_job_ets(state.table, persisted)
+          state = %{state | dirty_jobs: MapSet.put(state.dirty_jobs, id)} |> flush_dirty_sync()
+          record_terminal_workspace_and_env(persisted, 0, pipeline, trigger)
+          {_pruned, state} = do_prune_retention(state, DateTime.utc_now(), MapSet.new())
+          WallyWest.Events.broadcast("job_updated", WallyWest.Events.job_summary(persisted))
+          broadcast_run_updated_for_job(state.table, persisted)
+          maybe_notify_job(state.table, "job.succeeded", persisted)
+          WallyWest.CommitStatus.enqueue(persisted.trigger_id)
+          {:reply, {:ok, persisted}, state}
+        end
 
       _ ->
         {:reply, {:error, :not_approvable}, state}
@@ -1863,11 +1913,25 @@ defmodule WallyWest.Queue do
 
   defp attempt_from(_), do: 1
 
-  defp build_job(pipeline_id, trigger_id, step, attempt, runs_on) do
+  defp build_job(pipeline_id, trigger_id, step, attempt, runs_on, pipeline, trigger) do
+    ws_id =
+      WallyWest.Workspaces.normalize_workspace_id(
+        (is_map(trigger) && Map.get(trigger, :workspace_id)) ||
+          (is_map(pipeline) && Map.get(pipeline, :workspace_id))
+      )
+
+    prio =
+      WallyWest.Workspaces.normalize_priority(
+        (is_map(trigger) && Map.get(trigger, :priority)) ||
+          (is_map(pipeline) && Map.get(pipeline, :priority))
+      )
+
     job = %{
       id: WallyWest.Ids.new(),
       pipeline_id: pipeline_id,
       trigger_id: trigger_id,
+      workspace_id: ws_id,
+      priority: prio,
       step_key: step.key,
       status: if(WallyWest.Contract.gate_step?(step), do: "waiting_approval", else: "queued"),
       superseded: false,
@@ -1967,6 +2031,14 @@ defmodule WallyWest.Queue do
     trigger = %{
       id: WallyWest.Ids.new(),
       pipeline_id: pipeline_id,
+      workspace_id:
+        WallyWest.Workspaces.normalize_workspace_id(
+          Map.get(attrs, :workspace_id) || (is_map(pipeline) && Map.get(pipeline, :workspace_id))
+        ),
+      priority:
+        WallyWest.Workspaces.normalize_priority(
+          Map.get(attrs, :priority) || (is_map(pipeline) && Map.get(pipeline, :priority))
+        ),
       kind: attrs.kind,
       provider: attrs.provider,
       every_seconds: Map.get(attrs, :every_seconds),
@@ -3452,15 +3524,21 @@ defmodule WallyWest.Queue do
 
   defp find_first_ready_job(table, predicate) when is_function(predicate, 2) do
     if :ets.whereis(@ready_jobs_table) != :undefined do
-      do_find_first_ready_job(:ets.first(@ready_jobs_table), table, predicate)
+      candidates = collect_ready_jobs(:ets.first(@ready_jobs_table), table, predicate, [])
+      running_counts = ets_running_counts_by_workspace(table)
+
+      case WallyWest.Workspaces.select_next_fair_job(candidates, running_counts) do
+        %{job: job} -> job
+        _ -> nil
+      end
     else
       nil
     end
   end
 
-  defp do_find_first_ready_job(:"$end_of_table", _table, _predicate), do: nil
+  defp collect_ready_jobs(:"$end_of_table", _table, _predicate, acc), do: Enum.reverse(acc)
 
-  defp do_find_first_ready_job({_ts, job_id} = key, table, predicate) do
+  defp collect_ready_jobs({_ts, job_id} = key, table, predicate, acc) do
     next_key = :ets.next(@ready_jobs_table, key)
 
     case :ets.lookup(@ready_jobs_table, key) do
@@ -3469,36 +3547,54 @@ defmodule WallyWest.Queue do
           %{status: "queued"} = job ->
             if Map.get(job, :superseded, false) do
               :ets.delete(@ready_jobs_table, key)
-              do_find_first_ready_job(next_key, table, predicate)
+              collect_ready_jobs(next_key, table, predicate, acc)
             else
               if predicate.(runs_on, job) do
-                job
+                cand = %{
+                  id: job.id,
+                  workspace_id:
+                    WallyWest.Workspaces.normalize_workspace_id(Map.get(job, :workspace_id)),
+                  priority: WallyWest.Workspaces.normalize_priority(Map.get(job, :priority)),
+                  inserted_at: job.inserted_at,
+                  job: job
+                }
+
+                collect_ready_jobs(next_key, table, predicate, [cand | acc])
               else
-                do_find_first_ready_job(next_key, table, predicate)
+                collect_ready_jobs(next_key, table, predicate, acc)
               end
             end
 
           _ ->
             :ets.delete(@ready_jobs_table, key)
-            do_find_first_ready_job(next_key, table, predicate)
+            collect_ready_jobs(next_key, table, predicate, acc)
         end
 
       [] ->
-        do_find_first_ready_job(next_key, table, predicate)
+        collect_ready_jobs(next_key, table, predicate, acc)
     end
   end
 
-  defp find_first_ready_job_bundle(table, runner_tags) do
+  defp find_first_ready_job_bundle(table, runner_tags, runner_rec) do
     if :ets.whereis(@ready_jobs_table) != :undefined do
-      do_find_first_ready_bundle(:ets.first(@ready_jobs_table), table, runner_tags)
+      candidates =
+        collect_ready_bundles(:ets.first(@ready_jobs_table), table, runner_tags, runner_rec, [])
+
+      running_counts = ets_running_counts_by_workspace(table)
+
+      case WallyWest.Workspaces.select_next_fair_job(candidates, running_counts) do
+        %{bundle: bundle} -> bundle
+        _ -> nil
+      end
     else
       nil
     end
   end
 
-  defp do_find_first_ready_bundle(:"$end_of_table", _table, _runner_tags), do: nil
+  defp collect_ready_bundles(:"$end_of_table", _table, _runner_tags, _runner_rec, acc),
+    do: Enum.reverse(acc)
 
-  defp do_find_first_ready_bundle({_ts, job_id} = key, table, runner_tags) do
+  defp collect_ready_bundles({_ts, job_id} = key, table, runner_tags, runner_rec, acc) do
     next_key = :ets.next(@ready_jobs_table, key)
 
     case :ets.lookup(@ready_jobs_table, key) do
@@ -3506,32 +3602,89 @@ defmodule WallyWest.Queue do
         if WallyWest.Runners.tags_match?(runs_on, runner_tags) do
           case lookup(table, {:job, job_id}) do
             %{status: "queued"} = job ->
-              if Map.get(job, :superseded, false) do
-                :ets.delete(@ready_jobs_table, key)
-                do_find_first_ready_bundle(next_key, table, runner_tags)
-              else
-                pipeline = lookup(table, {:pipeline, job.pipeline_id})
-                trigger = lookup(table, {:trigger, job.trigger_id})
-                step = find_step_in_records(trigger, pipeline, job.step_key)
+              ws = WallyWest.Workspaces.normalize_workspace_id(Map.get(job, :workspace_id))
 
-                if is_nil(step) do
-                  do_find_first_ready_bundle(next_key, table, runner_tags)
-                else
-                  {job, pipeline, trigger, step}
-                end
+              cond do
+                Map.get(job, :superseded, false) ->
+                  :ets.delete(@ready_jobs_table, key)
+                  collect_ready_bundles(next_key, table, runner_tags, runner_rec, acc)
+
+                not WallyWest.Workspaces.runner_allowed_for_workspace?(runner_rec, ws) ->
+                  collect_ready_bundles(next_key, table, runner_tags, runner_rec, acc)
+
+                true ->
+                  pipeline = lookup(table, {:pipeline, job.pipeline_id})
+                  trigger = lookup(table, {:trigger, job.trigger_id})
+                  step = find_step_in_records(trigger, pipeline, job.step_key)
+
+                  if is_nil(step) do
+                    collect_ready_bundles(next_key, table, runner_tags, runner_rec, acc)
+                  else
+                    cand = %{
+                      id: job.id,
+                      workspace_id: ws,
+                      priority: WallyWest.Workspaces.normalize_priority(Map.get(job, :priority)),
+                      inserted_at: job.inserted_at,
+                      bundle: {job, pipeline, trigger, step}
+                    }
+
+                    collect_ready_bundles(next_key, table, runner_tags, runner_rec, [cand | acc])
+                  end
               end
 
             _ ->
               :ets.delete(@ready_jobs_table, key)
-              do_find_first_ready_bundle(next_key, table, runner_tags)
+              collect_ready_bundles(next_key, table, runner_tags, runner_rec, acc)
           end
         else
-          do_find_first_ready_bundle(next_key, table, runner_tags)
+          collect_ready_bundles(next_key, table, runner_tags, runner_rec, acc)
         end
 
       [] ->
-        do_find_first_ready_bundle(next_key, table, runner_tags)
+        collect_ready_bundles(next_key, table, runner_tags, runner_rec, acc)
     end
+  end
+
+  defp ets_running_counts_by_workspace(table) do
+    table
+    |> list_kind(:job)
+    |> Enum.reduce(%{}, fn job, acc ->
+      if job.status == "running" and not Map.get(job, :superseded, false) do
+        ws = WallyWest.Workspaces.normalize_workspace_id(Map.get(job, :workspace_id))
+        Map.update(acc, ws, 1, &(&1 + 1))
+      else
+        acc
+      end
+    end)
+  end
+
+  defp job_duration_ms(job) when is_map(job) do
+    case {Map.get(job, :started_at), Map.get(job, :finished_at)} do
+      {%DateTime{} = st, %DateTime{} = ft} -> max(DateTime.diff(ft, st, :millisecond), 0)
+      _ -> 0
+    end
+  end
+
+  defp record_terminal_workspace_and_env(job, duration_ms, pipeline, trigger) when is_map(job) do
+    ws =
+      WallyWest.Workspaces.normalize_workspace_id(
+        Map.get(job, :workspace_id) ||
+          (is_map(trigger) && Map.get(trigger, :workspace_id)) ||
+          (is_map(pipeline) && Map.get(pipeline, :workspace_id))
+      )
+
+    if is_integer(duration_ms) and duration_ms > 0 do
+      _ = WallyWest.Workspaces.record_compute_duration_ms(ws, duration_ms)
+    end
+
+    step = find_step_in_records(trigger, pipeline, job.step_key)
+    env_slug = step && Map.get(step, :environment)
+
+    if is_binary(env_slug) and env_slug != "" do
+      _ = WallyWest.Environments.record_deployment(ws, env_slug, job, trigger, job.status)
+    end
+
+    :ok
   end
 
   defp lookup_jobs_for_trigger_ets(table, trigger_id) when is_binary(trigger_id) do
@@ -3596,6 +3749,8 @@ defmodule WallyWest.Queue do
     WallyWest.ColdArchive.reset()
     WallyWest.CommitStatus.reset()
     WallyWest.Runners.reset()
+    WallyWest.Workspaces.reset_for_test!()
+    WallyWest.Environments.reset_for_test!()
     :ok
   end
 
@@ -3620,6 +3775,8 @@ defmodule WallyWest.Queue do
         keep_days: Map.get(attrs, :keep_days),
         acl: Map.get(attrs, :acl),
         runs_on: Map.get(attrs, :runs_on, []),
+        workspace_id: WallyWest.Workspaces.normalize_workspace_id(Map.get(attrs, :workspace_id)),
+        priority: WallyWest.Workspaces.normalize_priority(Map.get(attrs, :priority)),
         inserted_at: DateTime.utc_now(),
         schema_version: @schema_version
       }
@@ -4108,7 +4265,7 @@ defmodule WallyWest.Queue do
     runs_on = effective_runs_on(pipeline, step)
 
     job =
-      build_job(pipeline.id, trigger.id, step, attempt_from(opts), runs_on)
+      build_job(pipeline.id, trigger.id, step, attempt_from(opts), runs_on, pipeline, trigger)
       |> WallyWest.Storage.Postgres.put_job()
 
     WallyWest.Proc.emit_enqueue(job)
@@ -4168,7 +4325,7 @@ defmodule WallyWest.Queue do
               runs_on = effective_runs_on(pipeline, step)
 
               job =
-                build_job(pipeline.id, trigger.id, step, 1, runs_on)
+                build_job(pipeline.id, trigger.id, step, 1, runs_on, pipeline, trigger)
                 |> WallyWest.Storage.Postgres.put_job_conn(tx)
 
               {:ok, job}
@@ -4342,6 +4499,14 @@ defmodule WallyWest.Queue do
         persisted = WallyWest.LogStore.compact_job(updated)
         persisted = WallyWest.Storage.Postgres.put_job(persisted)
         WallyWest.PubSub.clear_live_log(job.id)
+
+        record_terminal_workspace_and_env(
+          persisted,
+          duration_ms,
+          WallyWest.Storage.Postgres.get_pipeline(persisted.pipeline_id),
+          WallyWest.Storage.Postgres.get_trigger(persisted.trigger_id)
+        )
+
         _ = pg_prune_retention(now, MapSet.new([job.id]))
 
         WallyWest.Events.broadcast("job_updated", WallyWest.Events.job_summary(persisted))
@@ -4445,6 +4610,15 @@ defmodule WallyWest.Queue do
         persisted = WallyWest.LogStore.compact_job(updated)
         persisted = WallyWest.Storage.Postgres.put_job(persisted)
         WallyWest.PubSub.clear_live_log(id)
+        dur_ms = job_duration_ms(persisted)
+
+        record_terminal_workspace_and_env(
+          persisted,
+          dur_ms,
+          WallyWest.Storage.Postgres.get_pipeline(persisted.pipeline_id),
+          WallyWest.Storage.Postgres.get_trigger(persisted.trigger_id)
+        )
+
         _ = pg_prune_retention(DateTime.utc_now(), MapSet.new())
 
         WallyWest.Events.broadcast("job_updated", WallyWest.Events.job_summary(persisted))
@@ -4469,33 +4643,66 @@ defmodule WallyWest.Queue do
         base_log = job.log || ""
         next_log = append_audit_line(base_log, approve_line, job_log_limit(job))
         delta = compute_log_delta(base_log, next_log)
+        pipeline = WallyWest.Storage.Postgres.get_pipeline(job.pipeline_id)
+        trigger = WallyWest.Storage.Postgres.get_trigger(job.trigger_id)
+        step = find_step_in_records(trigger, pipeline, job.step_key)
 
-        updated =
-          job
-          |> Map.merge(%{
-            status: "succeeded",
-            approved_by: actor,
-            approval_note: note,
-            log: next_log,
-            finished_at: DateTime.utc_now(),
-            schema_version: @schema_version
-          })
+        if step_has_executable_work?(step) do
+          updated =
+            job
+            |> Map.merge(%{
+              status: "queued",
+              approved_by: actor,
+              approval_note: note,
+              approval_expires_at: nil,
+              log: next_log,
+              schema_version: @schema_version
+            })
 
-        maybe_broadcast_job_log(updated, delta)
-        persisted = WallyWest.LogStore.compact_job(updated)
-        persisted = WallyWest.Storage.Postgres.put_job(persisted)
-        _ = pg_prune_retention(DateTime.utc_now(), MapSet.new())
+          maybe_broadcast_job_log(updated, delta)
+          persisted = WallyWest.Storage.Postgres.put_job(updated)
+          WallyWest.Events.broadcast("job_updated", WallyWest.Events.job_summary(persisted))
+          broadcast_run_updated_for_job_pg(persisted)
+          WallyWest.RunnerStream.notify_job_queued(persisted.runs_on || [])
+          WallyWest.CommitStatus.enqueue(persisted.trigger_id)
+          {:ok, persisted}
+        else
+          updated =
+            job
+            |> Map.merge(%{
+              status: "succeeded",
+              approved_by: actor,
+              approval_note: note,
+              log: next_log,
+              finished_at: DateTime.utc_now(),
+              schema_version: @schema_version
+            })
 
-        WallyWest.Events.broadcast("job_updated", WallyWest.Events.job_summary(persisted))
-        broadcast_run_updated_for_job_pg(persisted)
-        maybe_notify_job_pg("job.succeeded", persisted)
-        WallyWest.CommitStatus.enqueue(persisted.trigger_id)
-        {:ok, persisted}
+          maybe_broadcast_job_log(updated, delta)
+          persisted = WallyWest.LogStore.compact_job(updated)
+          persisted = WallyWest.Storage.Postgres.put_job(persisted)
+          record_terminal_workspace_and_env(persisted, 0, pipeline, trigger)
+          _ = pg_prune_retention(DateTime.utc_now(), MapSet.new())
+
+          WallyWest.Events.broadcast("job_updated", WallyWest.Events.job_summary(persisted))
+          broadcast_run_updated_for_job_pg(persisted)
+          maybe_notify_job_pg("job.succeeded", persisted)
+          WallyWest.CommitStatus.enqueue(persisted.trigger_id)
+          {:ok, persisted}
+        end
 
       _ ->
         {:error, :not_approvable}
     end
   end
+
+  defp step_has_executable_work?(step) when is_map(step) do
+    cmds = Map.get(step, :commands) || Map.get(step, "commands") || []
+    uses = Map.get(step, :uses) || Map.get(step, "uses")
+    (is_list(cmds) and cmds != []) or (is_binary(uses) and String.trim(uses) != "")
+  end
+
+  defp step_has_executable_work?(_), do: false
 
   defp pg_reject(id, audit) do
     case WallyWest.Storage.Postgres.get_job(id) do

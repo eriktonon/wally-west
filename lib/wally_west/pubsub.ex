@@ -514,6 +514,16 @@ defmodule WallyWest.PubSub do
           {WallyWest.Marketplace, :reload_from_storage, []}
         ])
 
+      "workspaces" ->
+        invoke_first_exported([
+          {WallyWest.Workspaces, :reload_from_storage, []}
+        ])
+
+      "environments" ->
+        invoke_first_exported([
+          {WallyWest.Environments, :reload_from_storage, []}
+        ])
+
       _ ->
         :ok
     end

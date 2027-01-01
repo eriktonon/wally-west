@@ -144,7 +144,8 @@ Uso:
   wally logs <run-id-ou-job-id> [--follow]
   wally plugins|actions list [--category <cat>] [--source all|builtin|custom]           # Step Actions
   wally plugins|actions get <nome@versao | nome> [versao]                               # Step Actions
-  wally plugin-packages install <arquivo.tgz> --sha256 <hex> [--actor <nome>] [--force-downgrade]  # SDK v1
+  wally plugin-packages install <arquivo.tgz> --sha256 <hex> [--signature <sig>] [--key-id <id>] [--actor <nome>] [--force-downgrade]  # SDK v1
+  wally plugin-packages install-oci <oci://registry/repo@sha256:...> [--signature <sig>] [--key-id <id>] [--actor <nome>] [--force-downgrade]
   wally plugin-packages catalog
   wally plugin-packages install-bundled <id> [--actor <nome>] [--force-downgrade]
   wally plugin-packages list
@@ -1509,11 +1510,15 @@ cmd_plugin_packages() {
 
   case "${action}" in
     install)
-      local tgz_file="" sha256="" actor="" force_downgrade="0"
+      local tgz_file="" sha256="" sig="" key_id="" actor="" force_downgrade="0"
       while [ $# -gt 0 ]; do
         case "$1" in
           --sha256)
             shift; sha256="${1:-}" ;;
+          --signature)
+            shift; sig="${1:-}" ;;
+          --key-id)
+            shift; key_id="${1:-}" ;;
           --actor)
             shift; actor="${1:-}" ;;
           --force-downgrade)
@@ -1546,6 +1551,12 @@ cmd_plugin_packages() {
         -H "X-Wally-Package-Sha256: ${sha256}"
         --data-binary "@${tgz_file}"
       )
+      if [ -n "${sig}" ]; then
+        curl_args+=(-H "X-Wally-Package-Signature: ${sig}")
+      fi
+      if [ -n "${key_id}" ]; then
+        curl_args+=(-H "X-Wally-Package-Key-Id: ${key_id}")
+      fi
       if [ -n "${actor}" ]; then
         curl_args+=(-H "X-Wally-Actor: ${actor}")
       fi
@@ -1559,6 +1570,46 @@ cmd_plugin_packages() {
       fi
       if [ "${HTTP_CODE}" != "200" ] && [ "${HTTP_CODE}" != "201" ]; then
         die "POST /api/v1/plugin-packages retornou HTTP ${HTTP_CODE}: $(cat "${WALLY_CLI_TMP}/resp.body")"
+      fi
+      jq . "${WALLY_CLI_TMP}/resp.body"
+      ;;
+
+    install-oci)
+      local oci_ref="" sig="" key_id="" actor="" force_downgrade="false"
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --signature)
+            shift; sig="${1:-}" ;;
+          --key-id)
+            shift; key_id="${1:-}" ;;
+          --actor)
+            shift; actor="${1:-}" ;;
+          --force-downgrade)
+            force_downgrade="true" ;;
+          -*)
+            die "opcao desconhecida em plugin-packages install-oci: $1" ;;
+          *)
+            if [ -z "${oci_ref}" ]; then oci_ref="$1"; else die "argumento extra: $1"; fi ;;
+        esac
+        shift || true
+      done
+
+      [ -n "${oci_ref}" ] || die "uso: wally plugin-packages install-oci <oci://registry/repo@sha256:...>"
+      jq -n \
+        --arg oci_ref "${oci_ref}" \
+        --arg sig "${sig}" \
+        --arg kid "${key_id}" \
+        --arg actor "${actor}" \
+        --argjson fd "${force_downgrade}" \
+        '{oci_ref: $oci_ref, force_downgrade: $fd}
+         | if ($sig | length) > 0 then . + {signature: $sig} else . end
+         | if ($kid | length) > 0 then . + {signer_key_id: $kid} else . end
+         | if ($actor | length) > 0 then . + {actor: $actor} else . end' \
+        > "${WALLY_CLI_TMP}/oci_install.json"
+
+      api_call POST "/api/v1/plugin-packages/oci" "${WALLY_CLI_TMP}/oci_install.json"
+      if [ "${HTTP_CODE}" != "200" ] && [ "${HTTP_CODE}" != "201" ]; then
+        die "POST /api/v1/plugin-packages/oci retornou HTTP ${HTTP_CODE}: $(cat "${WALLY_CLI_TMP}/resp.body")"
       fi
       jq . "${WALLY_CLI_TMP}/resp.body"
       ;;

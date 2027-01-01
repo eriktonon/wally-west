@@ -34,7 +34,8 @@ defmodule WallyWest.ExtensionsMcpControlV070Test do
     "wally_list_runs",
     "wally_trigger_run",
     "wally_cancel_run",
-    "wally_decide_approval"
+    "wally_decide_approval",
+    "wally_simulate_dag"
   ]
 
   @env_vars ~w(
@@ -328,8 +329,8 @@ defmodule WallyWest.ExtensionsMcpControlV070Test do
 
       assert cfg_default["mode"] == "full"
       assert cfg_default["locked"] == false
-      assert cfg_default["tools_total"] == 14
-      assert cfg_default["tools_enabled_count"] == 14
+      assert cfg_default["tools_total"] == 15
+      assert cfg_default["tools_enabled_count"] == 15
       assert Enum.map(cfg_default["tools"], & &1["name"]) == @expected_mcp_tools
 
       # resources/list expõe os 4 esquemas de resources MCP atuais sem wally://catalog/extensions
@@ -382,7 +383,7 @@ defmodule WallyWest.ExtensionsMcpControlV070Test do
 
       assert cfg_ro["mode"] == "read_only"
       assert cfg_ro["source"] == "ui_override"
-      assert cfg_ro["tools_enabled_count"] == 10
+      assert cfg_ro["tools_enabled_count"] == 11
 
       sys_ro = mcp_call_tool!("wally_system_status", %{})
       assert sys_ro["isError"] == false
@@ -422,7 +423,7 @@ defmodule WallyWest.ExtensionsMcpControlV070Test do
         |> decode_json!(200)
 
       assert cfg_ao["mode"] == "author_only"
-      assert cfg_ao["tools_enabled_count"] == 11
+      assert cfg_ao["tools_enabled_count"] == 12
 
       save_ok =
         mcp_call_tool!("wally_save_pipeline", %{
@@ -453,7 +454,7 @@ defmodule WallyWest.ExtensionsMcpControlV070Test do
         |> decode_json!(200)
 
       assert cfg_full["mode"] == "full"
-      assert cfg_full["tools_enabled_count"] == 14
+      assert cfg_full["tools_enabled_count"] == 15
 
       mcp_audit =
         conn(:get, "/api/v1/audit?resource=mcp")

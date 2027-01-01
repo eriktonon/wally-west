@@ -648,7 +648,12 @@ defmodule WallyWest do
 
               case result do
                 {:ok, decided} = ok ->
-                  WallyWest.Dispatcher.step_finished(decided.pipeline_id, decided.trigger_id)
+                  if decided.status == "queued" do
+                    WallyWest.Dispatcher.nudge()
+                  else
+                    WallyWest.Dispatcher.step_finished(decided.pipeline_id, decided.trigger_id)
+                  end
+
                   ok
 
                 other ->

@@ -198,6 +198,260 @@ defmodule WallyWest.PluginHost do
   def install_bundled(_, _, _),
     do: {:error, 404, :plugin_not_found, "plugin nativo não encontrado no catálogo", []}
 
+  @doc """
+  Alias de `install_package/3` para instalação de pacote `.tgz` com validação de assinatura Ed25519
+  (`WallyWest.PluginOci.verify_package_signature/3`) prévia à extração do tarball.
+  """
+  def install(tgz_bytes, expected_sha256, opts \\ []) when is_list(opts) do
+    install_package(tgz_bytes, expected_sha256, opts)
+  end
+
+  def install_package(tgz_bytes, expected_sha256, ctx, opts)
+      when (is_map(ctx) or is_nil(ctx)) and is_list(opts) do
+    install_package(tgz_bytes, expected_sha256, Keyword.put(opts, :ctx, ctx))
+  end
+
+  @doc """
+  Instala ou atualiza um pacote `.tgz` validando SHA-256 e assinatura Ed25519 ANTES de descompactar
+  qualquer byte, gravando `"signature_verified"`, `"signer_key_id"` e `"oci_ref"` no registro instalado.
+  """
+  def install_package(tgz_bytes, expected_sha256, opts \\ [])
+
+  def install_package(tgz_bytes, expected_sha256, opts)
+      when is_binary(tgz_bytes) and is_binary(expected_sha256) and is_list(opts) do
+    ensure_tables()
+    ctx = Keyword.get(opts, :ctx)
+    actor = build_install_actor(ctx, Keyword.get(opts, :claimed_actor))
+    expected = String.downcase(String.trim(expected_sha256))
+
+    cond do
+      disabled_by_env?() ->
+        {:error, 404, :plugin_not_found, "SDK de plugins desabilitado", []}
+
+      not install_enabled?() ->
+        {:error, 403, :install_disabled_by_operator,
+         "instalação de plugins desabilitada por WALLY_PLUGINS_INSTALL_ENABLED=0", []}
+
+      not Regex.match?(~r/\A[0-9a-f]{64}\z/, expected) ->
+        WallyWest.Audit.record(
+          actor,
+          "plugin.package.rejected",
+          "plugin",
+          "unknown",
+          nil,
+          "bad_request"
+        )
+
+        {:error, 400, :bad_request, "X-Wally-Package-Sha256 deve ser SHA-256 hex de 64 chars", []}
+
+      true ->
+        actual_sha = :crypto.hash(:sha256, tgz_bytes) |> Base.encode16(case: :lower)
+
+        if not Plug.Crypto.secure_compare(actual_sha, expected) do
+          WallyWest.Audit.record(
+            actor,
+            "plugin.package.rejected",
+            "plugin",
+            "unknown",
+            nil,
+            "package_sha256_mismatch"
+          )
+
+          {:error, 422, :package_sha256_mismatch,
+           "SHA-256 do pacote não confere com o digest esperado", []}
+        else
+          case WallyWest.PluginOci.verify_package_signature(tgz_bytes, actual_sha, opts) do
+            {:ok, %{verified: verified_bool, signer_key_id: kid}} ->
+              provenance = %{
+                "signature_verified" => verified_bool == true,
+                "signer_key_id" => kid,
+                "oci_ref" => Keyword.get(opts, :oci_ref)
+              }
+
+              :ets.insert(@plugins_table, {{:pending_provenance, actual_sha}, provenance})
+
+              try do
+                case WallyWest.PluginPackages.install_from_tgz(tgz_bytes, actual_sha, ctx, opts) do
+                  {:ok, 200, summary} ->
+                    {:ok, updated_summary} =
+                      GenServer.call(
+                        __MODULE__,
+                        {:attach_provenance, summary["id"], actual_sha, provenance},
+                        10_000
+                      )
+
+                    {:ok, 200, updated_summary}
+
+                  other ->
+                    other
+                end
+              after
+                :ets.delete(@plugins_table, {:pending_provenance, actual_sha})
+              end
+
+            {:error, :signature_required} ->
+              WallyWest.Audit.record(
+                actor,
+                "plugin.package.rejected",
+                "plugin",
+                "unknown",
+                nil,
+                "signature_required"
+              )
+
+              {:error, 422, :signature_required,
+               "assinatura Ed25519 obrigatória para instalação de pacotes de plugins", []}
+
+            {:error, code} ->
+              WallyWest.Audit.record(
+                actor,
+                "plugin.package.rejected",
+                "plugin",
+                "unknown",
+                nil,
+                to_string(code)
+              )
+
+              {:error, 422, :invalid_package_signature,
+               "assinatura Ed25519 do pacote inválida ou não confiável", []}
+          end
+        end
+    end
+  end
+
+  def install_package(_, _, _),
+    do: {:error, 400, :bad_request, "pacote .tgz ou SHA-256 inválido", []}
+
+  def install_from_oci(oci_ref, ctx, opts)
+      when (is_map(ctx) or is_nil(ctx)) and is_list(opts) do
+    install_from_oci(oci_ref, Keyword.put(opts, :ctx, ctx))
+  end
+
+  @doc """
+  Faz pull de um artefato OCI pinado por `@sha256:<64-hex>` (`WallyWest.PluginOci.pull_package_tarball/2`),
+  valida assinatura Ed25519 e instala o pacote gravando `"oci_ref"`.
+  """
+  def install_from_oci(oci_ref, opts \\ [])
+
+  def install_from_oci(oci_ref, opts) when is_binary(oci_ref) and is_list(opts) do
+    ensure_tables()
+    ctx = Keyword.get(opts, :ctx)
+    actor = build_install_actor(ctx, Keyword.get(opts, :claimed_actor))
+
+    cond do
+      disabled_by_env?() ->
+        {:error, 404, :plugin_not_found, "SDK de plugins desabilitado", []}
+
+      not install_enabled?() ->
+        {:error, 403, :install_disabled_by_operator,
+         "instalação de plugins desabilitada por WALLY_PLUGINS_INSTALL_ENABLED=0", []}
+
+      true ->
+        case WallyWest.PluginOci.pull_package_tarball(oci_ref, opts) do
+          {:ok, pulled} ->
+            expected_sha = Keyword.get(opts, :expected_sha256) || pulled.pkg_sha256
+
+            merged_opts =
+              opts
+              |> Keyword.put(:oci_ref, pulled.oci_ref)
+              |> maybe_put_opt(:signature, pulled.signature)
+              |> maybe_put_opt(:key_id, pulled.key_id)
+
+            install_package(pulled.tgz_bytes, expected_sha, merged_opts)
+
+          {:error, reason} ->
+            WallyWest.Audit.record(
+              actor,
+              "plugin.package.rejected",
+              "plugin",
+              "unknown",
+              nil,
+              to_string(reason)
+            )
+
+            {:error, oci_error_status(reason), reason, oci_error_message(reason), []}
+        end
+    end
+  end
+
+  def install_from_oci(_, _),
+    do: {:error, 422, :invalid_oci_ref, "referência OCI inválida", []}
+
+  defp maybe_put_opt(opts, key, val) do
+    case Keyword.get(opts, key) do
+      existing when is_binary(existing) and existing != "" -> opts
+      _ -> if(is_binary(val) and val != "", do: Keyword.put(opts, key, val), else: opts)
+    end
+  end
+
+  defp build_install_actor(nil, claimed) do
+    if is_binary(claimed) and String.trim(claimed) != "" do
+      String.slice(String.trim(claimed), 0, 80)
+    else
+      "system"
+    end
+  end
+
+  defp build_install_actor(ctx, claimed) do
+    base = WallyWest.Audit.actor_from_ctx(ctx)
+
+    cond do
+      is_binary(claimed) and String.trim(claimed) != "" and is_map(base) ->
+        Map.put(base, "claimed_actor", String.slice(String.trim(claimed), 0, 80))
+
+      is_binary(claimed) and String.trim(claimed) != "" ->
+        %{"actor" => base, "claimed_actor" => String.slice(String.trim(claimed), 0, 80)}
+
+      true ->
+        base
+    end
+  end
+
+  defp oci_error_status(:package_too_large), do: 413
+  defp oci_error_status(:unpinned_oci_digest), do: 422
+  defp oci_error_status(:invalid_oci_ref), do: 422
+  defp oci_error_status(:oci_registry_blocked), do: 422
+  defp oci_error_status(:https_required), do: 422
+  defp oci_error_status(:invalid_oci_manifest), do: 422
+  defp oci_error_status(:oci_layer_not_found), do: 422
+  defp oci_error_status(:oci_manifest_digest_mismatch), do: 422
+  defp oci_error_status(:oci_blob_digest_mismatch), do: 422
+  defp oci_error_status(:oci_unauthorized), do: 502
+  defp oci_error_status(:oci_forbidden), do: 502
+  defp oci_error_status(:oci_not_found), do: 404
+  defp oci_error_status(_), do: 502
+
+  defp oci_error_message(:unpinned_oci_digest),
+    do: "referência OCI exige digest imutável @sha256:<64-hex>"
+
+  defp oci_error_message(:invalid_oci_ref), do: "referência OCI inválida"
+
+  defp oci_error_message(:oci_registry_blocked),
+    do: "registro OCI bloqueado por política anti-SSRF"
+
+  defp oci_error_message(:https_required),
+    do: "registro OCI público exige transporte https://"
+
+  defp oci_error_message(:package_too_large),
+    do: "blob OCI do pacote excede o limite de 16 MiB"
+
+  defp oci_error_message(:oci_manifest_digest_mismatch),
+    do: "SHA-256 do manifesto OCI não confere com o digest pinado"
+
+  defp oci_error_message(:oci_blob_digest_mismatch),
+    do: "SHA-256 do blob .tgz não confere com o digest declarado na layer OCI"
+
+  defp oci_error_message(:oci_layer_not_found),
+    do: "manifesto OCI não contém layer .tgz compatível"
+
+  defp oci_error_message(:oci_not_found),
+    do: "artefato OCI não encontrado no registro"
+
+  defp oci_error_message(:oci_unauthorized),
+    do: "falha de autenticação no registro OCI"
+
+  defp oci_error_message(_), do: "falha ao baixar pacote do registro OCI"
+
   # --- Read API (direto da ETS, sem passar pelo GenServer) ---
 
   def list(is_admin? \\ false) do
@@ -741,11 +995,27 @@ defmodule WallyWest.PluginHost do
   end
 
   @impl true
-  def handle_call({:commit_installed, record, asset_map, audit_info}, _from, state) do
-    id = record["id"]
-    version = record["version"]
+  def handle_call({:commit_installed, raw_record, asset_map, audit_info}, _from, state) do
+    id = raw_record["id"]
+    version = raw_record["version"]
+    pkg_sha = raw_record["pkg_sha256"]
     old = lookup_record(id)
     now = now_unix()
+
+    provenance =
+      case :ets.lookup(@plugins_table, {:pending_provenance, pkg_sha}) do
+        [{_, prov}] when is_map(prov) ->
+          prov
+
+        _ ->
+          %{
+            "signature_verified" => raw_record["signature_verified"] == true,
+            "signer_key_id" => raw_record["signer_key_id"],
+            "oci_ref" => raw_record["oci_ref"]
+          }
+      end
+
+    record = Map.merge(raw_record, provenance)
 
     :ets.insert(@plugins_table, {{:plugin, id}, record})
     :ets.insert(@plugins_table, {{:asset_map, id, version}, asset_map})
@@ -794,6 +1064,36 @@ defmodule WallyWest.PluginHost do
     end
 
     {:reply, {:ok, public_summary(record, true)}, state}
+  end
+
+  def handle_call({:attach_provenance, id, pkg_sha, provenance}, _from, state) do
+    case lookup_record(id) do
+      {:ok, %{"pkg_sha256" => ^pkg_sha} = rec} ->
+        updated =
+          rec
+          |> Map.put("signature_verified", provenance["signature_verified"] == true)
+          |> Map.put("signer_key_id", provenance["signer_key_id"])
+          |> then(fn r ->
+            if is_binary(provenance["oci_ref"]) do
+              Map.put(r, "oci_ref", provenance["oci_ref"])
+            else
+              r
+            end
+          end)
+
+        if updated != rec do
+          :ets.insert(@plugins_table, {{:plugin, id}, updated})
+          persist_plugins_json!()
+        end
+
+        {:reply, {:ok, public_summary(updated, true)}, state}
+
+      {:ok, rec} ->
+        {:reply, {:ok, public_summary(rec, true)}, state}
+
+      :error ->
+        {:reply, {:error, :plugin_not_found}, state}
+    end
   end
 
   def handle_call({:enable, id, params, actor}, _from, state) do
@@ -927,6 +1227,7 @@ defmodule WallyWest.PluginHost do
         _ = File.rm_rf(Path.join(plugins_dir(), id))
         _ = File.rm(package_tgz_path(id, rec["version"]))
         delete_pkg_from_postgres(id, rec["version"])
+        _ = WallyWest.PluginStorage.purge_plugin(id)
 
         Enum.each(rec["previous"] || [], fn prev ->
           if is_binary(prev["version"]) do
@@ -1135,6 +1436,7 @@ defmodule WallyWest.PluginHost do
     _ = File.rm_rf(packages_dir())
     _ = File.mkdir_p(plugins_dir())
     _ = File.mkdir_p(packages_dir())
+    _ = WallyWest.PluginStorage.reset_for_test!()
 
     if WallyWest.Storage.postgres?() do
       Enum.each(existing_records, fn rec ->
@@ -2446,6 +2748,9 @@ defmodule WallyWest.PluginHost do
         ),
       "backend" => backend_summary,
       "pkg_sha256" => rec["pkg_sha256"],
+      "signature_verified" => rec["signature_verified"] == true,
+      "signer_key_id" => rec["signer_key_id"],
+      "oci_ref" => rec["oci_ref"],
       "reconsent_reasons" => rec["reconsent_reasons"] || [],
       "needs_credentials_rotate" => rec["needs_credentials_rotate"] == true
     }

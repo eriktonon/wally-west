@@ -17,6 +17,13 @@
         } catch (_e) {
           document.documentElement.setAttribute("data-theme", "light");
         }
+        try {
+          var rawWs = sessionStorage.getItem("wally_workspace");
+          var ws = (rawWs && /^[a-z0-9][a-z0-9-]{0,47}$/.test(rawWs.trim())) ? rawWs.trim() : "default";
+          document.documentElement.setAttribute("data-workspace", ws);
+        } catch (_w) {
+          document.documentElement.setAttribute("data-workspace", "default");
+        }
       })();
     </script>
     <link rel="stylesheet" href="/app.css?v=craft53" />
@@ -25,7 +32,14 @@
   <body>
     <a class="skip" href="#conteudo">Pular para o conteúdo principal</a>
     <div id="avisos" class="sr-only" aria-live="polite"></div>
-    <div id="app"></div>
+    <div id="app">
+      <div class="sr-only" data-workspace-boot="default">
+        <label for="wally-workspace-select">Workspace</label>
+        <select id="wally-workspace-select" class="ww-language" aria-label="Workspace">
+          <option value="default" selected>Workspace: default</option>
+        </select>
+      </div>
+    </div>
     <script src="/ui/language.js?v=craft53"></script>
     <script src="/ui/docs-mermaid.js?v=craft53"></script>
     <script src="/ui/vault-runtime.js?v=craft53"></script>

@@ -280,26 +280,46 @@ defmodule WallyWest.Integrations do
   def list_refs(_provider, _repo, _env), do: {:error, :invalid_source}
 
   def list_secrets(env \\ System.get_env()) when is_map(env) do
-    GenServer.call(__MODULE__, {:list_secrets, pack_env_for_call(env)})
+    list_workspace_secrets("default", env)
+  end
+
+  def list_workspace_secrets(workspace_id, env \\ System.get_env())
+      when is_binary(workspace_id) and is_map(env) do
+    ws = WallyWest.Workspaces.normalize_workspace_id(workspace_id)
+    GenServer.call(__MODULE__, {:list_secrets, ws, pack_env_for_call(env)})
   end
 
   def put_secret(name, value, scope \\ %{}) do
     attrs = if is_map(scope) and not is_struct(scope), do: scope, else: %{}
+    raw_ws = Map.get(attrs, "workspace_id", Map.get(attrs, :workspace_id, "default"))
+    put_workspace_secret(raw_ws, name, value, attrs)
+  end
 
-    with {:ok, clean_val} <- normalize_secret_value(value),
+  def put_workspace_secret(workspace_id, name, value, scope \\ %{}) do
+    attrs = if is_map(scope) and not is_struct(scope), do: scope, else: %{}
+
+    with {:ok, ws} <- WallyWest.Workspaces.validate_workspace_id(workspace_id),
+         {:ok, clean_val} <- normalize_secret_value(value),
          {:ok, norm_scope} <- normalize_secret_scope(attrs),
          {:ok, requested_type} <- parse_requested_secret_type(attrs),
          {:ok, known_hosts} <- parse_known_hosts_attr(attrs) do
       GenServer.call(
         __MODULE__,
-        {:put_secret, name, clean_val, norm_scope, requested_type, known_hosts}
+        {:put_secret, ws, name, clean_val, norm_scope, requested_type, known_hosts}
       )
     end
   end
 
   def delete_secret(name) do
-    with {:ok, clean_name} <- normalize_secret_name_format(name) do
-      GenServer.call(__MODULE__, {:delete_secret, clean_name})
+    with {:ok, meta} <- delete_workspace_secret("default", name) do
+      {:ok, Map.delete(meta, "workspace_id")}
+    end
+  end
+
+  def delete_workspace_secret(workspace_id, name) do
+    with {:ok, ws} <- WallyWest.Workspaces.validate_workspace_id(workspace_id),
+         {:ok, clean_name} <- normalize_secret_name_format(name) do
+      GenServer.call(__MODULE__, {:delete_secret, ws, clean_name})
     end
   end
 
@@ -1767,17 +1787,18 @@ defmodule WallyWest.Integrations do
     {:reply, resolve_webhook_with_table(state.table, key, provider, env), state}
   end
 
-  def handle_call({:list_secrets, raw_env}, _from, state) do
+  def handle_call({:list_secrets, ws, raw_env}, _from, state) do
     env = unpack_env_from_call(raw_env)
     {_mode, key} = active_keyring(state)
-    env_map = env_secret_map(env)
-    ui_records = decrypted_ui_secrets(state.table, key)
+    env_map = if ws == "default", do: env_secret_map(env), else: %{}
+    ui_records = decrypted_workspace_ui_secrets(state.table, key, ws)
     ui_names = MapSet.new(Map.keys(ui_records))
 
     ui_items =
       Enum.map(ui_records, fn {name, rec} ->
         %{
           "name" => name,
+          "workspace_id" => ws,
           "source" => "ui",
           "type" => rec.type,
           "known_hosts_configured" => is_binary(rec.known_hosts) and rec.known_hosts != "",
@@ -1794,6 +1815,7 @@ defmodule WallyWest.Integrations do
       |> Enum.map(fn {name, value} ->
         %{
           "name" => name,
+          "workspace_id" => "default",
           "source" => "env",
           "type" => "env",
           "known_hosts_configured" => false,
@@ -1809,13 +1831,13 @@ defmodule WallyWest.Integrations do
   end
 
   def handle_call(
-        {:put_secret, raw_name, value, %{pipelines: pipelines, branches: branches},
+        {:put_secret, ws, raw_name, value, %{pipelines: pipelines, branches: branches},
          requested_type, known_hosts_attr},
         _from,
         state
       ) do
     {mode, key} = active_keyring(state)
-    existing = lookup_ui_secret(state.table, key, raw_name)
+    existing = lookup_workspace_ui_secret(state.table, key, ws, raw_name)
 
     type_result =
       case requested_type do
@@ -1831,18 +1853,20 @@ defmodule WallyWest.Integrations do
          {:ok, known_hosts} <-
            resolve_known_hosts_for_put(type, known_hosts_attr, existing) do
       now = DateTime.utc_now()
-      aad = secret_aad_v3(name, type, pipelines, branches)
+      suffix = WallyWest.Workspaces.scoped_aad_suffix(ws)
+      aad = secret_aad_v3(name, type, pipelines, branches) <> suffix
       envelope = encrypt_envelope(key, value, aad)
 
       known_hosts_env =
         if type == "ssh_key" and is_binary(known_hosts) and known_hosts != "" do
-          encrypt_envelope(key, known_hosts, known_hosts_aad(name))
+          encrypt_envelope(key, known_hosts, known_hosts_aad(name) <> suffix)
         else
           nil
         end
 
       record = %{
         name: name,
+        workspace_id: ws,
         value_env: envelope,
         known_hosts_env: known_hosts_env,
         scope_v: 3,
@@ -1852,10 +1876,12 @@ defmodule WallyWest.Integrations do
         updated_at: now
       }
 
-      persist_vault_put(state.table, mode, {:secret, name}, record)
+      vault_key = if ws == "default", do: {:secret, name}, else: {:ws_secret, ws, name}
+      persist_vault_put(state.table, mode, vault_key, record)
 
       meta = %{
         "name" => name,
+        "workspace_id" => ws,
         "source" => "ui",
         "type" => type,
         "known_hosts_configured" => is_binary(known_hosts) and known_hosts != "",
@@ -1872,10 +1898,11 @@ defmodule WallyWest.Integrations do
     end
   end
 
-  def handle_call({:delete_secret, name}, _from, state) do
+  def handle_call({:delete_secret, ws, name}, _from, state) do
     {mode, _key} = active_keyring(state)
-    persist_vault_delete(state.table, mode, {:secret, name})
-    {:reply, {:ok, %{"deleted" => true, "name" => name}}, state}
+    vault_key = if ws == "default", do: {:secret, name}, else: {:ws_secret, ws, name}
+    persist_vault_delete(state.table, mode, vault_key)
+    {:reply, {:ok, %{"deleted" => true, "name" => name, "workspace_id" => ws}}, state}
   end
 
   def handle_call({:secret_pairs, raw_env}, _from, state) do
@@ -1894,8 +1921,15 @@ defmodule WallyWest.Integrations do
   def handle_call({:secret_pairs_for, context, raw_env}, _from, state) do
     env = unpack_env_from_call(raw_env)
     {_mode, key} = active_keyring(state)
-    ui_records = decrypted_ui_secrets(state.table, key)
-    env_without_ui = Map.drop(env_secret_map(env), Map.keys(ui_records))
+
+    ws =
+      WallyWest.Workspaces.normalize_workspace_id(
+        Map.get(context, :workspace_id) || Map.get(context, "workspace_id")
+      )
+
+    ui_records = decrypted_workspace_ui_secrets(state.table, key, ws)
+    base_env = if ws == "default", do: env_secret_map(env), else: %{}
+    env_without_ui = Map.drop(base_env, Map.keys(ui_records))
 
     matching_ui =
       ui_records
@@ -1909,8 +1943,15 @@ defmodule WallyWest.Integrations do
   def handle_call({:secret_records_for, context, raw_env}, _from, state) do
     env = unpack_env_from_call(raw_env)
     {_mode, key} = active_keyring(state)
-    ui_records = decrypted_ui_secrets(state.table, key)
-    env_without_ui = Map.drop(env_secret_map(env), Map.keys(ui_records))
+
+    ws =
+      WallyWest.Workspaces.normalize_workspace_id(
+        Map.get(context, :workspace_id) || Map.get(context, "workspace_id")
+      )
+
+    ui_records = decrypted_workspace_ui_secrets(state.table, key, ws)
+    base_env = if ws == "default", do: env_secret_map(env), else: %{}
+    env_without_ui = Map.drop(base_env, Map.keys(ui_records))
 
     matching_ui =
       ui_records
@@ -2568,6 +2609,21 @@ defmodule WallyWest.Integrations do
   end
 
   defp decrypted_ui_secrets(table, key32) do
+    decrypted_workspace_ui_secrets(table, key32, "default")
+  end
+
+  defp lookup_workspace_ui_secret(table, key32, "default", raw_name) do
+    lookup_ui_secret(table, key32, raw_name)
+  end
+
+  defp lookup_workspace_ui_secret(table, key32, ws, raw_name) when is_binary(ws) do
+    case normalize_secret_name_format(raw_name) do
+      {:ok, clean} -> Map.get(decrypted_workspace_ui_secrets(table, key32, ws), clean)
+      _ -> nil
+    end
+  end
+
+  defp decrypted_workspace_ui_secrets(table, key32, "default") do
     :ets.tab2list(table)
     |> Enum.reduce(%{}, fn
       {{:secret, name}, %{value_env: env_box, updated_at: updated_at} = rec}, acc ->
@@ -2581,6 +2637,56 @@ defmodule WallyWest.Integrations do
             value: plaintext,
             type: type,
             known_hosts: known_hosts,
+            pipelines: pipelines,
+            branches: branches,
+            updated_at: updated_at
+          })
+        else
+          _ -> acc
+        end
+
+      _, acc ->
+        acc
+    end)
+  end
+
+  defp decrypted_workspace_ui_secrets(table, key32, ws) when is_binary(ws) do
+    suffix = WallyWest.Workspaces.scoped_aad_suffix(ws)
+
+    :ets.tab2list(table)
+    |> Enum.reduce(%{}, fn
+      {{:ws_secret, ^ws, name}, %{value_env: env_box, updated_at: updated_at} = rec}, acc ->
+        pipelines = Map.get(rec, :pipelines, [])
+        branches = Map.get(rec, :branches, [])
+        type = Map.get(rec, :type, "env")
+
+        with {:ok, ^name} <- normalize_secret_name_format(name),
+             true <- is_list(pipelines) and is_list(branches) and is_binary(type),
+             {:ok, plaintext} <-
+               decrypt_envelope(
+                 key32,
+                 env_box,
+                 secret_aad_v3(name, type, pipelines, branches) <> suffix
+               ),
+             {:ok, ^type} <- normalize_secret_type(type),
+             {:ok, ^name} <- normalize_secret_name(name, type),
+             true <- plaintext != "" do
+          kh =
+            case {type, Map.get(rec, :known_hosts_env)} do
+              {"ssh_key", kh_box} when is_map(kh_box) ->
+                case decrypt_envelope(key32, kh_box, known_hosts_aad(name) <> suffix) do
+                  {:ok, txt} -> txt
+                  _ -> nil
+                end
+
+              _ ->
+                nil
+            end
+
+          Map.put(acc, name, %{
+            value: plaintext,
+            type: type,
+            known_hosts: kh,
             pipelines: pipelines,
             branches: branches,
             updated_at: updated_at

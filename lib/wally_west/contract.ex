@@ -50,9 +50,9 @@ defmodule WallyWest.Contract do
   @max_step_secrets 64
   @known_pipeline_keys MapSet.new(~w(
     $schema name env steps branches every_seconds schedule concurrency on
-    parameters keep_runs keep_days acl runs_on id inserted_at created_at
-    updated_at schema_version definition_hash origin provider repo file_path
-    last_run next_fire_at action
+    parameters keep_runs keep_days acl runs_on workspace_id priority id inserted_at
+    created_at updated_at schema_version definition_hash origin provider repo
+    file_path last_run next_fire_at action
   ))
   @known_step_keys MapSet.new(~w(
     key name commands uses with approval needs timeout_seconds max_log_bytes
@@ -169,23 +169,36 @@ defmodule WallyWest.Contract do
          {:ok, keep_runs} <- keep_runs_ok(raw_keep(attrs, "keep_runs", :keep_runs)),
          {:ok, keep_days} <- keep_days_ok(raw_keep(attrs, "keep_days", :keep_days)),
          {:ok, acl} <- acl_ok(raw_acl(attrs)),
-         {:ok, runs_on} <- runs_on_ok(raw_runs_on(attrs)) do
-      {:ok,
-       %{
-         name: String.trim(name),
-         env: env,
-         steps: normalized,
-         branches: branches,
-         every_seconds: every,
-         schedule: schedule,
-         concurrency: concurrency,
-         on: on,
-         parameters: parameters,
-         keep_runs: keep_runs,
-         keep_days: keep_days,
-         acl: acl,
-         runs_on: runs_on
-       }}
+         {:ok, runs_on} <- runs_on_ok(raw_runs_on(attrs)),
+         {:ok, workspace_id} <- parse_optional_workspace_id(attrs),
+         {:ok, priority} <- parse_optional_priority(attrs) do
+      base_pipeline = %{
+        name: String.trim(name),
+        env: env,
+        steps: normalized,
+        branches: branches,
+        every_seconds: every,
+        schedule: schedule,
+        concurrency: concurrency,
+        on: on,
+        parameters: parameters,
+        keep_runs: keep_runs,
+        keep_days: keep_days,
+        acl: acl,
+        runs_on: runs_on
+      }
+
+      base_pipeline =
+        if workspace_id != "default",
+          do: Map.put(base_pipeline, :workspace_id, workspace_id),
+          else: base_pipeline
+
+      base_pipeline =
+        if priority != "normal",
+          do: Map.put(base_pipeline, :priority, priority),
+          else: base_pipeline
+
+      {:ok, base_pipeline}
     end
   end
 
@@ -379,10 +392,50 @@ defmodule WallyWest.Contract do
           :invalid
       end
 
-    do_parse_trigger(normalized_kind, attrs)
+    case do_parse_trigger(normalized_kind, attrs) do
+      {:ok, parsed} ->
+        case parse_optional_priority(attrs) do
+          {:ok, "normal"} -> {:ok, parsed}
+          {:ok, prio} -> {:ok, Map.put(parsed, :priority, prio)}
+          {:error, reason} -> {:error, reason}
+        end
+
+      other ->
+        other
+    end
   end
 
   def parse_trigger(_), do: {:error, :invalid_trigger}
+
+  defp parse_optional_workspace_id(attrs) when is_map(attrs) do
+    raw = Map.get(attrs, "workspace_id", Map.get(attrs, :workspace_id))
+
+    cond do
+      is_nil(raw) or raw == "" ->
+        {:ok, "default"}
+
+      is_binary(raw) ->
+        WallyWest.Workspaces.validate_workspace_id(raw)
+
+      true ->
+        {:error, :invalid_workspace_id}
+    end
+  end
+
+  defp parse_optional_priority(attrs) when is_map(attrs) do
+    raw = Map.get(attrs, "priority", Map.get(attrs, :priority))
+
+    cond do
+      is_nil(raw) or raw == "" ->
+        {:ok, "normal"}
+
+      is_binary(raw) and String.trim(raw) in ["critical-hotfix", "normal", "batch-nightly"] ->
+        {:ok, String.trim(raw)}
+
+      true ->
+        {:error, :invalid_priority}
+    end
+  end
 
   defp do_parse_trigger("manual", attrs) do
     with {:ok, revision} <-
@@ -646,6 +699,21 @@ defmodule WallyWest.Contract do
   def error_code(:invalid_audience), do: "INVALID_AUDIENCE"
   def error_code(:unsupported_alg), do: "UNSUPPORTED_ALG"
   def error_code(:oidc_keys_unavailable), do: "OIDC_KEYS_UNAVAILABLE"
+  def error_code(:invalid_workspace_id), do: "INVALID_WORKSPACE_ID"
+  def error_code(:invalid_priority), do: "INVALID_PRIORITY"
+  def error_code(:workspace_quota_exceeded), do: "WORKSPACE_QUOTA_EXCEEDED"
+  def error_code(:cannot_delete_default_workspace), do: "CANNOT_DELETE_DEFAULT_WORKSPACE"
+  def error_code(:workspace_already_exists), do: "WORKSPACE_ALREADY_EXISTS"
+  def error_code(:environment_frozen), do: "ENVIRONMENT_FROZEN"
+  def error_code(:environment_branch_forbidden), do: "ENVIRONMENT_BRANCH_FORBIDDEN"
+  def error_code(:environment_cooldown_active), do: "ENVIRONMENT_COOLDOWN_ACTIVE"
+  def error_code(:unpinned_oci_digest), do: "UNPINNED_OCI_DIGEST"
+  def error_code(:signature_required), do: "SIGNATURE_REQUIRED"
+  def error_code(:invalid_package_signature), do: "INVALID_PACKAGE_SIGNATURE"
+  def error_code(:invalid_storage_key), do: "INVALID_STORAGE_KEY"
+  def error_code(:storage_value_too_large), do: "STORAGE_VALUE_TOO_LARGE"
+  def error_code(:plugin_storage_quota_exceeded), do: "PLUGIN_STORAGE_QUOTA_EXCEEDED"
+  def error_code(:etag_mismatch), do: "ETAG_MISMATCH"
   def error_code({:unknown_pipeline_field, _}), do: "UNKNOWN_PIPELINE_FIELD"
   def error_code({:unknown_step_field, _, _}), do: "UNKNOWN_STEP_FIELD"
   def error_code(other), do: "INVALID_#{other |> to_string() |> String.upcase()}"

@@ -367,6 +367,9 @@ defmodule WallyWest.Auth.Providers.GenericOidc do
       "amr" => amr,
       "mfa_totp_enabled" => mfa_totp_enabled,
       "direct_roles" => roles,
+      "groups" =>
+        if(is_list(claims["groups"]), do: Enum.map(claims["groups"], &to_string/1), else: []),
+      "workspaces" => claims["workspaces"],
       "transport_pqc_suite" => "none"
     }
   end
@@ -384,8 +387,8 @@ defmodule WallyWest.Auth.Providers.GenericOidc do
   # v0.8.0 hotfix RBAC: scope só vira papel via allowlist explícita (nunca papel literal arbitrário).
   @scope_role_allowlist ~w(
     wally:api wally:viewer wally:operator wally:release wally:admin
-    wally:pipelines:read wally:pipelines:write
-    wally:runs:trigger wally:runs:approve wally:vault:manage
+    wally:pipelines:read wally:pipelines:write wally:runners:read
+    wally:runs:trigger wally:runs:approve wally:vault:manage wally:plugins:install
     iam:admin iam:authz:check iam:users:read iam:users:write
   )
 

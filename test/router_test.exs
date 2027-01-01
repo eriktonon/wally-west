@@ -240,7 +240,7 @@ defmodule WallyWest.RouterTest do
 
   test "D3 + CSP: /health expõe version 0.9.0, CSP estrito, /fonts/*.woff2 seguro e 404 nas rotas antigas /api/*" do
     expected_csp =
-      "default-src 'self'; script-src 'self' 'sha256-C4dYGfsUe6LtDcS3K0/0A7y6GTor9tFmqjrATlN/QHs='; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
+      "default-src 'self'; script-src 'self' 'sha256-uUdgBqmex6FS3C4gDnWBgUe2uaJnFSWSNqXwjLzkDDs='; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
 
     health = conn(:get, "/health") |> WallyWest.Router.call(@opts)
     assert health.status == 200

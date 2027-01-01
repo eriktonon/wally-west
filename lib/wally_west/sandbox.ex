@@ -1431,6 +1431,8 @@ defmodule WallyWest.Sandbox do
         (trigger && is_map(Map.get(trigger, :env)) && Map.get(trigger.env, "WALLY_EVENT"))
 
     %{
+      workspace_id:
+        WallyWest.Workspaces.normalize_workspace_id(pipeline && Map.get(pipeline, :workspace_id)),
       pipeline_id: job && job.pipeline_id,
       pipeline_name: pipeline && pipeline.name,
       branch: normalize_branch_ref(raw_branch),

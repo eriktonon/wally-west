@@ -85,13 +85,30 @@ defmodule WallyWest.Dispatcher do
                       {:error, reason}
 
                     {:ok, expanded} ->
-                      parsed = Map.put(parsed, :steps, expanded)
-                      trigger = WallyWest.Queue.insert_trigger(pipeline_id, parsed)
-                      live = WallyWest.Queue.get_pipeline(pipeline_id) || live
-                      unless trigger.rule, do: admit_trigger(live, trigger)
-                      pump()
+                      ws_id =
+                        WallyWest.Workspaces.normalize_workspace_id(Map.get(live, :workspace_id))
 
-                      {:ok, WallyWest.Queue.get_trigger(trigger.id) || trigger}
+                      prio =
+                        WallyWest.Workspaces.normalize_priority(
+                          Map.get(parsed, :priority) || Map.get(live, :priority)
+                        )
+
+                      with :ok <- check_trigger_quota(parsed, ws_id, prio),
+                           {:ok, env_checked} <-
+                             apply_protected_environments(parsed, ws_id, expanded) do
+                        parsed =
+                          parsed
+                          |> Map.put(:workspace_id, ws_id)
+                          |> Map.put(:priority, prio)
+                          |> Map.put(:steps, env_checked)
+
+                        trigger = WallyWest.Queue.insert_trigger(pipeline_id, parsed)
+                        live = WallyWest.Queue.get_pipeline(pipeline_id) || live
+                        unless trigger.rule, do: admit_trigger(live, trigger)
+                        pump()
+
+                        {:ok, WallyWest.Queue.get_trigger(trigger.id) || trigger}
+                      end
                   end
               end
           end
@@ -616,6 +633,32 @@ defmodule WallyWest.Dispatcher do
   end
 
   defp attach_via_plugin(parsed, _), do: parsed
+
+  defp check_trigger_quota(%{kind: "schedule"}, _ws_id, _prio), do: :ok
+
+  defp check_trigger_quota(_parsed, ws_id, prio) do
+    WallyWest.Workspaces.check_admission_quota(ws_id, prio)
+  end
+
+  defp apply_protected_environments(%{kind: "schedule"}, _ws_id, steps), do: {:ok, steps}
+
+  defp apply_protected_environments(parsed, ws_id, steps) when is_list(steps) do
+    now = WallyWest.Clock.utc_now()
+
+    Enum.reduce_while(steps, {:ok, []}, fn step, {:ok, acc} ->
+      case WallyWest.Environments.evaluate_step_gate(ws_id, step, parsed, now) do
+        {:ok, enriched_step} ->
+          {:cont, {:ok, [enriched_step | acc]}}
+
+        {:deny, reason, _msg} ->
+          {:halt, {:error, reason}}
+      end
+    end)
+    |> case do
+      {:ok, rev} -> {:ok, Enum.reverse(rev)}
+      {:error, _} = err -> err
+    end
+  end
 
   defp attach_fork_flag(parsed, attrs) when is_map(parsed) and is_map(attrs) do
     if Map.get(attrs, "fork_mr") == true or Map.get(attrs, :fork_mr) == true do

@@ -625,6 +625,7 @@ defmodule WallyWest.Runners do
         tags: clean_tags,
         state: "active",
         ephemeral: Map.get(attrs, "ephemeral", Map.get(attrs, :ephemeral, false)) == true,
+        workspace_id: normalize_runner_workspace(attrs),
         slots: clean_slots,
         reported_busy_slots: 0,
         hostname: nil,
@@ -703,6 +704,7 @@ defmodule WallyWest.Runners do
         tags: clean_tags,
         state: "active",
         ephemeral: ephemeral?,
+        workspace_id: normalize_runner_workspace(attrs),
         slots: clean_slots,
         reported_busy_slots: 0,
         hostname: clean_hostname,
@@ -1053,6 +1055,7 @@ defmodule WallyWest.Runners do
     %{
       "id" => rec.id,
       "name" => rec.name,
+      "workspace_id" => Map.get(rec, :workspace_id) || "shared",
       "kind" => "remote",
       "status" => status,
       "state" => rec.state,
@@ -1442,6 +1445,27 @@ defmodule WallyWest.Runners do
   defp dets_enabled? do
     path = store_path()
     is_binary(path) and path != ""
+  end
+
+  defp normalize_runner_workspace(attrs) when is_map(attrs) do
+    case Map.get(attrs, "workspace_id", Map.get(attrs, :workspace_id)) do
+      val when is_binary(val) ->
+        trimmed = String.trim(val)
+
+        cond do
+          trimmed in ["", "shared", "*"] ->
+            "shared"
+
+          match?({:ok, _}, WallyWest.Workspaces.validate_workspace_id(trimmed)) ->
+            trimmed
+
+          true ->
+            "shared"
+        end
+
+      _ ->
+        "shared"
+    end
   end
 
   defp open_dets do

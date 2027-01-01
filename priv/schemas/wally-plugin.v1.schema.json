@@ -21,7 +21,7 @@
       "type": "array",
       "maxItems": 8,
       "uniqueItems": true,
-      "items": { "enum": ["pipelines:read", "runs:read", "runs:logs:read", "runs:artifacts:read", "runs:trigger", "runners:read", "events:read"] }
+      "items": { "enum": ["pipelines:read", "runs:read", "runs:logs:read", "runs:artifacts:read", "runs:trigger", "runners:read", "events:read", "plugin:storage"] }
     },
     "frontend": {
       "type": "object",
