@@ -2510,6 +2510,13 @@ function localRuns() {
           source: step.source || null,
           paths: step.paths || [],
           commands: step.commands || [],
+          runs_on: step.runs_on || [],
+          matrix_group: step.matrix_group || null,
+          matrix_index: Number.isInteger(step.matrix_index) ? step.matrix_index : null,
+          matrix_total: Number.isInteger(step.matrix_total) ? step.matrix_total : null,
+          matrix_values: step.matrix_values && typeof step.matrix_values === "object" ? step.matrix_values : null,
+          dynamic_depth: Number.isInteger(step.dynamic_depth) ? step.dynamic_depth : null,
+          parent_step_key: step.parent_step_key || null,
           kind: isGateApproval(step.approval) ? "gate" : step.image ? "imagem" : step.source ? "fonte" : "comando",
           status: job ? job.status : null,
           job_id: job ? job.id : null
@@ -3668,6 +3675,82 @@ function runStepContext(run) {
   return { byKey, done, failed, skippedKeys };
 }
 
+function resolveStepMatrixMeta(step) {
+  if (!step || typeof step !== "object") return null;
+  const extra = step.extra && typeof step.extra === "object" && !Array.isArray(step.extra) ? step.extra : null;
+  const group = String(step.matrix_group || (extra && extra.matrix_group) || "").trim();
+  if (!group) return null;
+  const rawIdx = step.matrix_index != null ? step.matrix_index : (extra ? extra.matrix_index : null);
+  const rawTot = step.matrix_total != null ? step.matrix_total : (extra ? extra.matrix_total : null);
+  const index = Number.isInteger(rawIdx) && rawIdx >= 0 ? rawIdx : 0;
+  const total = Number.isInteger(rawTot) && rawTot > 0 ? rawTot : index + 1;
+  const rawValues = step.matrix_values || (extra && extra.matrix_values);
+  const values = rawValues && typeof rawValues === "object" && !Array.isArray(rawValues) ? rawValues : null;
+  const valuesLabel = values
+    ? Object.keys(values).sort().map((k) => `${k}=${values[k]}`).join(", ")
+    : "";
+  return {
+    group,
+    index,
+    displayIndex: index + 1,
+    total,
+    valuesLabel,
+    badgeText: `Matrix (${index + 1}/${total})`
+  };
+}
+
+function matrixBadgeHtml(step) {
+  const meta = resolveStepMatrixMeta(step);
+  if (!meta) return "";
+  const tooltip = meta.valuesLabel ? `${meta.group} · ${meta.valuesLabel}` : meta.group;
+  return `<span class="micro-tag micro-elixir" data-matrix-group="${esc(meta.group)}" title="${esc(tooltip)}">${esc(meta.badgeText)}</span>`;
+}
+
+function resolveStepStrategySummary(step) {
+  if (!step || typeof step !== "object") return "";
+  const extra = step.extra && typeof step.extra === "object" && !Array.isArray(step.extra) ? step.extra : null;
+  const strat = (extra && extra.strategy) || step.strategy;
+  if (!strat || typeof strat !== "object" || Array.isArray(strat)) return "";
+  const mat = strat.matrix;
+  if (!mat || typeof mat !== "object" || Array.isArray(mat)) return "";
+  const axes = Object.keys(mat).filter((k) => k !== "include" && k !== "exclude" && !UNSAFE_OBJECT_KEYS.has(k));
+  if (axes.length > 0) return axes.join(" × ");
+  if (Array.isArray(mat.include) || Array.isArray(strat.include)) return "include";
+  return "";
+}
+
+function renderRunColumnItemsHtml(run, column, colIndex, ctx) {
+  const chunks = [];
+  let i = 0;
+  while (i < column.length) {
+    const step = column[i];
+    const meta = resolveStepMatrixMeta(step);
+    if (!meta) {
+      chunks.push(stepCard(run, step, colIndex, i, ctx));
+      i += 1;
+      continue;
+    }
+    const groupCards = [];
+    const groupName = meta.group;
+    let groupTotal = meta.total;
+    while (i < column.length) {
+      const nextStep = column[i];
+      const nextMeta = resolveStepMatrixMeta(nextStep);
+      if (!nextMeta || nextMeta.group !== groupName) break;
+      if (nextMeta.total > groupTotal) groupTotal = nextMeta.total;
+      groupCards.push(stepCard(run, nextStep, colIndex, i, ctx));
+      i += 1;
+    }
+    chunks.push(
+      `<div class="matrix-group-cluster" data-matrix-group="${esc(groupName)}" role="group" aria-label="Matrix ${esc(groupName)}">` +
+        `<div class="matrix-group-head"><span class="micro-tag micro-elixir">Matrix · ${esc(groupName)} (${groupCards.length}/${groupTotal})</span></div>` +
+        groupCards.join("") +
+      `</div>`
+    );
+  }
+  return chunks.join("");
+}
+
 function stepCard(run, step, colIndex, rowIndex, ctx) {
   const job = ctx.byKey.get(step.key) || jobForStep(run, step);
   const isSkipped = !job && ctx.skippedKeys.has(step.key);
@@ -3686,6 +3769,11 @@ function stepCard(run, step, colIndex, rowIndex, ctx) {
   const name = step.name || step.key;
 
   const badges = [];
+  const matBadge = matrixBadgeHtml(step);
+  if (matBadge) badges.push(matBadge);
+  if (Number(step.dynamic_depth) > 0) {
+    badges.push(`<span class="micro-tag micro-teal" title="${esc(step.parent_step_key ? `parent: ${step.parent_step_key}` : "dynamic DAG")}">Dynamic L${esc(step.dynamic_depth)}</span>`);
+  }
   if (runIf === "failure") badges.push(`<span class="micro-tag micro-warn">if: failure</span>`);
   else if (runIf === "always") badges.push(`<span class="micro-tag">if: always</span>`);
   if (step.continue_on_error) badges.push(`<span class="micro-tag micro-soft">${wwText("segue em erro", "continue on error")}</span>`);
@@ -3758,8 +3846,9 @@ function runWaterfallHtml(run, ctx) {
       ? `<rect x="${barX.toFixed(1)}" y="1" width="${barW.toFixed(1)}" height="10" rx="3" class="wf-bar is-${tone}" />`
       : "";
 
+    const wfMatrixBadge = matrixBadgeHtml(step);
     return `<button type="button" class="wf-row${active ? " is-active" : ""}" data-action="open-job" data-id="${job ? esc(job.id) : ""}" data-step="${esc(step.key)}" data-pipeline="${esc(run.pipeline_id || "")}" aria-pressed="${active ? "true" : "false"}">
-      <span class="wf-step-id"><span class="state-badge pill-${tone}">${statusGlyph(tone)}</span><span class="wf-step-name">${esc(step.name || step.key)}</span></span>
+      <span class="wf-step-id"><span class="state-badge pill-${tone}">${statusGlyph(tone)}</span><span class="wf-step-name">${esc(step.name || step.key)}</span>${wfMatrixBadge}</span>
       <svg class="wf-svg" viewBox="0 0 1000 12" preserveAspectRatio="none" aria-hidden="true" focusable="false">
         <rect x="0" y="1" width="1000" height="10" rx="3" class="wf-track-bg" />
         ${waitRect}
@@ -3786,7 +3875,7 @@ function runBoard() {
   }
   const ctx = runStepContext(run);
   const columns = levelColumns(run.steps || []).map((column, colIndex) => {
-    const cards = column.map((step, rowIndex) => stepCard(run, step, colIndex, rowIndex, ctx)).join("");
+    const cards = renderRunColumnItemsHtml(run, column, colIndex, ctx);
     return `<div class="run-col"><span class="col-stage">${wwText("Estágio", "Stage")} ${colIndex + 1}</span>${cards}</div>`;
   }).join("");
   const gateBar = buildGateGovernanceBarHtml(run, ctx);
@@ -4425,6 +4514,10 @@ function boardNodes() {
     const logOpen = Boolean(step.key && state.inspectKey === step.key);
     const stageInfo = stageByKey.get(step.key) || { stage: 1, parallel: false };
     const badges = [];
+    const studioMatrixBadge = matrixBadgeHtml(step);
+    const studioStrategyAxes = resolveStepStrategySummary(step);
+    if (studioMatrixBadge) badges.push(studioMatrixBadge);
+    else if (studioStrategyAxes) badges.push(`<span class="micro-tag micro-elixir">Matrix (${esc(studioStrategyAxes)})</span>`);
     if (isGateApproval(step.approval)) badges.push(`<span class="micro-tag micro-warn">gate</span>`);
     if (step.if === "failure") badges.push(`<span class="micro-tag micro-warn">if: failure</span>`);
     else if (step.if === "always") badges.push(`<span class="micro-tag">if: always</span>`);
@@ -4652,6 +4745,10 @@ function stepAdvancedPillsHtml(step) {
   }
   if (Boolean(step.continue_on_error)) {
     pills.push(`<span class="studio-pill-chip is-warn">continue_on_error</span>`);
+  }
+  const stratAxes = resolveStepStrategySummary(step);
+  if (stratAxes) {
+    pills.push(`<span class="studio-pill-chip is-elixir">Matrix</span>`);
   }
   const rawTimeout = step.timeout_seconds;
   const numTimeout = rawTimeout === "" || rawTimeout == null ? 60 : Number(rawTimeout);

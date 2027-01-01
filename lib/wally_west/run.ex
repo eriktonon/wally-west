@@ -138,7 +138,14 @@ defmodule WallyWest.Run do
             approval_note: job && Map.get(job, :approval_note),
             log_bytes: if(job, do: byte_size(Map.get(job, :log) || ""), else: 0),
             artifacts_count: if(job, do: WallyWest.Artifacts.count_for_job(job), else: 0),
-            tests: job && Map.get(job, :tests)
+            tests: job && Map.get(job, :tests),
+            environment: Map.get(step, :environment),
+            matrix_group: Map.get(step, :matrix_group),
+            matrix_index: Map.get(step, :matrix_index),
+            matrix_total: Map.get(step, :matrix_total),
+            matrix_values: Map.get(step, :matrix_values),
+            dynamic_depth: Map.get(step, :dynamic_depth, 0),
+            parent_step_key: Map.get(step, :parent_step_key)
           }
 
           case public_cache(Map.get(step, :cache)) do

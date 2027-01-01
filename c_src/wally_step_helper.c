@@ -39,6 +39,15 @@ static int should_scrub_env_name(const char *name, size_t len) {
         if (len > 12 && strncmp(name, "WALLY_INPUT_", 12) == 0) {
             return 0;
         }
+        if (len > 13 && strncmp(name, "WALLY_MATRIX_", 13) == 0) {
+            return 0;
+        }
+        if (len == 26 && strncmp(name, "WALLY_ID_TOKEN_REQUEST_URL", 26) == 0) {
+            return 0;
+        }
+        if (len == 28 && strncmp(name, "WALLY_ID_TOKEN_REQUEST_TOKEN", 28) == 0) {
+            return 0;
+        }
         return 1;
     }
 

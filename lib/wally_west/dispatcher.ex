@@ -15,6 +15,9 @@ defmodule WallyWest.Dispatcher do
   def fire_downstream(pipeline_id, parent) when is_map(parent),
     do: GenServer.call(__MODULE__, {:fire_downstream, pipeline_id, parent})
 
+  def append_dynamic_steps(job_id, raw_json_or_map),
+    do: GenServer.call(__MODULE__, {:append_dynamic_steps, job_id, raw_json_or_map})
+
   def step_finished(pipeline_id, trigger_id),
     do: GenServer.cast(__MODULE__, {:step_finished, pipeline_id, trigger_id})
 
@@ -67,6 +70,7 @@ defmodule WallyWest.Dispatcher do
                     |> attach_snapshot_steps(attrs)
                     |> attach_triggered_by(attrs)
                     |> attach_via_plugin(attrs)
+                    |> attach_fork_flag(attrs)
 
                   live = WallyWest.Queue.get_pipeline(pipeline_id) || live
 
@@ -100,6 +104,24 @@ defmodule WallyWest.Dispatcher do
     {:reply, start_downstream(pipeline_id, parent), state}
   end
 
+  def handle_call({:append_dynamic_steps, job_id, raw_json_or_map}, _from, state) do
+    reply =
+      with job when is_map(job) <- WallyWest.Queue.get_job(job_id),
+           trigger when is_map(trigger) <- find_trigger(job.trigger_id),
+           pipeline <- WallyWest.Queue.get_pipeline(job.pipeline_id),
+           {:ok, child_steps} <-
+             WallyWest.Matrix.parse_dynamic_child_steps(raw_json_or_map, job, trigger, pipeline),
+           {:ok, _updated_trigger} <-
+             WallyWest.Queue.append_trigger_steps(trigger.id, child_steps) do
+        {:ok, child_steps}
+      else
+        nil -> {:error, :not_found}
+        {:error, reason} -> {:error, reason}
+      end
+
+    {:reply, reply, state}
+  end
+
   def handle_call({:fire_due, now}, _from, state) do
     fire_rules(now)
     expire_due_gates(WallyWest.Clock.utc_now())
@@ -129,6 +151,8 @@ defmodule WallyWest.Dispatcher do
   def handle_cast({:step_finished, pipeline_id, trigger_id}, state) do
     case {WallyWest.Queue.get_pipeline(pipeline_id), find_trigger(trigger_id)} do
       {pipeline, trigger} when is_map(pipeline) and is_map(trigger) ->
+        enforce_matrix_fail_fast(pipeline, trigger)
+
         unless Map.get(trigger, :concurrency_gate) in ["held", "superseded"] do
           enqueue_ready(pipeline, trigger)
         end
@@ -473,9 +497,86 @@ defmodule WallyWest.Dispatcher do
       |> Enum.reject(&Map.get(&1, :superseded, false))
       |> MapSet.new(& &1.step_key)
 
-    Enum.each(steps, fn step ->
-      if step.key not in existing and step_ready?(step, done, failed) do
+    failed_matrix_groups = failed_fail_fast_matrix_groups(steps, jobs, continued)
+    active_by_group = active_matrix_group_counts(steps, jobs)
+
+    Enum.reduce(steps, active_by_group, fn step, acc_groups ->
+      grp = Map.get(step, :matrix_group)
+      cap = Map.get(step, :matrix_max_parallel)
+      in_flight = if is_binary(grp), do: Map.get(acc_groups, grp, 0), else: 0
+
+      blocked_by_fail_fast? = is_binary(grp) and MapSet.member?(failed_matrix_groups, grp)
+      blocked_by_cap? = is_binary(grp) and is_integer(cap) and cap >= 1 and in_flight >= cap
+
+      if step.key not in existing and not blocked_by_fail_fast? and not blocked_by_cap? and
+           step_ready?(step, done, failed) do
         WallyWest.Queue.enqueue_dispatched(pipeline.id, trigger.id, step)
+        if is_binary(grp), do: Map.put(acc_groups, grp, in_flight + 1), else: acc_groups
+      else
+        acc_groups
+      end
+    end)
+
+    :ok
+  end
+
+  defp enforce_matrix_fail_fast(pipeline, trigger) do
+    steps = graph_steps(trigger, pipeline)
+
+    jobs =
+      trigger.id
+      |> WallyWest.Queue.list_jobs_for_trigger()
+      |> Enum.reject(&Map.get(&1, :superseded, false))
+
+    continued =
+      MapSet.new(
+        for job <- jobs, job.status == "failed" and continued?(steps, job), do: job.step_key
+      )
+
+    failed_groups = failed_fail_fast_matrix_groups(steps, jobs, continued)
+
+    if MapSet.size(failed_groups) > 0 do
+      steps_by_key = Map.new(steps, &{&1.key, &1})
+
+      Enum.each(jobs, fn job ->
+        step = Map.get(steps_by_key, job.step_key)
+        grp = step && Map.get(step, :matrix_group)
+
+        if is_binary(grp) and MapSet.member?(failed_groups, grp) and
+             job.status in @active_job_statuses do
+          _ = WallyWest.Queue.cancel(job.id, "MATRIX_FAIL_FAST")
+        end
+      end)
+    end
+  end
+
+  defp failed_fail_fast_matrix_groups(steps, jobs, continued) do
+    steps_by_key = Map.new(steps, &{&1.key, &1})
+
+    Enum.reduce(jobs, MapSet.new(), fn job, acc ->
+      step = Map.get(steps_by_key, job.step_key)
+      grp = step && Map.get(step, :matrix_group)
+
+      if is_binary(grp) and job.status == "failed" and not MapSet.member?(continued, job.step_key) and
+           Map.get(step, :matrix_fail_fast, true) == true do
+        MapSet.put(acc, grp)
+      else
+        acc
+      end
+    end)
+  end
+
+  defp active_matrix_group_counts(steps, jobs) do
+    steps_by_key = Map.new(steps, &{&1.key, &1})
+
+    Enum.reduce(jobs, %{}, fn job, acc ->
+      step = Map.get(steps_by_key, job.step_key)
+      grp = step && Map.get(step, :matrix_group)
+
+      if is_binary(grp) and job.status in @active_job_statuses do
+        Map.update(acc, grp, 1, &(&1 + 1))
+      else
+        acc
       end
     end)
   end
@@ -515,6 +616,16 @@ defmodule WallyWest.Dispatcher do
   end
 
   defp attach_via_plugin(parsed, _), do: parsed
+
+  defp attach_fork_flag(parsed, attrs) when is_map(parsed) and is_map(attrs) do
+    if Map.get(attrs, "fork_mr") == true or Map.get(attrs, :fork_mr) == true do
+      Map.put(parsed, :fork_mr, true)
+    else
+      parsed
+    end
+  end
+
+  defp attach_fork_flag(parsed, _), do: parsed
 
   defp maybe_cleanup_finished_run(pipeline_id, trigger_id)
        when is_binary(trigger_id) and trigger_id != "" do

@@ -373,6 +373,15 @@ defmodule WallyWest.Queue do
     end
   end
 
+  def append_trigger_steps(trigger_id, child_steps)
+      when is_binary(trigger_id) and is_list(child_steps) do
+    if WallyWest.Storage.postgres?() do
+      pg_append_trigger_steps(trigger_id, child_steps)
+    else
+      GenServer.call(__MODULE__, {:append_trigger_steps, trigger_id, child_steps})
+    end
+  end
+
   def approve(id, audit \\ %{}) do
     if WallyWest.Storage.postgres?() do
       pg_approve(id, audit)
@@ -912,6 +921,10 @@ defmodule WallyWest.Queue do
       maybe_notify_job(state.table, "job.waiting_approval", job)
     end
 
+    if job.status == "queued" do
+      WallyWest.RunnerStream.notify_job_queued(job.runs_on || [])
+    end
+
     WallyWest.CommitStatus.enqueue(job.trigger_id)
     {:reply, job, state}
   end
@@ -931,6 +944,10 @@ defmodule WallyWest.Queue do
 
       if job.status == "waiting_approval" do
         maybe_notify_job(state.table, "job.waiting_approval", job)
+      end
+
+      if job.status == "queued" do
+        WallyWest.RunnerStream.notify_job_queued(job.runs_on || [])
       end
 
       WallyWest.CommitStatus.enqueue(job.trigger_id)
@@ -1421,6 +1438,12 @@ defmodule WallyWest.Queue do
 
         {_pruned, state} = do_prune_retention(state, DateTime.utc_now(), exclude)
         WallyWest.Proc.notify_cancel(updated, status)
+
+        if status == "running" and is_binary(Map.get(job, :runner_id)) and
+             is_binary(Map.get(job, :lease_id)) do
+          WallyWest.RunnerStream.notify_lease_cancelled(job.runner_id, job.lease_id)
+        end
+
         WallyWest.Events.broadcast("job_updated", WallyWest.Events.job_summary(updated))
         broadcast_run_updated_for_job(state.table, updated)
         WallyWest.CommitStatus.enqueue(updated.trigger_id)
@@ -1446,6 +1469,39 @@ defmodule WallyWest.Queue do
             |> Map.put(:schema_version, @schema_version)
 
           key = {:trigger, id}
+          :ets.insert(state.table, {key, updated})
+          WallyWest.Store.put(key, updated)
+          WallyWest.Store.sync()
+          {:reply, {:ok, updated}, state}
+        end
+    end
+  end
+
+  def handle_call({:append_trigger_steps, trigger_id, child_steps}, _from, state) do
+    case lookup(state.table, {:trigger, trigger_id}) do
+      nil ->
+        {:reply, {:error, :not_found}, state}
+
+      trigger ->
+        pipeline = lookup(state.table, {:pipeline, trigger.pipeline_id})
+
+        base_steps =
+          case Map.get(trigger, :steps) do
+            s when is_list(s) and s != [] -> s
+            _ -> (is_map(pipeline) && Map.get(pipeline, :steps)) || []
+          end
+
+        existing_keys = MapSet.new(base_steps, & &1.key)
+
+        if Enum.any?(child_steps, &MapSet.member?(existing_keys, &1.key)) do
+          {:reply, {:error, :duplicate_step_key}, state}
+        else
+          updated =
+            trigger
+            |> Map.put(:steps, base_steps ++ child_steps)
+            |> Map.put(:schema_version, @schema_version)
+
+          key = {:trigger, trigger_id}
           :ets.insert(state.table, {key, updated})
           WallyWest.Store.put(key, updated)
           WallyWest.Store.sync()
@@ -1919,6 +1975,7 @@ defmodule WallyWest.Queue do
       revision: revision,
       branch: Map.get(attrs, :branch) || revision,
       env: trigger_env,
+      fork_mr: Map.get(attrs, :fork_mr) == true or Map.get(attrs, "fork_mr") == true,
       event: Map.get(attrs, :event),
       project_id: Map.get(attrs, :project_id),
       triggered_by:
@@ -3827,6 +3884,7 @@ defmodule WallyWest.Queue do
         revision: revision,
         branch: Map.get(attrs, :branch) || revision,
         env: trigger_env,
+        fork_mr: Map.get(attrs, :fork_mr) == true or Map.get(attrs, "fork_mr") == true,
         event: Map.get(attrs, :event),
         project_id: Map.get(attrs, :project_id),
         triggered_by:
@@ -3993,6 +4051,59 @@ defmodule WallyWest.Queue do
     res
   end
 
+  defp pg_append_trigger_steps(trigger_id, child_steps) do
+    {:ok, res} =
+      WallyWest.Storage.Postgres.transaction(fn tx ->
+        case Postgrex.query!(
+               tx,
+               "SELECT payload FROM wally_triggers WHERE id = $1 FOR UPDATE LIMIT 1",
+               [trigger_id]
+             ).rows do
+          [] ->
+            {:error, :not_found}
+
+          [[bin]] ->
+            trigger = WallyWest.Storage.Postgres.decode_term(bin)
+
+            base_steps =
+              case Map.get(trigger, :steps) do
+                s when is_list(s) and s != [] ->
+                  s
+
+                _ ->
+                  case Postgrex.query!(
+                         tx,
+                         "SELECT payload FROM wally_pipelines WHERE id = $1 LIMIT 1",
+                         [trigger.pipeline_id]
+                       ).rows do
+                    [[pbin]] ->
+                      p = WallyWest.Storage.Postgres.decode_term(pbin)
+                      Map.get(p, :steps) || []
+
+                    _ ->
+                      []
+                  end
+              end
+
+            existing_keys = MapSet.new(base_steps, & &1.key)
+
+            if Enum.any?(child_steps, &MapSet.member?(existing_keys, &1.key)) do
+              {:error, :duplicate_step_key}
+            else
+              updated =
+                trigger
+                |> Map.put(:steps, base_steps ++ child_steps)
+                |> Map.put(:schema_version, @schema_version)
+                |> WallyWest.Storage.Postgres.put_trigger_conn(tx)
+
+              {:ok, updated}
+            end
+        end
+      end)
+
+    res
+  end
+
   defp pg_enqueue(pipeline, trigger, step, opts) do
     runs_on = effective_runs_on(pipeline, step)
 
@@ -4006,6 +4117,10 @@ defmodule WallyWest.Queue do
 
     if job.status == "waiting_approval" do
       maybe_notify_job_pg("job.waiting_approval", job)
+    end
+
+    if job.status == "queued" do
+      WallyWest.RunnerStream.notify_job_queued(job.runs_on || [])
     end
 
     WallyWest.CommitStatus.enqueue(job.trigger_id)
@@ -4072,6 +4187,10 @@ defmodule WallyWest.Queue do
 
         if job.status == "waiting_approval" do
           maybe_notify_job_pg("job.waiting_approval", job)
+        end
+
+        if job.status == "queued" do
+          WallyWest.RunnerStream.notify_job_queued(job.runs_on || [])
         end
 
         WallyWest.CommitStatus.enqueue(job.trigger_id)
@@ -4454,6 +4573,12 @@ defmodule WallyWest.Queue do
         _ = pg_prune_retention(DateTime.utc_now(), exclude)
 
         WallyWest.Proc.notify_cancel(updated, status)
+
+        if status == "running" and is_binary(Map.get(job, :runner_id)) and
+             is_binary(Map.get(job, :lease_id)) do
+          WallyWest.RunnerStream.notify_lease_cancelled(job.runner_id, job.lease_id)
+        end
+
         WallyWest.Events.broadcast("job_updated", WallyWest.Events.job_summary(updated))
         broadcast_run_updated_for_job_pg(updated)
         WallyWest.CommitStatus.enqueue(updated.trigger_id)

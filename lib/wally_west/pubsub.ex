@@ -83,6 +83,26 @@ defmodule WallyWest.PubSub do
   end
 
   @doc """
+  Propaga sinais em tempo real do plano de dados de runners (`runner_job_available`,
+  `runner_lease_cancel`) para pods irmãos via `NOTIFY wally_events`.
+  """
+  @spec broadcast_runner_signal(atom() | String.t(), map()) :: :ok
+  def broadcast_runner_signal(signal, payload) when is_map(payload) do
+    if pg_pubsub_ready?() do
+      envelope = %{
+        "origin" => node_id(),
+        "kind" => "runner_signal",
+        "signal" => to_string(signal),
+        "payload" => to_json_safe(payload)
+      }
+
+      send_pg_notify_json(envelope)
+    end
+
+    :ok
+  end
+
+  @doc """
   Inscreve o processo chamador para notificações locais de invalidação (`{:wally_invalidation, domain, key}`).
   """
   @spec subscribe_invalidations() :: :ok | :disabled
@@ -368,6 +388,20 @@ defmodule WallyWest.PubSub do
     ArgumentError -> :ok
   end
 
+  defp route_remote_message(%{
+         "kind" => "runner_signal",
+         "signal" => signal,
+         "payload" => payload
+       })
+       when is_binary(signal) and is_map(payload) do
+    if Code.ensure_loaded?(WallyWest.RunnerStream) and
+         function_exported?(WallyWest.RunnerStream, :handle_remote_signal, 2) do
+      WallyWest.RunnerStream.handle_remote_signal(signal, payload)
+    end
+
+    :ok
+  end
+
   defp route_remote_message(%{"kind" => "invalidation", "domain" => domain} = msg)
        when is_binary(domain) do
     key = Map.get(msg, "key", "all")
@@ -467,6 +501,17 @@ defmodule WallyWest.PubSub do
       "pipelines" ->
         invoke_first_exported([
           {WallyWest.Queue, :reload_cache_from_storage, []}
+        ])
+
+      "workload_oidc" ->
+        invoke_first_exported([
+          {WallyWest.WorkloadOidc, :reload_from_storage, []},
+          {WallyWest.WorkloadOidc, :load_or_init!, []}
+        ])
+
+      "marketplace" ->
+        invoke_first_exported([
+          {WallyWest.Marketplace, :reload_from_storage, []}
         ])
 
       _ ->

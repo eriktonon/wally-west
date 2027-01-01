@@ -46,8 +46,77 @@ defmodule WallyWest.Schema do
           "uniqueItems" => true,
           "items" => %{
             "type" => "string",
-            "maxLength" => 32,
-            "pattern" => "^[a-z0-9][a-z0-9._:-]{0,31}$"
+            "maxLength" => 48,
+            "pattern" =>
+              "^(?:[a-z0-9][a-z0-9._:-]{0,31}|[a-z0-9._:-]*\\$\\{matrix\\.[A-Za-z_][A-Za-z0-9_]{0,47}\\}[a-z0-9._:-]*)$"
+          }
+        },
+        "MatrixCellMap" => %{
+          "type" => "object",
+          "minProperties" => 1,
+          "propertyNames" => %{
+            "type" => "string",
+            "pattern" => "^[A-Za-z_][A-Za-z0-9_]{0,47}$"
+          },
+          "additionalProperties" => %{
+            "oneOf" => [
+              %{"type" => ["string", "number", "boolean"]},
+              %{
+                "type" => "array",
+                "minItems" => 1,
+                "maxItems" => 16,
+                "items" => %{"type" => "string"}
+              }
+            ]
+          }
+        },
+        "StepStrategy" => %{
+          "type" => ["object", "null"],
+          "required" => ["matrix"],
+          "additionalProperties" => false,
+          "properties" => %{
+            "matrix" => %{
+              "type" => "object",
+              "properties" => %{
+                "include" => %{
+                  "type" => "array",
+                  "items" => %{"$ref" => "#/$defs/MatrixCellMap"}
+                },
+                "exclude" => %{
+                  "type" => "array",
+                  "items" => %{"$ref" => "#/$defs/MatrixCellMap"}
+                }
+              },
+              "additionalProperties" => %{
+                "type" => "array",
+                "minItems" => 1,
+                "items" => %{
+                  "oneOf" => [
+                    %{"type" => ["string", "number", "boolean"]},
+                    %{
+                      "type" => "array",
+                      "minItems" => 1,
+                      "maxItems" => 16,
+                      "items" => %{"type" => "string"}
+                    }
+                  ]
+                }
+              }
+            },
+            "include" => %{
+              "type" => "array",
+              "items" => %{"$ref" => "#/$defs/MatrixCellMap"}
+            },
+            "exclude" => %{
+              "type" => "array",
+              "items" => %{"$ref" => "#/$defs/MatrixCellMap"}
+            },
+            "fail_fast" => %{"type" => "boolean", "default" => true},
+            "max_parallel" => %{
+              "type" => ["integer", "null"],
+              "minimum" => 1,
+              "maximum" => 1024
+            }
           }
         },
         "PipelineBody" => %{
@@ -331,6 +400,51 @@ defmodule WallyWest.Schema do
               "additionalProperties" => %{
                 "type" => ["string", "number", "boolean"]
               }
+            },
+            "strategy" => %{"$ref" => "#/$defs/StepStrategy"},
+            "allow_dynamic_steps" => %{
+              "type" => "boolean",
+              "default" => false,
+              "description" =>
+                "Habilita emissão controlada de child DAGs (.wally.child.json) por este step (máx. 2 níveis; bloqueado em PRs de fork)."
+            },
+            "id_token" => %{
+              "type" => ["string", "null"],
+              "enum" => ["none", "write", nil],
+              "default" => "none",
+              "description" => "Permissão Workload Identity OIDC (none | write)."
+            },
+            "permissions" => %{
+              "type" => ["object", "null"],
+              "additionalProperties" => false,
+              "properties" => %{
+                "id_token" => %{
+                  "type" => "string",
+                  "enum" => ["none", "write"]
+                }
+              }
+            },
+            "environment" => %{
+              "type" => ["string", "null"],
+              "pattern" => "^[a-z0-9][a-z0-9._-]{0,63}$",
+              "description" => "Slug opcional do ambiente de deploy (ex.: staging, production)."
+            },
+            "secrets" => %{
+              "oneOf" => [
+                %{"type" => "null"},
+                %{"type" => "string", "enum" => ["inherit"]},
+                %{
+                  "type" => "array",
+                  "maxItems" => 64,
+                  "uniqueItems" => true,
+                  "items" => %{
+                    "type" => "string",
+                    "pattern" => "^[A-Z][A-Z0-9_]{0,63}$"
+                  }
+                }
+              ],
+              "description" =>
+                "Política Zero-Trust de repasse de segredos para reusable workflows cross-repo (padrão: nenhum segredo)."
             }
           }
         },

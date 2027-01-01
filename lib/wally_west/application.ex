@@ -24,6 +24,10 @@ defmodule WallyWest.Application do
 
     case Supervisor.start_link(children, strategy: :one_for_one, name: WallyWest.Supervisor) do
       {:ok, pid} ->
+        if role in ["all", "controller"] do
+          _ = WallyWest.WorkloadOidc.load_or_init!()
+        end
+
         if role in ["all", "runner"] do
           _ = WallyWest.StepServices.sweep()
           _ = WallyWest.EgressProxy.sweep()
@@ -63,6 +67,7 @@ defmodule WallyWest.Application do
         WallyWest.PluginHost,
         WallyWest.PluginEvents,
         WallyWest.Runners,
+        WallyWest.RunnerStream,
         WallyWest.Queue,
         WallyWest.CommitStatus,
         WallyWest.Dispatcher,
@@ -86,6 +91,7 @@ defmodule WallyWest.Application do
         WallyWest.PluginHost,
         WallyWest.PluginEvents,
         WallyWest.Runners,
+        WallyWest.RunnerStream,
         WallyWest.Queue,
         WallyWest.CommitStatus,
         WallyWest.Proc,

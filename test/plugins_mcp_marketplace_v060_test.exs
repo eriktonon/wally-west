@@ -14,7 +14,8 @@ defmodule WallyWest.PluginsMcpMarketplaceV060Test do
     "oci-hardened-build@1",
     "eks-rollout@1",
     "aks-rollout@1",
-    "node-ci-guard@1"
+    "node-ci-guard@1",
+    "cosign-attest@1"
   ]
 
   @marketplace_slugs [
