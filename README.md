@@ -1,6 +1,6 @@
 **Language:** English | [Português (Brasil)](README.pt-BR.md)
 
-# Wally West: Self-Hosted Elixir/OTP CI/CD & DAG Pipeline Runner (`v0.9.0`)
+# Wally West: Self-Hosted Elixir/OTP CI/CD & DAG Pipeline Runner (`v1.2.0`)
 
 [![CI](https://github.com/eriktonon/wally-west/actions/workflows/ci.yml/badge.svg)](https://github.com/eriktonon/wally-west/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/eriktonon/wally-west)](https://github.com/eriktonon/wally-west/releases/latest)
@@ -9,11 +9,11 @@
 
 Wally West is a lightweight self-hosted CI/CD and DAG workflow runner built on Elixir 1.18 and Erlang/OTP 27 (`Bandit` + `Plug`), licensed under Apache-2.0. By default (`WALLY_STORAGE_DRIVER=dets`), no PostgreSQL or Redis server is required: pipeline state runs in memory (`ETS`) backed by `0600` `DETS` files on disk, with optional `.log.gz` offloading for long histories. When multi-controller failover is required, `WALLY_STORAGE_DRIVER=postgres` switches the same release to active-active stateless Cluster HA over PostgreSQL 16, PgBouncer, 5-minute SigV4 Pre-Signed S3 transfers, and KEDA `scale-to-zero` runners.
 
-Local steps start in under `70 ms` through a small C11 privilege-drop binary (`wally-step-helper`), or inside rootless Podman/Docker containers when `image` is set. One OTP release covers single-node installs (`WALLY_ROLE=all`) as well as split `controller` and stateless HTTP-pull `runner` fleets, with an embedded 14-tool **Model Context Protocol (MCP)** server (`stdio` and Streamable HTTP) and optional post-quantum IAM coupling via [Salus IAM Auth](https://github.com/eriktonon/salus-iam-auth).
+Local steps start in under `70 ms` through a small C11 privilege-drop binary (`wally-step-helper`), or inside rootless Podman/Docker containers when `image` is set. One OTP release covers single-node installs (`WALLY_ROLE=all`) as well as split `controller` and stateless WebSocket / HTTP-pull `runner` fleets, with multi-tenant workspaces, declarative `strategy.matrix` and dynamic DAGs, OIDC Workload Identity + Cosign/SLSA L3, an embedded 15-tool **Model Context Protocol (MCP)** server (`stdio` and Streamable HTTP/SSE), and optional post-quantum IAM coupling via [Salus IAM Auth](https://github.com/eriktonon/salus-iam-auth).
 
 | Engine | External DB / Broker | Local Step Cold Start | Native MCP Server | Sandboxed UI Plugin SDK | Where Another Tool Fits Better |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Wally West (`v0.9.0`)** | Zero-SQL `ETS` + `DETS` *(default)* or PostgreSQL 16 HA | `< 70 ms` (`C11` UID drop) | 14 tools (`read_only` / `author_only` / `full`) | Bundled `.tgz` iframes + Ed25519 STS proxy (off on Day 0) | Declarative `strategy.matrix` builds or native Windows executors |
+| **Wally West (`v1.2.0`)** | Zero-SQL `ETS` + `DETS` *(default)* or PostgreSQL 16 HA | `< 70 ms` (`C11` UID drop) | 15 tools + SSE (`read_only` / `author_only` / `full`) | OCI/Ed25519 `.tgz` iframes + STS proxy (off on Day 0) | Native Windows or macOS bare-metal executors (Linux/POSIX runners only) |
 | **Jenkins** | File XML (`JVM`) | Seconds (JVM agent overhead) | External community plugins | Legacy JVM/Groovy UI plugins | Legacy Groovy shared libraries and 1,800+ older plugins |
 | **Drone / Woodpecker CI** | SQLite / PostgreSQL | Container cold pull/start | None built-in | External extensions | Pure container-only pipelines where every step runs in Docker |
 
@@ -206,10 +206,10 @@ Authentication and extensibility stay modular so small setups remain simple:
 
 | Capability | How It Works | Console / CLI | Guide |
 | :--- | :--- | :--- | :--- |
-| **Pluggable IAM** | Runs standalone with `WALLY_ADMIN_TOKEN` or standard `OIDC / JWKS` (Keycloak / Entra ID / Okta). Optional coupling with [Salus IAM Auth](https://github.com/eriktonon/salus-iam-auth) (`v1.2.1+`) adds Phantom sessions, post-quantum S2S tokens (`Ed25519+ML-DSA-65` / RFC 10073), and Four-Eyes `forbid_trigger_author` checks. | `#/integracoes` / `wally status` | [07. Salus IAM PQC Coupling](docs/en/04-integracoes-e-cofre/07-acoplamento-salus-iam-pqc.md) |
-| **Templates & Step Actions** | 6 offline `.wally.json` blueprints (`EKS` / `AKS` / `Node` / `Rust` / `Go` / `SecOps`) and 6 typed Step Actions (`uses: name@1`) passing inputs strictly through `WALLY_INPUT_*` env vars with zero shell string interpolation. | `#/pipelines/new` / `wally marketplace` | [13. Marketplace & Step Actions](docs/en/03-guia-de-steps-e-dag/13-marketplace-e-step-actions.md) |
-| **Layered Plugin SDK (`v1`)** | Ships **100% disabled on Day 0** (`pin_to_menu: false` keeps the sidebar clean). Includes 3 bundled zero-daemon `.tgz` packages (`artifact-inspector` for SARIF/SBOM/Terraform plans, `dora-delivery`, `finops-estimator`) inside `sandbox="allow-scripts"` iframes, plus an `/api/v1/x/<id>/*` proxy with 60 s Ed25519 STS tokens and OBO for external backends (`examples/plugins/cost-explorer/`). | `#/plugins` / `wally plugin-packages` | [09. Layered Plugin SDK](docs/en/04-integracoes-e-cofre/09-sdk-plugins-acoplamento-codigo.md) |
-| **14-Tool MCP Server** | Streamable HTTP (`POST /api/v1/mcp`) and `stdio` (`wally mcp`) endpoint for Claude Code, Cursor, VS Code, or Antigravity. Controlled by `WALLY_MCP_MODE` (`read_only` / `author_only` / `full`) without exposing vault secret values. | `#/mcp` / `wally mcp` | [08. MCP Server for LLMs](docs/en/04-integracoes-e-cofre/08-servidor-mcp-controle-llms.md) |
+| **Pluggable IAM** | Runs standalone with `WALLY_ADMIN_TOKEN` or standard `OIDC / JWKS` (Keycloak / Entra ID / Okta). Optional coupling with [Salus IAM Auth](https://github.com/eriktonon/salus-iam-auth) (`v1.3.0+`) adds Phantom sessions, post-quantum S2S tokens (`Ed25519+ML-DSA-65` / RFC 10073), Zanzibar workspace RBAC, and Four-Eyes `forbid_trigger_author` checks. | `#/integracoes` / `wally status` | [07. Salus IAM PQC Coupling](docs/en/04-integracoes-e-cofre/07-acoplamento-salus-iam-pqc.md) |
+| **Templates, Matrix & Step Actions** | 6 offline `.wally.json` blueprints (+ read-only org catalog federation), declarative `strategy.matrix`, dynamic `.wally.child.json` DAGs, SHA-pinned cross-repo workflows, and 7 typed Step Actions (`uses: name@1`, including `cosign-attest@1`). | `#/pipelines/new` / `wally marketplace` | [13. Marketplace & Step Actions](docs/en/03-guia-de-steps-e-dag/13-marketplace-e-step-actions.md) |
+| **Layered Plugin SDK (`v1.0`)** | Ships **100% disabled on Day 0** (`pin_to_menu: false` keeps the sidebar clean). Supports `@sha256:`-pinned `oci://` pulls with pre-extraction Ed25519 signature checks, quota-bounded `plugin:storage` CAS KV, 3 bundled zero-daemon `.tgz` packages (`artifact-inspector`, `dora-delivery`, `finops-estimator`) inside `sandbox="allow-scripts"` iframes, and `/api/v1/x/<id>/*` Ed25519 STS + OBO proxying (`examples/plugins/cost-explorer/`). | `#/plugins` / `wally plugin-packages` | [09. Layered Plugin SDK](docs/en/04-integracoes-e-cofre/09-sdk-plugins-acoplamento-codigo.md) |
+| **15-Tool MCP Server** | Streamable HTTP/SSE (`POST` & `GET /api/v1/mcp`) and `stdio` (`wally mcp`) endpoint for Claude Code, Cursor, VS Code, or Antigravity, including pre-flight `wally_simulate_dag`. Controlled by `WALLY_MCP_MODE` (`read_only` / `author_only` / `full`) without exposing vault secret values. | `#/mcp` / `wally mcp` | [08. MCP Server for LLMs](docs/en/04-integracoes-e-cofre/08-servidor-mcp-controle-llms.md) |
 
 ![Cost Explorer SDK v1 plugin running inside a sandboxed iframe](docs/img/en-plugins-sdk-cost-explorer.png)
 
@@ -233,9 +233,9 @@ Ready-to-apply manifests are included for Kubernetes under `PodSecurity: restric
 | `WALLY_SCM_POLL_SECONDS` | `25` | Outbound GitHub/GitLab `ETag` polling interval (`0` disables). |
 | `WALLY_TIERED_STORAGE_ENABLED` | `false` | Compresses completed logs to `.log.gz` and pruned runs to `.jsonl.gz` archives. |
 
-## Documentation (`31` Bilingual Guides) & Local Verification
+## Documentation (`34` Bilingual Guides) & Local Verification
 
-In UI mode, `#/docs` renders all 31 guides offline (`?lang=en` for English). You can also browse them directly in the repository:
+In UI mode, `#/docs` renders all 34 guides offline (`?lang=en` for English). You can also browse them directly in the repository:
 
 | Track | Guides (`docs/en/`) |
 | :--- | :--- |

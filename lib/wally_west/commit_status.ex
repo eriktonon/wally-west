@@ -559,7 +559,7 @@ defmodule WallyWest.CommitStatus do
       {~c"authorization", String.to_charlist("Bearer " <> token)},
       {~c"accept", ~c"application/vnd.github+json"},
       {~c"x-github-api-version", ~c"2022-11-28"},
-      {~c"user-agent", ~c"wally-west/0.9.0"},
+      {~c"user-agent", ~c"wally-west/1.2.0"},
       {~c"content-type", ~c"application/json"}
     ]
 

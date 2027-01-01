@@ -39,7 +39,7 @@ FROM alpine:3.25.1 AS runtime
 LABEL org.opencontainers.image.title="wally-west" \
       org.opencontainers.image.description="Self-hosted single-node DAG pipeline runner" \
       org.opencontainers.image.source="https://github.com/eriktonon/wally-west" \
-      org.opencontainers.image.version="0.9.0" \
+      org.opencontainers.image.version="1.2.0" \
       org.opencontainers.image.licenses="Apache-2.0"
 
 RUN apk upgrade --no-cache \

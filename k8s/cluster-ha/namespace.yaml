@@ -8,7 +8,7 @@ metadata:
   labels:
     app.kubernetes.io/name: wally-west
     app.kubernetes.io/part-of: wally-west
-    app.kubernetes.io/version: "1.0.0"
+    app.kubernetes.io/version: "1.2.0"
     pod-security.kubernetes.io/enforce: restricted
     pod-security.kubernetes.io/enforce-version: latest
     pod-security.kubernetes.io/audit: restricted

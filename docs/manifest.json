@@ -1,12 +1,12 @@
 {
-  "version": "0.9.0",
+  "version": "1.2.0",
   "default_slug": "introducao-e-arquitetura",
   "categories": [
     {
       "id": "visao-geral",
       "title": "Visão Geral & Arquitetura",
       "order": 1,
-      "description": "Fundamentos do motor DAG em Elixir/OTP, escopo da v0.9.0, console web ativável e supervisão BEAM."
+      "description": "Fundamentos do motor DAG em Elixir/OTP, escopo da v1.2.0, console web ativável e supervisão BEAM."
     },
     {
       "id": "operacao-e-deploy",

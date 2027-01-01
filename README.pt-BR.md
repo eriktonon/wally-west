@@ -1,6 +1,6 @@
 **Idioma:** Português (Brasil) | [English](README.md)
 
-# Wally West: Orquestrador Self-Hosted de CI/CD e Pipelines em DAG (`v0.9.0`)
+# Wally West: Orquestrador Self-Hosted de CI/CD e Pipelines em DAG (`v1.2.0`)
 
 [![CI](https://github.com/eriktonon/wally-west/actions/workflows/ci.yml/badge.svg)](https://github.com/eriktonon/wally-west/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/eriktonon/wally-west)](https://github.com/eriktonon/wally-west/releases/latest)
@@ -9,11 +9,11 @@
 
 O Wally West é um orquestrador self-hosted leve de CI/CD e pipelines em DAG escrito em Elixir 1.18 e Erlang/OTP 27 (`Bandit` + `Plug`), sob licença Apache-2.0. Por padrão (`WALLY_STORAGE_DRIVER=dets`), ele não exige PostgreSQL nem Redis: o estado operacional roda em memória (`ETS`) persistido em arquivos `DETS` (`0600`), com compressão opcional `.log.gz` para históricos longos. Quando alta disponibilidade multi-controlador é necessária, `WALLY_STORAGE_DRIVER=postgres` comuta a mesma release para Cluster HA stateless ativo-ativo sobre PostgreSQL 16, PgBouncer, S3 SigV4 pré-assinado de 5 minutos e runners efêmeros KEDA `scale-to-zero`.
 
-Steps locais iniciam em menos de `70 ms` usando um binário C11 de isolamento de usuário (`wally-step-helper`), ou dentro de containers Podman/Docker quando o step define `image`. A mesma release OTP sobe tanto em servidor único (`WALLY_ROLE=all`) quanto separada em `controller` e workers stateless `runner` via HTTP Pull, trazendo servidor **Model Context Protocol (MCP)** nativo de 14 tools (`stdio` e Streamable HTTP) e acoplamento opcional pós-quântico com o [Salus IAM Auth](https://github.com/eriktonon/salus-iam-auth).
+Steps locais iniciam em menos de `70 ms` usando um binário C11 de isolamento de usuário (`wally-step-helper`), ou dentro de containers Podman/Docker quando o step define `image`. A mesma release OTP sobe tanto em servidor único (`WALLY_ROLE=all`) quanto separada em `controller` e workers stateless `runner` via WebSocket ou HTTP Pull, trazendo workspaces multi-tenant, `strategy.matrix` e DAGs dinâmicos, OIDC Workload Identity + Cosign/SLSA L3, servidor **Model Context Protocol (MCP)** nativo de 15 tools (`stdio` e Streamable HTTP/SSE) e acoplamento opcional pós-quântico com o [Salus IAM Auth](https://github.com/eriktonon/salus-iam-auth).
 
 | Orquestrador | Banco / Broker Externo | Partida Fria de Step Local | Servidor MCP Nativo | SDK de Plugins UI Isolado | Quando Outra Ferramenta Atende Melhor |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Wally West (`v0.9.0`)** | Zero-SQL `ETS` + `DETS` *(padrão)* ou PostgreSQL 16 HA | `< 70 ms` (queda de UID em `C11`) | 14 tools (`read_only` / `author_only` / `full`) | Pacotes `.tgz` em iframe + proxy STS Ed25519 (desligado no Dia 0) | Matrix builds declarativos (`strategy.matrix`) ou executores Windows nativos |
+| **Wally West (`v1.2.0`)** | Zero-SQL `ETS` + `DETS` *(padrão)* ou PostgreSQL 16 HA | `< 70 ms` (queda de UID em `C11`) | 15 tools + SSE (`read_only` / `author_only` / `full`) | Pacotes OCI/Ed25519 `.tgz` em iframe + STS proxy (desligado no Dia 0) | Executores bare-metal Windows ou macOS nativos (runners apenas Linux/POSIX) |
 | **Jenkins** | Arquivos XML (`JVM`) | Segundos (overhead de agente JVM) | Plugins externos da comunidade | Plugins clássicos na JVM/Groovy | Shared libraries legadas em Groovy e ecossistema antigo |
 | **Drone / Woodpecker CI** | SQLite / PostgreSQL | Subida de container por step | Não embutido | Extensões externas | Esteiras 100% containerizadas em que todo step exige Docker |
 
@@ -206,10 +206,10 @@ Autenticação e extensões ficam desacopladas para não complicar o uso básico
 
 | Recurso | Como Funciona | Console / CLI | Guia |
 | :--- | :--- | :--- | :--- |
-| **IAM Plugável** | Roda direto com `WALLY_ADMIN_TOKEN` ou `OIDC / JWKS` padrão (Keycloak / Entra ID / Okta). O acoplamento opcional com o [Salus IAM Auth](https://github.com/eriktonon/salus-iam-auth) (`v1.2.1+`) adiciona sessão Phantom, tokens S2S pós-quânticos (`Ed25519+ML-DSA-65` / RFC 10073) e segregação `forbid_trigger_author`. | `#/integracoes` / `wally status` | [07. Acoplamento Salus IAM PQC](docs/04-integracoes-e-cofre/07-acoplamento-salus-iam-pqc.md) |
-| **Modelos e Step Actions** | 6 modelos offline `.wally.json` (`EKS` / `AKS` / `Node` / `Rust` / `Go` / `SecOps`) e 6 Step Actions tipadas (`uses: nome@1`) que injetam parâmetros apenas via `WALLY_INPUT_*`, sem interpolar strings no shell. | `#/pipelines/new` / `wally marketplace` | [13. Marketplace e Step Actions](docs/03-guia-de-steps-e-dag/13-marketplace-e-step-actions.md) |
-| **SDK de Plugins (`v1`)** | Vem **100% desabilitado no Dia 0** (`pin_to_menu: false` não polui o menu lateral). Traz 3 pacotes `.tgz` sem daemon externo (`artifact-inspector` para SARIF/SBOM/planos Terraform, `dora-delivery` e `finops-estimator`) isolados em `iframe sandbox="allow-scripts"`, além de proxy `/api/v1/x/<id>/*` com STS Ed25519 de 60 s e OBO para backends externos (`examples/plugins/cost-explorer/`). | `#/plugins` / `wally plugin-packages` | [09. SDK de Plugins em Camadas](docs/04-integracoes-e-cofre/09-sdk-plugins-acoplamento-codigo.md) |
-| **Servidor MCP (14 Tools)** | Endpoint Streamable HTTP (`POST /api/v1/mcp`) e `stdio` (`wally mcp`) para Claude Code, Cursor, VS Code ou Antigravity. Controlado por `WALLY_MCP_MODE` (`read_only` / `author_only` / `full`) sem expor valores do cofre. | `#/mcp` / `wally mcp` | [08. Servidor MCP para LLMs](docs/04-integracoes-e-cofre/08-servidor-mcp-controle-llms.md) |
+| **IAM Plugável** | Roda direto com `WALLY_ADMIN_TOKEN` ou `OIDC / JWKS` padrão (Keycloak / Entra ID / Okta). O acoplamento opcional com o [Salus IAM Auth](https://github.com/eriktonon/salus-iam-auth) (`v1.3.0+`) adiciona sessão Phantom, tokens S2S pós-quânticos (`Ed25519+ML-DSA-65` / RFC 10073), RBAC Zanzibar por workspace e segregação `forbid_trigger_author`. | `#/integracoes` / `wally status` | [07. Acoplamento Salus IAM PQC](docs/04-integracoes-e-cofre/07-acoplamento-salus-iam-pqc.md) |
+| **Modelos, Matrix e Step Actions** | 6 modelos offline `.wally.json` (+ federação read-only de catálogos), `strategy.matrix`, DAGs dinâmicos `.wally.child.json`, workflows reusáveis pinados por SHA e 7 Step Actions tipadas (`uses: nome@1`, incluindo `cosign-attest@1`). | `#/pipelines/new` / `wally marketplace` | [13. Marketplace e Step Actions](docs/03-guia-de-steps-e-dag/13-marketplace-e-step-actions.md) |
+| **SDK de Plugins (`v1.0`)** | Vem **100% desabilitado no Dia 0** (`pin_to_menu: false` não polui o menu lateral). Suporta pulls `oci://` pinados por `@sha256:` com assinatura Ed25519 pré-extração, KV `plugin:storage` com cota/CAS, 3 pacotes `.tgz` sem daemon externo (`artifact-inspector`, `dora-delivery`, `finops-estimator`) em `iframe sandbox="allow-scripts"` e proxy `/api/v1/x/<id>/*` STS Ed25519 + OBO (`examples/plugins/cost-explorer/`). | `#/plugins` / `wally plugin-packages` | [09. SDK de Plugins em Camadas](docs/04-integracoes-e-cofre/09-sdk-plugins-acoplamento-codigo.md) |
+| **Servidor MCP (15 Tools)** | Endpoint Streamable HTTP/SSE (`POST` e `GET /api/v1/mcp`) e `stdio` (`wally mcp`) para Claude Code, Cursor, VS Code ou Antigravity, incluindo simulação pré-voo `wally_simulate_dag`. Controlado por `WALLY_MCP_MODE` (`read_only` / `author_only` / `full`) sem expor valores do cofre. | `#/mcp` / `wally mcp` | [08. Servidor MCP para LLMs](docs/04-integracoes-e-cofre/08-servidor-mcp-controle-llms.md) |
 
 ![Plugin Cost Explorer do SDK v1 executando em iframe isolado](docs/img/plugins-sdk-cost-explorer.png)
 
@@ -233,9 +233,9 @@ O repositório inclui manifestos Kubernetes sob `PodSecurity: restricted` ([`k8s
 | `WALLY_SCM_POLL_SECONDS` | `25` | Intervalo de polling outbound `ETag` para GitHub/GitLab (`0` desativa). |
 | `WALLY_TIERED_STORAGE_ENABLED` | `false` | Comprime logs finalizados em `.log.gz` e arquiva runs antigas em `.jsonl.gz`. |
 
-## Documentação (`31` Guias Bilíngues) e Validação Local
+## Documentação (`34` Guias Bilíngues) e Validação Local
 
-Com a interface ativa, `#/docs` abre os 31 guias offline (`?lang=en` para inglês). Eles também podem ser lidos direto no repositório:
+Com a interface ativa, `#/docs` abre os 34 guias offline (`?lang=en` para inglês). Eles também podem ser lidos direto no repositório:
 
 | Trilha | Guias (`docs/`) |
 | :--- | :--- |

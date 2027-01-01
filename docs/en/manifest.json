@@ -1,12 +1,12 @@
 {
-  "version": "0.9.0",
+  "version": "1.2.0",
   "default_slug": "introducao-e-arquitetura",
   "categories": [
     {
       "id": "visao-geral",
       "title": "Overview & Architecture",
       "order": 1,
-      "description": "How the Elixir/OTP DAG engine works, what v0.9.0 covers, the optional web console and BEAM supervision."
+      "description": "How the Elixir/OTP DAG engine works, what v1.2.0 covers, the optional web console and BEAM supervision."
     },
     {
       "id": "operacao-e-deploy",

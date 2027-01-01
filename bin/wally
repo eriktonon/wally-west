@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# wally — Official CLI for Wally West v0.9.0 (Elixir/OTP Zero-SQL CI/CD Engine)
+# wally — Official CLI for Wally West v1.2.0 (Elixir/OTP Zero-SQL & Cluster HA CI/CD Engine)
 # Requires: bash, curl, jq, sha256sum (or shasum)
 # ==============================================================================
 set -euo pipefail
 
-WALLY_CLI_VERSION="0.9.0"
+WALLY_CLI_VERSION="1.2.0"
 WALLY_URL="${WALLY_URL:-http://127.0.0.1:8390}"
 WALLY_URL="${WALLY_URL%/}"
 

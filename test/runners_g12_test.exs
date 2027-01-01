@@ -142,7 +142,7 @@ defmodule WallyWest.RunnersG12Test do
       json_conn(:post, "/api/v1/runners/heartbeat", %{
         "hostname" => "nodea-worker-01",
         "oci_runtime" => "podman",
-        "version" => "0.9.0",
+        "version" => "1.2.0",
         "slots" => 2,
         "busy_slots" => 0,
         "active_leases" => []
