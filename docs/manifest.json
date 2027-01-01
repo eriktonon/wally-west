@@ -163,7 +163,7 @@
     {
       "slug": "roadmap-limites-e-features",
       "title": "Roadmap, limites e features ainda não suportadas",
-      "summary": "Matriz do que já está entregue (Cluster HA Stateless PostgreSQL 16 + PgBouncer + S3 pré-assinado + Cache L1/L2 + KEDA ScaledJob, SDK de Plugins #/plugins, TLS :verify_peer + PQC, RBAC fail-closed e MCP 14 tools) versus o roadmap v1.1.0+.",
+      "summary": "Matriz sincronizada das ondas entregues (v0.9.0 multi-arch linux/amd64 + linux/arm64, v1.0.0 Cluster HA PostgreSQL 16 + Pre-Signed S3 + KEDA, v1.1.0 WebSocket /runners/stream, OIDC Workload Identity + Cosign/SLSA L3 e strategy.matrix / DAGs dinâmicos / workflows reutilizáveis) versus o roadmap v1.2.0.",
       "category": "operacao-e-deploy",
       "order": 7,
       "file": "02-operacao-e-deploy/roadmap-limites-e-features.md",
@@ -176,6 +176,24 @@
         "limites",
         "kubernetes",
         "cluster-ha"
+      ]
+    },
+    {
+      "slug": "oidc-workload-identity-aws-gcp-azure-vault",
+      "title": "OIDC Workload Identity: Deploy Zero-Secret em AWS, GCP, Azure, Vault, K8s e Cosign",
+      "summary": "Configuração copiável do emissor WALLY_OIDC_ISSUER_URL, /.well-known/openid-configuration, JWKS RS256 + EdDSA, opt-in id_token: write, bloqueio de forks, políticas AWS STS, GCP WIF, Azure AD, Vault/OpenBao, Kubernetes API e assinatura keyless cosign-attest@1.",
+      "category": "operacao-e-deploy",
+      "order": 8,
+      "file": "02-operacao-e-deploy/oidc-workload-identity-aws-gcp-azure-vault.md",
+      "reading_minutes": 9,
+      "related_route": "#/integracoes",
+      "related_label": "Abrir Cofre & Integrações",
+      "tags": [
+        "oidc",
+        "workload-identity",
+        "aws-sts",
+        "cosign",
+        "zero-secret"
       ]
     },
     {
@@ -381,6 +399,24 @@
       ]
     },
     {
+      "slug": "matrix-dags-dinamicos-e-workflows-reusaveis",
+      "title": "Matrix Builds, DAGs Filhos Dinâmicos e Workflows Reutilizáveis",
+      "summary": "Exemplos .wally.json completos para strategy.matrix (include, exclude, fail_fast, max_parallel, WALLY_MATRIX_*, teto de 256 células e fan-in needs), subgrafos dinâmicos .wally.child.json para monorepos, workflows reutilizáveis cross-repo pinados por tag/SHA e federação read-only wally-marketplace.json.",
+      "category": "guia-de-steps-e-dag",
+      "order": 14,
+      "file": "03-construindo-pipelines/matrix-dags-dinamicos-e-workflows-reusaveis.md",
+      "reading_minutes": 9,
+      "related_route": "#/pipelines/new",
+      "related_label": "Modelar Matriz & Workflows no Studio",
+      "tags": [
+        "matrix",
+        "dynamic-dag",
+        "reusable-workflows",
+        "monorepo",
+        "marketplace"
+      ]
+    },
+    {
       "slug": "visao-geral-cofre-aes-256-gcm",
       "title": "Visão Geral do Cofre Local AES-256-GCM e Notificações",
       "summary": "Arquitetura AEAD com HKDF-SHA256 e AAD contextual, IAM plugável (Salus PQC, OIDC/JWKS e LocalBearer), contrato write-only, canais outbound cifrados e anti-SSRF.",
@@ -435,11 +471,11 @@
     {
       "slug": "conector-azure-devops",
       "title": "Configurando o Conector Azure DevOps",
-      "summary": "Formato de URL organizacional e resolução automática /_git/, PAT Code (Read), validação de conectividade e Service Hooks Code pushed via Basic Auth ou X-Wally-Token.",
+      "summary": "Walkthrough visual passo a passo com URL organizacional (resolução automática /_git/), PAT Code (Read & Status), teste git ls-remote, Service Hooks auto-roteados via x-wally-token e bloqueio de forks FORK_MR_BLOCKED.",
       "category": "integracoes-e-cofre",
       "order": 4,
       "file": "04-integracoes-e-cofre/04-conector-azure-devops.md",
-      "reading_minutes": 3,
+      "reading_minutes": 5,
       "related_route": "#/integracoes",
       "related_label": "Configurar Azure DevOps",
       "tags": [
@@ -452,11 +488,11 @@
     {
       "slug": "conector-bitbucket",
       "title": "Configurando o Conector Bitbucket",
-      "summary": "Configuração com Repository Access Token no Bitbucket Cloud ou HTTP Access Token no Data Center, teste git ls-remote e webhook repo:push assinado com HMAC-SHA256.",
+      "summary": "Walkthrough visual passo a passo para Bitbucket Cloud e Data Center com Repository/Workspace Access Token, teste git ls-remote, Build Status ativo e webhooks repo:push / PR assinados via X-Hub-Signature HMAC-SHA256.",
       "category": "integracoes-e-cofre",
       "order": 5,
       "file": "04-integracoes-e-cofre/05-conector-bitbucket.md",
-      "reading_minutes": 3,
+      "reading_minutes": 5,
       "related_route": "#/integracoes",
       "related_label": "Configurar Bitbucket",
       "tags": [

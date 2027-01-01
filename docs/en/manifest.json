@@ -121,7 +121,7 @@
     {
       "slug": "roadmap-limites-e-features",
       "title": "Roadmap, limits and features that are not supported yet",
-      "summary": "Matrix of delivered capabilities (Stateless Cluster HA PostgreSQL 16 + PgBouncer + Pre-Signed S3 + L1/L2 Cache + KEDA ScaledJob, CI/CD-First Plugin SDK #/plugins, strict :verify_peer TLS + PQC, fail-closed RBAC, 14-tool MCP Server) versus the v1.1.0+ roadmap.",
+      "summary": "Synchronized matrix of shipped waves (v0.9.0 multi-arch linux/amd64 + linux/arm64, v1.0.0 Cluster HA PostgreSQL 16 + Pre-Signed S3 + KEDA, v1.1.0 WebSocket /runners/stream, OIDC Workload Identity + Cosign/SLSA L3, and strategy.matrix / dynamic DAGs / reusable workflows) versus the v1.2.0 roadmap.",
       "category": "operacao-e-deploy",
       "order": 7,
       "file": "02-operacao-e-deploy/roadmap-limites-e-features.md",
@@ -129,6 +129,18 @@
       "related_route": "#/docs/backup-restore-upgrade-e-rotacao",
       "related_label": "Open the backup runbook",
       "tags": ["roadmap", "feature", "limits", "kubernetes", "cluster-ha"]
+    },
+    {
+      "slug": "oidc-workload-identity-aws-gcp-azure-vault",
+      "title": "OIDC Workload Identity: Secretless Deployments to AWS, GCP, Azure, Vault, K8s and Cosign",
+      "summary": "Copy-paste setup for WALLY_OIDC_ISSUER_URL, /.well-known/openid-configuration, RS256 + EdDSA JWKS, id_token: write step opt-in, fork denial, AWS STS, GCP WIF, Azure AD, Vault/OpenBao, Kubernetes API, and cosign-attest@1 keyless signing.",
+      "category": "operacao-e-deploy",
+      "order": 8,
+      "file": "02-operacao-e-deploy/oidc-workload-identity-aws-gcp-azure-vault.md",
+      "reading_minutes": 9,
+      "related_route": "#/integracoes",
+      "related_label": "Open Integrations & Vault",
+      "tags": ["oidc", "workload-identity", "aws-sts", "cosign", "zero-secret"]
     },
     {
       "slug": "criando-pipeline-e-step-shell",
@@ -287,6 +299,18 @@
       "tags": ["marketplace", "step-actions", "plugins", "wally-input", "v0.7.0"]
     },
     {
+      "slug": "matrix-dags-dinamicos-e-workflows-reusaveis",
+      "title": "Matrix Builds, Dynamic Child DAGs and Reusable Workflows",
+      "summary": "Complete .wally.json examples for strategy.matrix (include, exclude, fail_fast, max_parallel, WALLY_MATRIX_*, 256-cell cap, needs fan-in), bounded .wally.child.json monorepo subgraphs, tag/SHA-pinned cross-repo reusable workflows, and read-only wally-marketplace.json catalog federation.",
+      "category": "guia-de-steps-e-dag",
+      "order": 14,
+      "file": "03-construindo-pipelines/matrix-dags-dinamicos-e-workflows-reusaveis.md",
+      "reading_minutes": 9,
+      "related_route": "#/pipelines/new",
+      "related_label": "Model Matrix & Workflows in Studio",
+      "tags": ["matrix", "dynamic-dag", "reusable-workflows", "monorepo", "marketplace"]
+    },
+    {
       "slug": "visao-geral-cofre-aes-256-gcm",
       "title": "Local AES-256-GCM Vault and Notifications Overview",
       "summary": "Review AEAD with HKDF-SHA256 and contextual AAD, pluggable IAM (Salus PQC, OIDC/JWKS and LocalBearer), the write-only contract, encrypted outbound channels and SSRF protections.",
@@ -325,11 +349,11 @@
     {
       "slug": "conector-azure-devops",
       "title": "Configuring the Azure DevOps Connector",
-      "summary": "Use organization URLs with automatic /_git/ resolution, set up a Code (Read) PAT, test connectivity and configure Code pushed Service Hooks with Basic Auth or X-Wally-Token.",
+      "summary": "Step-by-step visual walkthrough covering organization URLs (automatic /_git/ resolution), Code (Read & Status) PATs, live git ls-remote probes, auto-routed x-wally-token Service Hooks, and FORK_MR_BLOCKED guards.",
       "category": "integracoes-e-cofre",
       "order": 4,
       "file": "04-integracoes-e-cofre/04-conector-azure-devops.md",
-      "reading_minutes": 3,
+      "reading_minutes": 5,
       "related_route": "#/integracoes",
       "related_label": "Configure Azure DevOps",
       "tags": ["azure-devops", "pat", "service-hooks", "scm"]
@@ -337,11 +361,11 @@
     {
       "slug": "conector-bitbucket",
       "title": "Configuring the Bitbucket Connector",
-      "summary": "Use a repository access token on Bitbucket Cloud or an HTTP access token on Data Center, test git ls-remote and configure a repo:push webhook signed with HMAC-SHA256.",
+      "summary": "Step-by-step visual walkthrough for Bitbucket Cloud and Data Center with Repository/Workspace Access Tokens, live git ls-remote probes, Commit Build Status callbacks, and X-Hub-Signature HMAC-SHA256 webhooks.",
       "category": "integracoes-e-cofre",
       "order": 5,
       "file": "04-integracoes-e-cofre/05-conector-bitbucket.md",
-      "reading_minutes": 3,
+      "reading_minutes": 5,
       "related_route": "#/integracoes",
       "related_label": "Configure Bitbucket",
       "tags": ["bitbucket", "access-token", "hmac-sha256", "webhook"]

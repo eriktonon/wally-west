@@ -1,4 +1,6 @@
-# Arquitetura do Wally West (`v0.9.0`)
+**Idioma:** Português (PT-BR) | [Read in English](en/ARCHITECTURE.md)
+
+# Arquitetura do Wally West (`v0.9.0` ➔ `v1.1.0`)
 
 O Wally West é um motor dual-mode de CI/CD e orquestração de pipelines escrito em Elixir 1.18 sobre Erlang/OTP 27, empacotado em uma única release BEAM autocontida junto de um helper nativo em C11 (`wally-step-helper`). Por padrão (`WALLY_STORAGE_DRIVER=dets`), o binário opera sem PostgreSQL e sem Redis externo: o estado vivo da fila DAG e o controle de leases residem em memória `ETS` (com índices secundários `O(1)`), enquanto a durabilidade transacional por objeto utiliza arquivos `DETS` locais com permissão `0600`. Quando configurado com `WALLY_STORAGE_DRIVER=postgres`, o mesmo artefato transita para o modo **Cluster HA Stateless Ativo-Ativo** (`2..N` réplicas sem estado local) sobre PostgreSQL 16 particionado, PgBouncer (`prepare: :unnamed`), `LISTEN/NOTIFY` multi-pod (`< 20 ms`), Direct Pre-Signed S3 Data Plane e runners efêmeros KEDA (`WALLY_RUNNER_ONCE=true`).
 
@@ -71,7 +73,7 @@ Cada segredo gravado em `wally-integrations.dets` recebe um IV aleatório de 96 
 
 #### Execução POSIX Isolada (`exec` via `wally-step-helper`)
 
-Nos steps sem campo `image:`, o BEAM aciona `/usr/local/bin/wally-step-helper`, compilado em C11 com permissões `04750` (`root:wally`, executável apenas pelo grupo `wally`). Em containers endurecidos, o bounding set do processo precisa conter apenas quatro capabilities Linux (`CapBnd = 0xe1`: `CAP_CHOWN`, `CAP_KILL`, `CAP_SETGID` e `CAP_SETUID`). O helper varre `environ` para remover prefixos internos (`WALLY_*`, `SALUS_*`, `AEGIS_*`, `DATABASE_URL`, `PGPASSWORD`, `AWS_*`, `MINIO_*`, `GIT_CONFIG_*`, preservando apenas `WALLY_ARTIFACTS` junto de `WALLY_EVENT`, `WALLY_SECRET_FILE_*` e os inputs tipados `WALLY_INPUT_*` de plugins), cria um grupo de processos dedicado (`setpgid`), limpa grupos suplementares, rebaixa os identificadores `uid`/`gid` reais e efetivos (incluindo o set-user-ID salvo) para `wally-step` (`uid 1001`, `gid 1001`) e invoca `prctl(PR_SET_NO_NEW_PRIVS, 1)` antes do `execvp`. No cancelamento ou timeout, o helper envia `SIGTERM`/`SIGKILL` apenas a PGIDs cujo dono real seja `uid 1001`.
+Nos steps sem campo `image:`, o BEAM aciona `/usr/local/bin/wally-step-helper`, compilado em C11 com permissões `04750` (`root:wally`, executável apenas pelo grupo `wally`). Em containers endurecidos, o bounding set do processo precisa conter apenas quatro capabilities Linux (`CapBnd = 0xe1`: `CAP_CHOWN`, `CAP_KILL`, `CAP_SETGID` e `CAP_SETUID`). O helper varre `environ` para remover prefixos internos (`WALLY_*`, `SALUS_*`, `AEGIS_*`, `DATABASE_URL`, `PGPASSWORD`, `AWS_*`, `MINIO_*`, `GIT_CONFIG_*`, preservando apenas `WALLY_ARTIFACTS` junto de `WALLY_EVENT`, `WALLY_SECRET_FILE_*`, os inputs tipados `WALLY_INPUT_*` de plugins, as células tipadas `WALLY_MATRIX_*` e, quando `"id_token": "write"`, `WALLY_ID_TOKEN_REQUEST_URL` e `WALLY_ID_TOKEN_REQUEST_TOKEN`), cria um grupo de processos dedicado (`setpgid`), limpa grupos suplementares, rebaixa os identificadores `uid`/`gid` reais e efetivos (incluindo o set-user-ID salvo) para `wally-step` (`uid 1001`, `gid 1001`) e invoca `prctl(PR_SET_NO_NEW_PRIVS, 1)` antes do `execvp`. No cancelamento ou timeout, o helper envia `SIGTERM`/`SIGKILL` apenas a PGIDs cujo dono real seja `uid 1001`.
 
 #### Container OCI Efêmero (`Podman` rootless ou `Docker`)
 
@@ -97,6 +99,17 @@ Para eliminar o limite de `2 GiB` por arquivo `DETS` e permitir múltiplos contr
 - **Fencing Distribuído de Schedulers (`WallyWest.ClusterLease`)**: ciclos periódicos de `Dispatcher` (`fire_rules`, `expire_due_gates`, `expire_due_leases`, `prune_expired_ephemeral`) e o polling outbound de `ScmPoller` (`seen_heads` persistido em `wally_system_kv`) disputam leases atômicos com `fencing_epoch` monotônico em `wally_scheduler_leases`, garantindo execução única entre `N` controladores com failover automático em `< 5 s`.
 - **Direct Pre-Signed S3 Data Plane & Cache L1/L2 (`WallyWest.ArtifactS3` + `WallyWest.Cache`)**: `ArtifactS3` faz streaming em blocos de `64 KiB` (`0` `File.read/1` integral na RAM) e gera URLs AWS SigV4 pré-assinadas puras em Elixir com `TTL <= 300 s` (suportando `WALLY_ARTIFACT_S3_PUBLIC_ENDPOINT` quando runners externos acessam o S3 por hostname distinto do DNS interno). Runners remotos não recebem credenciais S3: negociam `/artifacts/presign` + `/artifacts/commit` (validado via `HEAD` no S3 + `wally_artifacts_meta`), `/upstream-artifacts/presign` e `/cache/presign` + `/cache/commit` para o cache de build em duas camadas L1 (disco local) + L2 (`cache/<pipeline_id>/<scope_slug>/<hash>.tar.gz` no S3, com extração tar segura anti-traversal e bloqueio `403` contra escrita em `merge_request`).
 - **Runners Efêmeros Queue-Driven (`WALLY_RUNNER_ONCE=true` + KEDA `ScaledJob`)**: em modo `--once`, `Runner.Agent` limita `slots = 1`, aguarda 1 job (ou encerra após `WALLY_RUNNER_IDLE_TIMEOUT_MS`), executa, envia artefatos/caches direto ao S3, reporta `/finish`, chama `POST /api/v1/runners/deregister` e encerra com código `0`. Os controladores expõem `wally_storage_driver_info{driver="dets|postgres"}`, `wally_queue_jobs_queued{runs_on="..."}` em `/metrics` e `GET /api/v1/runners/autoscaler/demand`, dirigindo o `ScaledJob` em `k8s/cluster-ha/keda-runner-scaledjob.yaml` (`0..100` réplicas sob `PodSecurity: restricted`).
+
+### 1.7 Camada `v1.1`: Canal Persistente WebSocket com Backpressure, OIDC Workload Identity (`RS256` + `EdDSA`) e Compilador DAG Dinâmico
+
+Sobre o núcleo stateless da `v1.0`, a camada `v1.1` resolve três gargalos de escala corporativa (frotas acima de `1.000` runners, federação zero-secret com nuvens públicas e reutilização declarativa em monorepos):
+
+- **Canal Persistente Multiplexado de Controle (`GET /api/v1/runners/stream`)**: atualiza workers autenticados (`Authorization: Bearer wally_rnr_*`) para uma sessão WebSocket bidirecional persistente sobre `Bandit` / `ThousandIsland`, mantendo as rotas HTTP Pull Lease unitárias (`/claim`, `/heartbeat`, `/leases/:id/log`, `/finish`) como fallback automático com reconexão exponencial com jitter atrás de proxies L7 restritivos. Ao entrar um job em `queued`, `WallyWest.PubSub` notifica em `< 10 ms` apenas conexões ociosas cujas tags satisfaçam `runs_on` (`job.available` -> latência p95 de claim remoto `< 20 ms`, eliminando tempestades de polling ocioso). Cancelamentos e *supersedes* emitem o frame `lease.cancel` instantaneamente (`< 100 ms` até `SIGTERM` no PGID remoto), enquanto frames de `stdout` obedecem a **controle de fluxo baseado em créditos** (`log.credit`), impedindo que loops infinitos de saída esgotem a mailbox BEAM do controlador.
+- **Provedor Nativo OIDC Workload Identity (`RS256` + `EdDSA`, `/.well-known/jwks.json`) & `cosign-attest@1`**: quando `WALLY_OIDC_ISSUER_URL` está configurada, o controlador publica `GET /.well-known/openid-configuration` e um JWKS dedicado de workloads em `GET /.well-known/jwks.json` (servindo chaves `RS256` RSA-2048 e `EdDSA` Ed25519 fisicamente separadas do `PluginSts` interno, com janela de overlap de `kid` na rotação). Somente steps com opt-in explícito `"permissions": {"id_token": "write"}` (ou `"id_token": "write"`, padrão `"none"`, vedado em modo fail-closed em Pull Requests de forks externos) recebem `WALLY_ID_TOKEN_REQUEST_URL` e o bearer de lease único `WALLY_ID_TOKEN_REQUEST_TOKEN`. A rota `GET /api/v1/oidc/token?audience=<aud>` emite JWTs curtos (`TTL 300 s`) com `sub` canônico `repo:<provider>/<owner>/<repo>:ref:<ref>:environment:<env>` e claims verificáveis (`pipeline_id`, `trigger_id`, `step_key`, `repository`, `scm_provider`, `ref`, `sha`, `runner_id`, `actor`), habilitando deploy zero-secret em AWS STS (`AssumeRoleWithWebIdentity`), GCP Workload Identity Federation, Azure AD Federated Credentials, HashiCorp Vault / OpenBao JWT Auth, Kubernetes API OIDC e assinatura keyless Sigstore via Step Action `cosign-attest@1`.
+- **Compilador DAG `v1.1` (`strategy.matrix`, `.wally.child.json`, Workflows Reutilizáveis Cross-Repo e Catálogos Federados)**:
+  - **`strategy.matrix`**: expande `matrix`, `include` e `exclude` com controle `fail_fast` e `max_parallel`, teto rígido anti-explosão cartesiana de `256` células por run (`WALLY_MAX_MATRIX_CELLS`), injeção tipada `WALLY_MATRIX_<UPPER_KEY>` sem interpolação shell `${{` e *fan-in* automático na chave lógica do step em `needs`.
+  - **DAGs Filhos Dinâmicos (`.wally.child.json`)**: steps com `"allow_dynamic_steps": true` podem emitir `.wally.child.json` validado em runtime por `WallyWest.Contract` + ordenação topológica de Kahn + regras SoD, limitado a `max_depth: 2`, teto global de `500` steps por run (`WALLY_MAX_RUN_STEPS`) e bloqueio automático em PRs de forks.
+  - **Workflows Reutilizáveis Cross-Repo & Federação do Marketplace**: chamadas `"uses": "<provider>:<owner>/<repo>/<path>@<tag-ou-sha40>"` (ex.: `"github:org/templates/.wally/deploy.json@v1.0.0"`, recusando branches mutáveis com `422 UNPINNED_REUSABLE_WORKFLOW_REF`) buscam definições via tokens `Contents: Read-only` com isolamento explícito de segredos (`"secrets": ["DEPLOY_KEY"]` vs. `"secrets": "inherit"` restrito à mesma organização), enquanto `/api/v1/marketplace/catalogs` sincroniza catálogos organizacionais read-only `wally-marketplace.json` sobre o catálogo offline-first embutido.
 
 ---
 
@@ -306,6 +319,33 @@ Ao término do step, `Runner.Agent` inspeciona `$WALLY_ARTIFACTS` com `File.lsta
 #### Drenagem Limpa (`draining`) e Failover Automático
 
 Alterar um runner para `state: "draining"` via `PATCH /api/v1/runners/:id` retira o nó imediatamente da fila de novos `claim`s sem interromper builds em andamento. Se o host de um worker cair sem enviar `/finish`, `WallyWest.Dispatcher.expire_due_leases/1` recolhe o lease expirado no tick seguinte, registra `RUNNER_LEASE_EXPIRED` e invoca `WallyWest.Retry.maybe_retry/2`, reencaminhando a execução para outro runner saudável compatível com `runs_on`.
+
+### 4.3 Canal Persistente Multiplexado WebSocket (`/api/v1/runners/stream`) e Backpressure por Créditos (`v1.1`)
+
+Para frotas elásticas com centenas ou milhares de workers conectados simultaneamente, `WallyWest.Runner.Agent` negocia primeiro um upgrade WebSocket autenticado (`GET /api/v1/runners/stream` com `Authorization: Bearer wally_rnr_*`). Caso um proxy corporativo intermediário bloqueie `Upgrade: websocket`, o agente recua de forma transparente para o loop HTTP Pull Lease descrito em `§4.2`, aplicando reconexão exponencial com jitter nas tentativas subsequentes.
+
+```mermaid
+sequenceDiagram
+    participant Agt as "Runner.Agent (WALLY_ROLE=runner)"
+    participant WS as "Controller /api/v1/runners/stream"
+    participant Pub as "WallyWest.PubSub"
+
+    Agt->>WS: GET /api/v1/runners/stream (Upgrade: websocket, Bearer wally_rnr_*)
+    WS-->>Agt: 101 Switching Protocols + hello.ack (initial log_credits=32)
+    Pub-->>WS: job.queued (runs_on=["linux","node-a"])
+    WS->>Agt: push frame job.available (< 10 ms)
+    Agt->>WS: frame claim.request (free_slots=4)
+    WS-->>Agt: frame claim.granted (lease_id, lease_epoch=1, log_credits=32)
+    loop Streaming de stdout controlado por creditos
+        Agt->>WS: frame lease.log (chunk <= 16 KiB, consome 1 credito)
+        WS-->>Agt: frame log.credit (grant=16 apos flush no ring buffer ETS / PubSub)
+    end
+    Note over WS,Agt: Cancelamento ou supersede concurrency.cancel_in_progress
+    WS->>Agt: push frame lease.cancel (lease_id, lease_epoch=1)
+    Note over Agt: SIGTERM -> SIGKILL imediato no PGID (< 100 ms)
+```
+
+O mecanismo de **créditos de log (`log.credit`)** garante estabilidade de memória sob carga adversarial (como um step executando `yes` em loop infinito): cada lease nasce com uma janela finita de quadros em voo; ao esgotar seus créditos locais, o `Runner.Agent` pausa a leitura do descritor de `stdout` do subprocesso POSIX (propagando *backpressure* de pipe no kernel do worker) até que o controlador drene os quadros anteriores para o ring buffer `ETS` / `LogStore` e devolva novos créditos `log.credit`. Durante rolling restarts de pods `wally-controller` em modo Cluster HA, a queda do socket WebSocket **não** interrompe steps já em execução no worker: o `Runner.Agent` reconecta contra outra réplica saudável atrás do Load Balancer L7 e retoma batimentos e entrega de `/finish` validados pelo mesmo `lease_epoch` no PostgreSQL 16.
 
 ---
 
