@@ -556,11 +556,17 @@ defmodule WallyWest.RunnerInstaller do
       if [ -f "${DATA_ROOT}/runner.pid" ]; then
         kill "$(cat "${DATA_ROOT}/runner.pid")" 2>/dev/null || true
       fi
+      if command -v pkill >/dev/null 2>&1; then
+        pkill -f "${INSTALL_DIR}/release" 2>/dev/null || true
+      fi
       for rt in docker podman; do
         if command -v "$rt" >/dev/null 2>&1; then
           "$rt" rm -f "wally-runner-${RUNNER_NAME}" >/dev/null 2>&1 || true
         fi
       done
+      if [ ! -d /opt/wally-west ]; then
+        rm -f /usr/local/bin/wally-step-helper
+      fi
       rm -rf "${INSTALL_DIR}" "${ENV_FILE}"
       log "OK: Wally West Runner removido."
       exit 0
@@ -640,6 +646,8 @@ defmodule WallyWest.RunnerInstaller do
     WORK_DIR="${DATA_ROOT}/work"
     TMP_RUN_DIR="${DATA_ROOT}/tmp"
 
+    STEP_ISOLATION_OK=0
+
     write_env_file() {
       local mode_kind="$1"
       umask 077
@@ -659,12 +667,13 @@ defmodule WallyWest.RunnerInstaller do
         printf 'WALLY_SCHEDULER_SLOTS=%s\\n' "${RUNNER_SLOTS}"
         printf 'WALLY_RUNNER_ONCE=%s\\n' "${RUNNER_ONCE}"
         if [ "${mode_kind}" = "native" ]; then
+          printf 'HOME=%s\\n' "${INSTALL_DIR}"
           printf 'WALLY_STORE_PATH=%s/wally-runner.dets\\n' "${DATA_ROOT}"
           printf 'WALLY_WORK_DIR=%s\\n' "${WORK_DIR}"
           printf 'WALLY_OCI_RUNTIME=auto\\n'
           printf 'RELEASE_DISTRIBUTION=none\\n'
           printf 'RELEASE_TMP=%s\\n' "${TMP_RUN_DIR}"
-          if [ -x /usr/local/bin/wally-step-helper ] && id -u wally-step >/dev/null 2>&1; then
+          if [ "${STEP_ISOLATION_OK}" -eq 1 ]; then
             printf 'WALLY_STEP_USER=wally-step\\n'
           else
             printf 'WALLY_STEP_USER=\\n'
@@ -755,21 +764,50 @@ defmodule WallyWest.RunnerInstaller do
     EXTRACTED_REL_DIR="$(dirname "$(dirname "${REL_BIN}")")"
     EXTRACTED_ROOT_DIR="$(dirname "${EXTRACTED_REL_DIR}")"
 
-    if ! id -u wally-step >/dev/null 2>&1; then
-      if command -v useradd >/dev/null 2>&1; then
-        useradd --system --no-create-home --shell /bin/sh wally-step 2>/dev/null || true
-      elif command -v adduser >/dev/null 2>&1; then
-        adduser -S -D -H -s /bin/sh wally-step 2>/dev/null || true
+    ensure_system_account() {
+      local acct="$1"
+      local home_arg="$2"
+      if ! getent group "${acct}" >/dev/null 2>&1; then
+        if command -v groupadd >/dev/null 2>&1; then
+          groupadd --system "${acct}" 2>/dev/null || true
+        elif command -v addgroup >/dev/null 2>&1; then
+          addgroup -S "${acct}" 2>/dev/null || true
+        fi
       fi
+      if ! id -u "${acct}" >/dev/null 2>&1; then
+        if command -v useradd >/dev/null 2>&1; then
+          useradd --system --gid "${acct}" --home-dir "${home_arg}" --no-create-home --shell /bin/sh "${acct}" 2>/dev/null || \\
+            useradd --system --no-create-home --shell /bin/sh "${acct}" 2>/dev/null || true
+        elif command -v adduser >/dev/null 2>&1; then
+          adduser -S -D -H -G "${acct}" -h "${home_arg}" -s /bin/sh "${acct}" 2>/dev/null || \\
+            adduser -S -D -H -s /bin/sh "${acct}" 2>/dev/null || true
+        fi
+      fi
+    }
+
+    ensure_system_account "wally" "${INSTALL_DIR}"
+    ensure_system_account "wally-step" "/nonexistent"
+
+    if getent group docker >/dev/null 2>&1 && id -u wally >/dev/null 2>&1; then
+      usermod -aG docker wally 2>/dev/null || addgroup wally docker 2>/dev/null || true
     fi
 
     if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
       systemctl stop wally-runner.service 2>/dev/null || true
-    elif [ -f "${DATA_ROOT}/runner.pid" ]; then
-      kill "$(cat "${DATA_ROOT}/runner.pid")" 2>/dev/null || true
+    else
+      [ -f "${DATA_ROOT}/runner.pid" ] && kill "$(cat "${DATA_ROOT}/runner.pid")" 2>/dev/null || true
+      command -v pkill >/dev/null 2>&1 && pkill -f "${INSTALL_DIR}/release" 2>/dev/null || true
+    fi
+
+    RUNNER_USER="root"
+    RUNNER_GROUP="root"
+    if id -u wally >/dev/null 2>&1; then
+      RUNNER_USER="wally"
+      RUNNER_GROUP="$(id -gn wally 2>/dev/null || echo wally)"
     fi
 
     mkdir -p "${INSTALL_DIR}" "${WORK_DIR}" "${TMP_RUN_DIR}"
+    chown "${RUNNER_USER}:${RUNNER_GROUP}" "${INSTALL_DIR}" "${DATA_ROOT}" "${WORK_DIR}" "${TMP_RUN_DIR}"
     chmod 0755 "${INSTALL_DIR}" "${DATA_ROOT}"
     chmod 1777 "${WORK_DIR}"
     chmod 0700 "${TMP_RUN_DIR}"
@@ -777,10 +815,10 @@ defmodule WallyWest.RunnerInstaller do
 
     rm -rf "${INSTALL_DIR}/release.new"
     mv "${EXTRACTED_REL_DIR}" "${INSTALL_DIR}/release.new"
-    chown -R 0:0 "${INSTALL_DIR}/release.new"
 
     umask 077
     head -c 32 /dev/urandom | base64 | tr -d '\\r\\n' > "${INSTALL_DIR}/release.new/releases/COOKIE"
+    chown -R "${RUNNER_USER}:${RUNNER_GROUP}" "${INSTALL_DIR}/release.new"
     chmod 0400 "${INSTALL_DIR}/release.new/releases/COOKIE"
 
     rm -rf "${INSTALL_DIR}/release.prev"
@@ -790,11 +828,21 @@ defmodule WallyWest.RunnerInstaller do
     mv "${INSTALL_DIR}/release.new" "${INSTALL_DIR}/release"
     rm -rf "${INSTALL_DIR}/release.prev"
 
-    if [ -f "${EXTRACTED_ROOT_DIR}/bin/wally-step-helper" ] && [ ! -f /usr/local/bin/wally-step-helper ]; then
-      install -m 0750 -o 0 -g 0 "${EXTRACTED_ROOT_DIR}/bin/wally-step-helper" /usr/local/bin/wally-step-helper
+    if [ -f "${EXTRACTED_ROOT_DIR}/bin/wally-step-helper" ] && { [ ! -f /usr/local/bin/wally-step-helper ] || [ ! -d /opt/wally-west ]; }; then
+      if [ "${RUNNER_USER}" = "wally" ]; then
+        install -m 04750 -o 0 -g "${RUNNER_GROUP}" "${EXTRACTED_ROOT_DIR}/bin/wally-step-helper" /usr/local/bin/wally-step-helper
+      else
+        install -m 0750 -o 0 -g 0 "${EXTRACTED_ROOT_DIR}/bin/wally-step-helper" /usr/local/bin/wally-step-helper
+      fi
     fi
     if [ -f "${EXTRACTED_ROOT_DIR}/bin/wally" ] && [ ! -f /usr/local/bin/wally ]; then
       install -m 0755 -o 0 -g 0 "${EXTRACTED_ROOT_DIR}/bin/wally" /usr/local/bin/wally
+    fi
+
+    if [ "${RUNNER_USER}" = "wally" ] && [ -x /usr/local/bin/wally-step-helper ] && id -u wally-step >/dev/null 2>&1; then
+      if su -s /bin/sh wally -c '/usr/local/bin/wally-step-helper exec wally-step true' >/dev/null 2>&1; then
+        STEP_ISOLATION_OK=1
+      fi
     fi
 
     cat > "${INSTALL_DIR}/uninstall.sh" <<UNINST
@@ -807,6 +855,8 @@ defmodule WallyWest.RunnerInstaller do
       systemctl daemon-reload 2>/dev/null || true
     fi
     [ -f "${DATA_ROOT}/runner.pid" ] && kill "\\$(cat "${DATA_ROOT}/runner.pid")" 2>/dev/null || true
+    command -v pkill >/dev/null 2>&1 && pkill -f "${INSTALL_DIR}/release" 2>/dev/null || true
+    [ -d /opt/wally-west ] || rm -f /usr/local/bin/wally-step-helper
     rm -rf "${INSTALL_DIR}" "${ENV_FILE}" "${DATA_ROOT}"
     printf '[wally-runner] Runner desinstalado com sucesso.\\n'
     UNINST
@@ -823,8 +873,8 @@ defmodule WallyWest.RunnerInstaller do
 
     [Service]
     Type=simple
-    User=root
-    Group=root
+    User=${RUNNER_USER}
+    Group=${RUNNER_GROUP}
     WorkingDirectory=${INSTALL_DIR}
     EnvironmentFile=${ENV_FILE}
     ExecStart=${INSTALL_DIR}/release/bin/wally_west start
@@ -838,13 +888,20 @@ defmodule WallyWest.RunnerInstaller do
       systemctl daemon-reload
       systemctl enable --now wally-runner.service >/dev/null
     else
-      log "systemd ausente; iniciando runner em modo daemon supervisionado..."
+      log "systemd ausente; iniciando runner em modo daemon supervisionado (${RUNNER_USER})..."
+      touch "${DATA_ROOT}/runner.log"
+      chown "${RUNNER_USER}:${RUNNER_GROUP}" "${DATA_ROOT}/runner.log"
+      chmod 0600 "${DATA_ROOT}/runner.log"
       (
         set -a
         # shellcheck disable=SC1090
         . "${ENV_FILE}"
         set +a
-        nohup "${INSTALL_DIR}/release/bin/wally_west" start >"${DATA_ROOT}/runner.log" 2>&1 &
+        if [ "${RUNNER_USER}" != "root" ] && command -v su >/dev/null 2>&1; then
+          nohup su -m -s /bin/sh "${RUNNER_USER}" -c "cd '${INSTALL_DIR}' && export HOME='${INSTALL_DIR}' USER='${RUNNER_USER}' LOGNAME='${RUNNER_USER}' && exec '${INSTALL_DIR}/release/bin/wally_west' start" >"${DATA_ROOT}/runner.log" 2>&1 &
+        else
+          nohup "${INSTALL_DIR}/release/bin/wally_west" start >"${DATA_ROOT}/runner.log" 2>&1 &
+        fi
         echo "$!" > "${DATA_ROOT}/runner.pid"
       )
     fi
