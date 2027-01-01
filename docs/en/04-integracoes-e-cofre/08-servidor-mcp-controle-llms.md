@@ -12,17 +12,17 @@ version: "0.9.0"
 
 The **`#/mcp`** station (`WallyWest.Mcp`, `POST /api/v1/mcp`, `GET/PUT /api/v1/mcp/config`, and `./bin/wally mcp`) embeds a **Model Context Protocol** server directly inside the BEAM controller so AI coding agents (Claude Code, Cursor, VS Code Copilot, and Google Antigravity) can inspect, diagnose, author, and operate CI/CD pipelines under RBAC/ACL enforcement, live operational permission rings (`WALLY_MCP_MODE`), and **Segregation of Duties (`SoD`)**.
 
-The server speaks stateless **JSON-RPC 2.0 Streamable HTTP** (`POST /api/v1/mcp`, negotiating protocol revision `"2025-03-26"` by default and `"2024-11-05"`, supporting JSON-RPC batches up to `64` messages, returning `202` with an empty body for notifications, requiring `Content-Type: application/json` `415`, setting `Cache-Control: no-store`, and rejecting cross-site cookie calls with `403 FORBIDDEN_CROSS_SITE`). For desktop editors that launch a local subprocess, `./bin/wally mcp` provides a zero-dependency `stdio` bridge to the authenticated HTTP endpoint.
+The server speaks **JSON-RPC 2.0 Streamable HTTP** (`POST /api/v1/mcp` for request/response calls and `GET /api/v1/mcp` with `Accept: text/event-stream` for proactive SSE streaming of `notifications/wally/run_status` and `notifications/wally/gate_waiting`, negotiating protocol revision `"2025-03-26"` by default and `"2024-11-05"`, supporting JSON-RPC batches up to `64` messages, returning `202` with an empty body for notifications, requiring `Content-Type: application/json` `415`, setting `Cache-Control: no-store`, and rejecting cross-site cookie calls with `403 FORBIDDEN_CROSS_SITE`). For desktop editors that launch a local subprocess, `./bin/wally mcp` provides a zero-dependency `stdio` bridge to the authenticated HTTP endpoint.
 
 ```mermaid
 flowchart LR
-    Agent["Claude Code / Cursor / VS Code / Antigravity"] -->|"Streamable HTTP (/api/v1/mcp) or stdio (wally mcp)"| Router["WallyWest.Router (IAM + Anti-CSRF + No-Store)"]
+    Agent["Claude Code / Cursor / VS Code / Antigravity"] -->|"Streamable HTTP (POST + GET SSE /api/v1/mcp) or stdio (wally mcp)"| Router["WallyWest.Router (IAM + Anti-CSRF + No-Store)"]
     Station["#/mcp Station (JSON-RPC Probe + Active Ring)"] -->|"GET/PUT /api/v1/mcp/config"| Gov["WALLY_MCP_MODE Governance (DETS + :persistent_term)"]
-    Router --> Mcp["WallyWest.Mcp (14 Tools + 4 Resources + 3 Prompts)"]
+    Router --> Mcp["WallyWest.Mcp (15 Tools + 4 Resources + 3 Prompts + SSE)"]
     Gov --> Mcp
-    Mcp -->|"Ring 1: read_only (Zero-Leak)"| Obs["Status, Pipelines, Runs 404, Diagnose, Secret Names"]
-    Mcp -->|"Ring 2: author_only (:pipelines_write)"| Auth["Schema, Lint, Catalogs, Save Pipeline (409 GITOPS_READONLY)"]
-    Mcp -->|"Ring 3: full (:runs_operate + SoD Gate)"| Ops["Trigger Run, Cancel Run, Decide Approval (author != approver)"]
+    Mcp -->|"Ring 1: read_only (11/15 Zero-Leak)"| Obs["Status, Pipelines, Runs 404, Diagnose, DAG Dry-Run Simulation"]
+    Mcp -->|"Ring 2: author_only (12/15 :pipelines_write)"| Auth["Schema, Lint, Catalogs, Save Pipeline (409 GITOPS_READONLY)"]
+    Mcp -->|"Ring 3: full (15/15 :runs_operate + SoD Gate)"| Ops["Trigger Run, Cancel Run, Decide Approval (author != approver)"]
 ```
 
 ## Using the `#/mcp` Station in the Web Console
@@ -68,9 +68,9 @@ Rather than granting unrestricted mutation rights to every connected MCP client,
 
 | Mode (`WALLY_MCP_MODE`) | Enabled Tools (`tools_enabled_count`) | Permitted Scope for AI Agents | Blocked Tools (`403 MCP_MODE_FORBIDDEN`) |
 | :--- | :---: | :--- | :--- |
-| `read_only` | `10 / 14` | Fleet observability, failed-run root-cause analysis (`wally_diagnose_run`), zero-leak secret name lookup, schema/catalog inspection, and non-mutating `wally_lint_pipeline` validation. | `wally_save_pipeline`, `wally_trigger_run`, `wally_cancel_run`, and `wally_decide_approval`. |
-| `author_only` | `11 / 14` | Everything in `read_only` plus audited Studio pipeline creation and updates via `wally_save_pipeline` (enforcing `:pipelines_write` and `409 GITOPS_READONLY`). | `wally_trigger_run`, `wally_cancel_run`, and `wally_decide_approval`. |
-| `full` *(default)* | `14 / 14` | Everything in `author_only` plus manual run dispatch (`wally_trigger_run`), run cancellation (`wally_cancel_run`), and manual approval gate decisions (`wally_decide_approval` under SoD). | None blocked by mode; IAM, per-pipeline ACL, and SoD gates remain strictly enforced. |
+| `read_only` | `11 / 15` | Fleet observability, failed-run root-cause analysis (`wally_diagnose_run`), zero-leak secret name lookup, schema/catalog inspection, `wally_lint_pipeline` validation, and `wally_simulate_dag` pre-flight dry-runs. | `wally_save_pipeline`, `wally_trigger_run`, `wally_cancel_run`, and `wally_decide_approval`. |
+| `author_only` | `12 / 15` | Everything in `read_only` plus audited Studio pipeline creation and updates via `wally_save_pipeline` (enforcing `:pipelines_write` and `409 GITOPS_READONLY`). | `wally_trigger_run`, `wally_cancel_run`, and `wally_decide_approval`. |
+| `full` *(default)* | `15 / 15` | Everything in `author_only` plus manual run dispatch (`wally_trigger_run`), run cancellation (`wally_cancel_run`), and manual approval gate decisions (`wally_decide_approval` under SoD). | None blocked by mode; IAM, per-pipeline ACL, and SoD gates remain strictly enforced. |
 
 ### Configuration Precedence and Environment Lock
 
@@ -92,7 +92,7 @@ curl -fsS -X PUT http://127.0.0.1:8390/api/v1/mcp/config \
   -d '{"mode": "read_only"}'
 ```
 
-## Complete Matrix of the 14 MCP Tools Across the 3 Security Rings
+## Complete Matrix of the 15 MCP Tools Across the 3 Security Rings
 
 Every MCP tool executes under the caller's authenticated principal (`LocalBearer`, `OIDC / JWKS`, or `Salus IAM PQC`) and never reads decrypted secret values or `sha256_prefix` digests from the `AES-256-GCM` vault.
 
@@ -112,6 +112,7 @@ Every MCP tool executes under the caller's authenticated principal (`LocalBearer
 | :--- | :--- | :--- | :--- |
 | `wally_get_schema` | `read_only` · `:read` | `{}` | Returns the official Draft 2020-12 JSON Schema for `.wally.json`. |
 | `wally_lint_pipeline` | `read_only` · `:read` | `pipeline` (object or JSON/JSONC string) or `content` | Validates strict contract keys (`UNKNOWN_*_FIELD`), Kahn DAG acyclicity, bounds, and `WALLY_INPUT_*` bindings without persisting. |
+| `wally_simulate_dag` | `read_only` · `:read` + `acl.read` | `content` (or `pipeline`) OR `pipeline_id`, `runner_cost_per_minute_usd` *(default `0.008`)*, `workspace_id` *(default `"default"`)* | **Zero-side-effect dry-run**: expands `strategy.matrix` and templates, computes topological execution `waves`, estimates `critical_path_p50_ms` / `critical_path_p95_ms` from ACL-filtered historical telemetry, flags `unmatched_runs_on` tags without online runners, and calculates `estimated_compute_minutes` and `estimated_cost_usd`. |
 | `wally_list_plugins` | `read_only` · `:read` | `category` *(optional)*, `source` (`all \| builtin \| custom`) | Lists available DAG Step Actions (`uses: name@version`) and their typed `WALLY_INPUT_*` schemas. |
 | `wally_list_marketplace` | `read_only` · `:read` | `lang` (`pt-BR \| en`), `category` *(optional)*, `q` *(optional)* | Lists the 6 official Marketplace blueprints with referenced plugins and required vault secret names. |
 | `wally_get_marketplace_blueprint` | `read_only` · `:read` | `slug` *(required)*, `lang` (`pt-BR \| en`) | Returns the full ready-to-run `.wally.json` definition for the requested blueprint `slug`. |
@@ -231,3 +232,11 @@ Alongside the 14 tools, `WallyWest.Mcp` serves `resources/list`, `resources/temp
 | Prompt | `author_ci_pipeline` | Guided workflow to author an idiomatic `.wally.json` (`stack`, `deploy_target`) reusing curated plugins and validating via `wally_lint_pipeline` before `wally_save_pipeline`. |
 | Prompt | `harden_pipeline_secops` | DevSecOps workflow to harden an existing `pipeline_id` with `sbom-cyclonedx@1`, `secops-cve-scan@1`, `oci-hardened-build@1`, isolated OCI networking, and an SoD manual gate. |
 | Prompt | `troubleshoot_failed_run` | Structured SRE root-cause workflow for a failed `run_id` combining `wally_system_status`, `wally_diagnose_run`, and `wally_list_secret_names` with zero secret exposure. |
+
+## Proactive SSE Notifications (`GET /api/v1/mcp`) and `wally_simulate_dag` Pre-Flight Dry-Runs (`v1.2.0`)
+
+In `v1.2.0` (`Issue #11`), MCP clients supporting Streamable HTTP `2025-03-26` can open an authenticated Server-Sent Events stream at `GET /api/v1/mcp` by sending `Accept: text/event-stream` (`GET /api/v1/mcp` requests without `Accept: text/event-stream` continue returning `405 METHOD_NOT_ALLOWED` with `Allow: POST` and server discovery metadata).
+
+- **`notifications/wally/run_status`**: pushed on `run_updated` transitions and terminal step completions (`succeeded`, `failed`, `cancelled`), filtered through `WallyWest.Acl.sse_allowed?/3` without streaming raw `job_log` chunks.
+- **`notifications/wally/gate_waiting`**: pushed immediately whenever a job enters `waiting_approval`, carrying `job_id`, `run_id`, `pipeline_id`, `workspace_id`, `step_key`, `environment`, and `approval` policy metadata so agents can alert the designated human reviewer under SoD.
+- **Pre-Flight Dry-Run with `wally_simulate_dag`**: before saving or dispatching a large matrix pipeline, agents call `wally_simulate_dag` inside the `read_only` ring to verify matrix cell expansion (`matrix_groups`), detect `runs_on` tags with zero matching online runners (`unmatched_runs_on`), and forecast P50/P95 critical-path duration and USD cost with zero queue mutations.

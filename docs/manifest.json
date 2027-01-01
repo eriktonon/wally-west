@@ -163,7 +163,7 @@
     {
       "slug": "roadmap-limites-e-features",
       "title": "Roadmap, limites e features ainda não suportadas",
-      "summary": "Matriz sincronizada das ondas entregues (v0.9.0 multi-arch linux/amd64 + linux/arm64, v1.0.0 Cluster HA PostgreSQL 16 + Pre-Signed S3 + KEDA, v1.1.0 WebSocket /runners/stream, OIDC Workload Identity + Cosign/SLSA L3 e strategy.matrix / DAGs dinâmicos / workflows reutilizáveis) versus o roadmap v1.2.0.",
+      "summary": "Matriz sincronizada das ondas entregues (v0.9.0 multi-arch, v1.0.0 Cluster HA PostgreSQL 16 + Pre-Signed S3 + KEDA, v1.1.0 WebSocket /runners/stream, OIDC Workload Identity + Cosign/SLSA L3 e strategy.matrix, e v1.2.0 Workspaces Multi-Tenant + Fair-Share WFQ + Ambientes Protegidos, Plugin SDK OCI/Ed25519 + plugin:storage e MCP SSE + wally_simulate_dag).",
       "category": "operacao-e-deploy",
       "order": 7,
       "file": "02-operacao-e-deploy/roadmap-limites-e-features.md",
@@ -194,6 +194,24 @@
         "aws-sts",
         "cosign",
         "zero-secret"
+      ]
+    },
+    {
+      "slug": "workspaces-ambientes-protegidos-e-fair-share",
+      "title": "Workspaces Multi-Tenant, Ambientes Protegidos e Escalonamento Fair-Share",
+      "summary": "Workspace default transparente no Dia 0, isolamento /api/v1/workspaces/:slug/* com AAD AES-256-GCM por workspace_id, tuplas Salus IAM Zanzibar + grupos OIDC, cotas mensais FinOps, scheduler Weighted Fair-Queueing (critical-hotfix, normal, batch-nightly) e Ambientes Protegidos com allowed_branches, freeze, cooldown, gate SoD e ledger de 50 deploys.",
+      "category": "operacao-e-deploy",
+      "order": 9,
+      "file": "02-operacao-e-deploy/workspaces-ambientes-protegidos-e-fair-share.md",
+      "reading_minutes": 9,
+      "related_route": "#/pipelines",
+      "related_label": "Abrir Catálogo de Pipelines",
+      "tags": [
+        "workspaces",
+        "multi-tenant",
+        "fair-share",
+        "environments",
+        "zanzibar"
       ]
     },
     {
@@ -540,7 +558,7 @@
     {
       "slug": "servidor-mcp-controle-llms",
       "title": "Servidor MCP e Control Plane Seguro para LLMs",
-      "summary": "Estação #/mcp (POST /api/v1/mcp, GET/PUT /api/v1/mcp/config e wally mcp), governança WALLY_MCP_MODE (read_only, author_only, full), matriz das 14 tools com Gate SoD, 4 resources wally://* e snippets para Claude Code, Cursor, VS Code e Antigravity.",
+      "summary": "Estação #/mcp (POST /api/v1/mcp, streaming SSE GET /api/v1/mcp, GET/PUT /api/v1/mcp/config e wally mcp), governança WALLY_MCP_MODE (read_only, author_only, full), matriz das 15 tools incluindo simulação dry-run wally_simulate_dag e Gate SoD, 4 resources wally://* e snippets para Claude Code, Cursor, VS Code e Antigravity.",
       "category": "integracoes-e-cofre",
       "order": 8,
       "file": "04-integracoes-e-cofre/08-servidor-mcp-controle-llms.md",
@@ -558,7 +576,7 @@
     {
       "slug": "sdk-plugins-acoplamento-codigo",
       "title": "SDK de Plugins em Camadas (Acoplamento de Código)",
-      "summary": "SDK de Plugins CI/CD-First 100% desabilitado no Dia 0 (#/plugins: Catálogo & Instalados e Desenvolver), Camada 1 zero-daemon (3 plugins nativos .tgz) + Camada 2 (/api/v1/x/<id>/*, STS Ed25519 + JWKS, wally_plg_ + OBO, 7 permissões e pin_to_menu: false).",
+      "summary": "SDK de Plugins CI/CD-First 100% desabilitado no Dia 0 (#/plugins), Camada 1 zero-daemon (3 plugins nativos .tgz) + Camada 2 (/api/v1/x/<id>/*, STS Ed25519 + JWKS, wally_plg_ + OBO), 8 permissões incluindo plugin:storage KV CAS (<= 1 MiB/chave, <= 32 MiB/plugin), pull OCI pinado @sha256: + assinatura Ed25519 (WALLY_PLUGIN_TRUSTED_PUBKEYS) e papel wally:plugins:install.",
       "category": "integracoes-e-cofre",
       "order": 9,
       "file": "04-integracoes-e-cofre/09-sdk-plugins-acoplamento-codigo.md",

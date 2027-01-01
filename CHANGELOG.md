@@ -4,6 +4,23 @@
 ## English
 All notable changes to Wally West are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+### [1.2.0] - 2026-12-31
+
+Delivers Multi-Tenant Governance, Plugin SDK v1.0 OCI Supply Chain, and MCP Pre-Flight Simulation (`Issues #10, #11`). Multi-team clusters gain isolated Workspaces with Weighted Fair-Queueing (`WFQ`), Protected Deployment Environments with branch allowlists, freeze windows, and a 50-entry deployment ledger, `@sha256:`-pinned OCI Artifact plugin pulls with pre-extraction Ed25519 signature verification, quota-bounded `plugin:storage` CAS KV, proactive MCP SSE notifications, and the `wally_simulate_dag` dry-run analyzer (`34/34` bilingual `#/docs` guides).
+
+#### Added
+
+- Multi-tenant `WallyWest.Workspaces` (`default` workspace on Day 0, `/api/v1/workspaces/:slug/*`, `X-Wally-Workspace`, Start-Time Weighted Fair-Queueing across `critical-hotfix`, `normal`, and `batch-nightly` priority classes, `max_concurrent_slots`, `monthly_minutes_quota` FinOps enforcement, `shared | dedicated` runner policies, and Salus IAM Zanzibar `workspace:<slug>#<relation>@user:<id>` + OIDC group mapping) (`Issue #10`).
+- Named Protected Deployment Environments (`WallyWest.Environments`, `allowed_branches` globs, `locked` / `freeze_until` change-freeze windows, post-deploy `cooldown_seconds`, automatic `forbid_trigger_author: true` SoD approval gate enrichment, and a `50`-entry deployment ledger tracking `active_deployment` and `rollback_revision`) (`Issue #10`).
+- OCI Distribution Spec v2 plugin pull (`WallyWest.PluginOci.pull_package_tarball/2` and `PluginHost.install_from_oci/2` for `oci://<registry>/<repo>[:<tag>]@sha256:<64-hex>` up to `16 MiB` with `WWW-Authenticate: Bearer` token exchange and `WALLY_PLUGIN_OCI_AUTH`) plus pre-extraction Ed25519 package signature verification (`WALLY_PLUGIN_TRUSTED_PUBKEYS`, `WALLY_PLUGIN_REQUIRE_SIGNATURE`, `org.wallywest.plugin.signature.ed25519`) (`Issue #11`).
+- Quota-bounded per-plugin Key-Value storage (`WallyWest.PluginStorage`, `plugin:storage` permission, `<= 1 MiB` per key, `<= 32 MiB` per plugin, `etag` CAS `If-Match` / `If-None-Match: *` -> `412`, dual `:dets` `0600` + PostgreSQL `wally_plugin_kv` transactions, and automatic purge on `uninstall`) and dedicated `wally:plugins:install` RBAC scope (`Issue #11`).
+- Proactive MCP Server-Sent Events notifications on `GET /api/v1/mcp` (`Accept: text/event-stream`, emitting ACL-filtered `notifications/wally/run_status` and `notifications/wally/gate_waiting`) and the 15th MCP tool `wally_simulate_dag` (`min_mode: "read_only"`, computing topological `waves`, `matrix_groups`, historical `critical_path_p50_ms` / `critical_path_p95_ms`, `unmatched_runs_on`, and `estimated_cost_usd`) (`Issue #11`).
+- Bilingual `#/docs` guide `workspaces-ambientes-protegidos-e-fair-share` and updated Plugin SDK, MCP, and Roadmap guides in English and Portuguese (`34/34` manifest parity).
+
+#### Security
+
+- Bound `AES-256-GCM` secret ciphertexts to `workspace_id` via contextual AAD to prevent cross-workspace ciphertext transplant, enforced `404` anti-enumeration on unauthorized workspace queries, rejected unpinned `oci://` plugin digests (`422 unpinned_oci_digest`) and SSRF targets (`169.254.169.254`/loopback/RFC1918 unless listed in `WALLY_PLUGIN_OCI_ALLOW_PRIVATE_REGISTRIES`), and verified Ed25519 package signatures before inflating any `.tgz` bytes.
+
 ### [1.1.0] - 2026-12-31
 
 Delivers the Elastic Fleet, Zero-Secret Supply Chain, and Dynamic DAG Compiler wave (`Issues #7, #8, #9`). Remote workers now connect over a persistent multiplexed WebSocket stream with credit-based log backpressure, while pipelines gain native OIDC Workload Identity (`RS256` + `EdDSA`), keyless Cosign/SLSA L3 attestations, declarative `strategy.matrix`, bounded `.wally.child.json` monorepo subgraphs, SHA/tag-pinned cross-repository reusable workflows, and read-only organizational Marketplace catalog federation (`33/33` bilingual `#/docs` guides).
@@ -106,6 +123,23 @@ Workload OIDC tokens and dynamic DAG mutations enforce strict least-privilege de
 ## Português (PT-BR)
 
 Todas as alterações relevantes do Wally West são documentadas neste arquivo. O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o projeto adota [Versionamento Semântico](https://semver.org/lang/pt-BR/).
+
+### [1.2.0] - 2026-12-31
+
+Entrega Governança Multi-Tenant, Supply Chain OCI/Ed25519 do Plugin SDK v1.0 e Simulação Pre-Flight no MCP (`Issues #10, #11`). Clusters compartilhados passam a contar com Workspaces isolados sob escalonamento Weighted Fair-Queueing (`WFQ`), Ambientes Protegidos de Deploy com allowlist de branches, janelas de freeze e ledger de 50 deploys, pull de plugins OCI pinados por `@sha256:` com verificação Ed25519 pré-extração, KV `plugin:storage` com cotas e CAS por `etag`, notificações SSE proativas no MCP e a tool dry-run `wally_simulate_dag` (`34/34` guias bilíngues em `#/docs`).
+
+#### Adicionado
+
+- Workspaces Multi-Tenant (`WallyWest.Workspaces`, workspace `default` transparente no Dia 0, `/api/v1/workspaces/:slug/*`, `X-Wally-Workspace`, scheduler Start-Time Weighted Fair-Queueing com prioridades `critical-hotfix`, `normal` e `batch-nightly`, `max_concurrent_slots`, cota mensal FinOps `monthly_minutes_quota`, política `shared | dedicated` de runners e mapeamento nativo a tuplas Salus IAM Zanzibar `workspace:<slug>#<relation>@user:<id>` + grupos OIDC) (`Issue #10`).
+- Ambientes Protegidos de Deploy (`WallyWest.Environments`, globs `allowed_branches`, janelas de congelamento `locked` / `freeze_until`, `cooldown_seconds` pós-deploy, enriquecimento automático de gate SoD com `forbid_trigger_author: true` e ledger dos últimos `50` deploys rastreando `active_deployment` e `rollback_revision`) (`Issue #10`).
+- Pull OCI Distribution Spec v2 de pacotes de plugins (`WallyWest.PluginOci.pull_package_tarball/2` e `PluginHost.install_from_oci/2` para `oci://<registry>/<repo>[:<tag>]@sha256:<64-hex>` até `16 MiB` com challenge `WWW-Authenticate: Bearer` e `WALLY_PLUGIN_OCI_AUTH`) somado à verificação criptográfica Ed25519 pré-extração (`WALLY_PLUGIN_TRUSTED_PUBKEYS`, `WALLY_PLUGIN_REQUIRE_SIGNATURE`, `org.wallywest.plugin.signature.ed25519`) (`Issue #11`).
+- Armazenamento Key-Value isolado por plugin (`WallyWest.PluginStorage`, permissão `plugin:storage`, `<= 1 MiB` por chave, `<= 32 MiB` por plugin, CAS otimista via `etag` `If-Match` / `If-None-Match: *` -> `412`, persistência dual `:dets` `0600` + PostgreSQL `wally_plugin_kv` transacional e purga automática no `uninstall`) e escopo RBAC dedicado `wally:plugins:install` (`Issue #11`).
+- Streaming SSE proativo no MCP em `GET /api/v1/mcp` (`Accept: text/event-stream`, emitindo `notifications/wally/run_status` e `notifications/wally/gate_waiting` filtradas pela ACL) e 15ª tool MCP `wally_simulate_dag` (`min_mode: "read_only"`, calculando `waves` topológicas, `matrix_groups`, caminho crítico histórico `critical_path_p50_ms` / `critical_path_p95_ms`, `unmatched_runs_on` e `estimated_cost_usd`) (`Issue #11`).
+- Novo guia bilíngue `workspaces-ambientes-protegidos-e-fair-share` e atualização dos guias de Plugin SDK, MCP e Roadmap em inglês e português (`34/34` artigos em paridade no manifesto).
+
+#### Segurança
+
+- Vinculação criptográfica dos segredos `AES-256-GCM` ao `workspace_id` via AAD contextual impedindo transplante de ciphertexts entre tenants, anti-enumeração `404` em workspaces não autorizados, recusa de referências `oci://` sem digest pinado (`422 unpinned_oci_digest`) e de destinos SSRF (`169.254.169.254`/loopback/RFC1918 salvo `WALLY_PLUGIN_OCI_ALLOW_PRIVATE_REGISTRIES`), e validação Ed25519 antes de inflar qualquer byte do tarball `.tgz`.
 
 ### [1.1.0] - 2026-12-31
 

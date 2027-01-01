@@ -112,13 +112,13 @@ On initial boot (when `plugins.json` does not exist yet and `WALLY_SEED_BUNDLED_
   --no-pin-to-menu
 ```
 
-## `wally-plugin.json` v1 Manifest and 7-Permission Enum
+## `wally-plugin.json` v1 Manifest and 8-Permission Enum
 
 `wally-plugin.json` lives at the root of the `.tgz` archive in UTF-8 plain JSON (no comments), `<= 64 KiB`, validated against `priv/schemas/wally-plugin.v1.schema.json`. Unknown keys are rejected (`additionalProperties: false`).
 
 Packages are **closed**: every file besides the manifest must appear in `frontend.entry` or `frontend.assets[]` with its exact SHA-256 digest. Allowed file extensions are `.js`, `.css`, `.json`, `.svg`, `.png`, `.jpg`, `.webp`, `.woff2`, and `.txt`. `.html`, `.mjs`, `.wasm`, dotfiles, symlinks, and hardlinks are rejected during three-phase extraction (`WallyWest.PluginPackageExtract` using bounded `:zlib.safeInflate/2`).
 
-### Closed Enum of 7 Permissions (`permissions`)
+### Closed Enum of 8 Permissions (`permissions`)
 
 | Permission | Internal Mapping | Scope and Rules |
 | :--- | :--- | :--- |
@@ -126,11 +126,28 @@ Packages are **closed**: every file besides the manifest must appear in `fronten
 | `runs:read` | `:read` | Read runs and jobs for visible pipelines (excludes log bodies and artifacts). |
 | `runs:logs:read` | `:read` | Read pre-redacted (`[redacted]`) logs; also requires `runs:read`. Denied with `403 obo_required` under `plugin_key` without OBO. |
 | `runs:artifacts:read` | `:read` | List and read job artifacts (`GET /api/v1/jobs/:id/artifacts` and `GET /api/v1/jobs/:id/artifacts/:filename`) via `sdk.fetch()` in Layer 1 or `wally_plg_` in Layer 2 (requiring a valid `X-Wally-On-Behalf-Of` header under `plugin_key`, returning `403 obo_required` otherwise). |
-| `runs:trigger` | `:runs_operate` | Only write privilege. Requires valid OBO from plugin backends (`403 obo_required` without OBO), preserves human `triggered_by`, and enforces Segregation of Duties (`forbid_trigger_author`). |
+| `runs:trigger` | `:runs_operate` | Only run-operation privilege. Requires valid OBO from plugin backends (`403 obo_required` without OBO), preserves human `triggered_by`, and enforces Segregation of Duties (`forbid_trigger_author`). |
 | `runners:read` | `:read` | Read runner fleet status (excludes `wally_rnr_*` tokens). |
 | `events:read` | `:read` | Subscribe to `run_created`, `run_started`, `run_finished`, `approval_pending`, and `pipeline_updated` events (SSE in frontend or HMAC webhook in backend). |
+| `plugin:storage` | Isolated Plugin KV (`WallyWest.PluginStorage`) | Per-plugin `{plugin_id, key}` Key-Value storage (`<= 1 MiB` per key, `<= 32 MiB` quota per plugin, optimistic CAS via `etag` / `If-Match` / `If-None-Match: *` -> `412`) available to Layer 1 and Layer 2 (`Bearer wally_plg_*`) across `:dets` (`0600`) and `:postgres` (`wally_plugin_kv`), purged automatically on `uninstall`. |
 
-`plugin:storage` is reserved and rejected in `v0.9.0` with `422 permission_reserved` (scheduled for review in `v1.0.0+`). Any permission mapping to `:vault_manage`, `:iam_admin`, `:pipelines_write`, or `:token_api` is absent from the enum and fails with `422 permission_unknown`.
+Any permission mapping to `:vault_manage`, `:iam_admin`, `:pipelines_write`, or `:token_api` is absent from the enum and fails with `422 permission_unknown`.
+
+### OCI Artifact Pull, Ed25519 Package Signing, and `wally:plugins:install` (`v1.2.0`)
+
+Starting in `v1.2.0` (`Issue #11`), alongside offline `.tgz` uploads, `WallyWest.PluginHost` and `WallyWest.PluginOci` support direct pulls from OCI Distribution Spec v2 registries (`GHCR`, `Harbor`, `Docker Hub`), pre-extraction Ed25519 cryptographic signature verification, and dedicated installation RBAC:
+
+1. **Immutable OCI Digest Pinning (`oci://...@sha256:<64-hex>`)**:
+   - Accepts `oci://<registry>/<repository>@sha256:<64-hex>` or `oci://<registry>/<repository>:<tag>@sha256:<64-hex>` (`.tgz` layer blob capped at `16 MiB`).
+   - Any reference missing `@sha256:<64-hex>` fails closed with `422 unpinned_oci_digest`.
+   - The anti-SSRF validator blocks `169.254.169.254` / cloud IMDS unconditionally, enforces `https://` on public registries, and permits loopback or RFC 1918 private registries only when listed in `WALLY_PLUGIN_OCI_ALLOW_PRIVATE_REGISTRIES` (handling `WWW-Authenticate: Bearer` token challenges and optional `WALLY_PLUGIN_OCI_AUTH` credentials).
+2. **Fail-Closed Ed25519 Signature Verification (`WALLY_PLUGIN_TRUSTED_PUBKEYS`)**:
+   - Configure 32-byte Ed25519 trust roots in CSV format (`WALLY_PLUGIN_TRUSTED_PUBKEYS="secops-2026:<base64_or_hex>,backup-2026:<base64_or_hex>"`).
+   - Whenever `WALLY_PLUGIN_TRUSTED_PUBKEYS` is non-empty (or `WALLY_PLUGIN_REQUIRE_SIGNATURE=true`), Wally verifies the 64-byte Ed25519 signature (`X-Wally-Package-Signature` or OCI annotation `org.wallywest.plugin.signature.ed25519` + `org.wallywest.plugin.key_id`) against `"wally-plugin-pkg-v1:" <> sha256_hex` (or raw `.tgz` bytes) **before inflating or extracting a single byte of the tarball**, persisting `signature_verified` and `signer_key_id` in plugin metadata.
+3. **Dedicated `wally:plugins:install` RBAC Scope**:
+   - Delegates plugin package installation and upgrades to platform engineers or release pipelines (`wally:plugins:install` in Salus IAM or OIDC) without granting global `:iam_admin` or secret-vault privileges.
+4. **Quota-Bounded `plugin:storage` CAS KV**:
+   - Keys match `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`, UTF-8/JSON values enforce `<= 1 MiB` (`413 storage_value_too_large`), and total usage per `plugin_id` enforces `<= 32 MiB` (`413 plugin_storage_quota_exceeded`), supporting `If-Match` and `If-None-Match: *` (`412 etag_mismatch`) with multi-pod atomic transactions in PostgreSQL (`wally_plugin_kv`).
 
 ### Package and Runtime Limits
 
