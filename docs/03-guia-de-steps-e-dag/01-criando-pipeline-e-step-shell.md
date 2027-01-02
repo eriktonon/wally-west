@@ -62,10 +62,10 @@ A partir da `v1.2.2`, o `.wally.json` suporta um formato JSON-nativo pensado par
 
 - **Mapa ordenado `jobs` (`"jobs": { "<key>": { ... } }`)**: substitui `"steps": [{ "key": "...", "name": "..." }]` sem repetir `key` dentro de cada objeto. A ordem visual das chaves no JSON/JSONC é preservada por `WallyWest.Jsonc.decode_ordered/1` (ou ordenada deterministicamente por onda topológica de Kahn + chave léxica em mapas não ordenados), e `name` assume o próprio identificador do job quando omitido.
 - **Mapa enxuto `inputs` (`"inputs": { "<nome>": { ... } }`)**: declara entradas tipadas de disparo (`options` ou `choices`, `default`, `type`, `required`, `description`) e injeta os valores validados como variáveis `UPPER_SNAKE_CASE` (aceitando chaves em kebab-case, snake_case ou maiúsculas no payload de trigger).
-- **Formas `run` sem escape de aspas**: no lugar de escapar aspas de shell dentro de strings `commands`, `run` aceita string simples, lista sequencial de strings, **vetor `argv`** (`[["docker", "run", "--rm", "--user", "$UID:$GID", "-v", "$PWD:/app", "-w", "/app", "node:20-alpine", "sh", "-c", "yarn install --frozen-lockfile && yarn lint"]]`) compilado com quoting POSIX seguro e expansão de `$VAR` / `${VAR}` sem *word-splitting*, ou **objeto parametrizado `{ "script", "args" }`** (`{ "script": "docker build -t \"$1:$2\" . && docker push \"$1:$2\"", "args": ["meuacr.azurecr.io/web", "${outputs.resolve.tag}"] }`) vinculando `$1..$N` via `set --`.
+- **Formas `run` sem escape de aspas**: no lugar de escapar aspas de shell dentro de strings `commands`, `run` aceita string simples, lista sequencial de strings, **vetor `argv`** (`[["docker", "run", "--rm", "-v", "${PWD}:/app", "-w", "/app", "node:20-alpine", "sh", "-c", "yarn install --frozen-lockfile && yarn lint"]]`), **objeto `{ "cmd", "args" }`** (`{ "cmd": "docker", "args": ["build", "-t", "${AZURE_CONTAINER_REGISTRY}/${IMAGE_NAME}:${outputs.self.image_tag}", "."] }`) ou **script relativo ao workspace `{ "script", "args" }`** (`{ "script": "scripts/release.sh", "args": ["${outputs.resolve.tag}"] }`), compilados com quoting POSIX seguro e expansão de `${VAR}` / `${outputs.*}` / `${matrix.*}` entre chaves sem *word-splitting* (`$` sem chaves permanece literal).
 - **Subdiretório relativo `workdir`**: posiciona a execução em uma subpasta do workspace (validada segmento a segmento via `File.lstat` contra `..` e symlinks tanto no modo `exec` quanto em `oci` `-w /workspace/<workdir>`).
 - **Outputs estruturados (`$WALLY_OUTPUT`) e 11 variáveis nativas `WALLY_*`**: qualquer step pode gravar pares `chave=valor` (ou blocos multilinha `chave<<EOF ... EOF`) no arquivo `0600` `$WALLY_OUTPUT` (`<= 64 KiB`, com redação de segredos). Jobs dependentes consomem `${outputs.<job>.<chave>}` em `env`, `run.args` ou `when.outputs`, além de `WALLY_OUT_<JOB>_<CHAVE>` no ambiente ao lado de `WALLY_PIPELINE`, `WALLY_RUN_ID`, `WALLY_STEP_KEY`, `WALLY_EVENT`, `WALLY_REPO`, `WALLY_SHA`, `WALLY_SHORT_SHA`, `WALLY_BRANCH`, `WALLY_BASE_BRANCH`, `WALLY_PR_MERGED` e `WALLY_TAG`.
-- **Roteamento declarativo `when` e `aks-deploy@1`**: filtros estruturados `when` (`status`, `event`, `branch`, `tag`, `env`, `outputs`) marcam jobs não aplicáveis como `"skipped"` direto no controlador sem ocupar slots de runner, combinando com a Step Action nativa `aks-deploy@1` (`resource_group`, `cluster_name`, `namespace`, `manifest`, `render_envsubst`, `kubelogin`).
+- **Roteamento declarativo `when` e `aks-deploy@1`**: filtros estruturados `when` (`status`, `event`, `branch`, `tag`, `env`, `outputs`) marcam jobs não aplicáveis como `"skipped"` direto no controlador sem ocupar slots de runner, combinando com a Step Action nativa `aks-deploy@1` (`resource_group`, `cluster_name`, `template`, `namespace`, `use_kubelogin`).
 - **Formatador canônico (`./bin/wally fmt`, `POST /api/v1/pipelines/format` e `Formatar .wally.json limpo` no Studio)**: omite `null`, `[]`, `{}`, timeouts padrão e metadados internos de servidor, gerando um `.wally.json` limpo em ordem fixa (`$schema` -> `name` -> `on` -> `inputs` -> `concurrency` -> `runs_on` -> `env` -> `jobs`). Use `./bin/wally fmt --check .wally.json` na esteira ou `./bin/wally fmt -w .wally.json` localmente.
 
 ```jsonc
@@ -86,14 +86,14 @@ A partir da `v1.2.2`, o `.wally.json` suporta um formato JSON-nativo pensado par
   "runs_on": ["linux", "x64"],
   "env": {
     "AZURE_CONTAINER_REGISTRY": "edgesiteacr.azurecr.io",
-    "CONTAINER_NAME": "edgesite-web"
+    "IMAGE_NAME": "edgesite-web"
   },
   "jobs": {
     "lint": {
       "run": [
         [
           "docker", "run", "--rm",
-          "-v", "$PWD:/app", "-w", "/app",
+          "-v", "${PWD}:/app", "-w", "/app",
           "node:20-alpine",
           "sh", "-c", "yarn install --frozen-lockfile && yarn lint"
         ]
@@ -106,8 +106,12 @@ A partir da `v1.2.2`, o `.wally.json` suporta um formato JSON-nativo pensado par
         "if [ \"$WALLY_BASE_BRANCH\" = \"main\" ] || [ \"$ENVIRONMENT\" = \"prod\" ]; then ENV_NAME=prod; else ENV_NAME=dev; fi",
         "printf 'env_name=%s\\nimage_tag=%s-%s\\n' \"$ENV_NAME\" \"$ENV_NAME\" \"$WALLY_SHORT_SHA\" >> \"$WALLY_OUTPUT\"",
         {
-          "script": "docker build -t \"$1/$2:$3\" . && docker push \"$1/$2:$3\"",
-          "args": ["$AZURE_CONTAINER_REGISTRY", "$CONTAINER_NAME", "${outputs.self.image_tag}"]
+          "cmd": "docker",
+          "args": ["build", "-t", "${AZURE_CONTAINER_REGISTRY}/${IMAGE_NAME}:${outputs.self.image_tag}", "."]
+        },
+        {
+          "cmd": "docker",
+          "args": ["push", "${AZURE_CONTAINER_REGISTRY}/${IMAGE_NAME}:${outputs.self.image_tag}"]
         }
       ]
     },
@@ -125,9 +129,9 @@ A partir da `v1.2.2`, o `.wally.json` suporta um formato JSON-nativo pensado par
       "with": {
         "resource_group": "rg-edgesite-prod",
         "cluster_name": "aks-edgesite-prod",
+        "template": "k8s/deployment.tpl.yaml",
         "namespace": "site",
-        "manifest": "k8s/deployment.tpl.yaml",
-        "render_envsubst": "true"
+        "use_kubelogin": true
       }
     }
   }
