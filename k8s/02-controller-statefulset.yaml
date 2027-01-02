@@ -16,7 +16,7 @@ metadata:
   labels:
     app.kubernetes.io/name: wally-west
     app.kubernetes.io/component: controller
-    app.kubernetes.io/version: "1.2.1"
+    app.kubernetes.io/version: "1.2.2"
 spec:
   serviceName: wally-controller
   # Invariante DETS single-writer: manter sempre replicas: 1 sobre volume ReadWriteOnce.
@@ -33,7 +33,7 @@ spec:
       labels:
         app.kubernetes.io/name: wally-west
         app.kubernetes.io/component: controller
-        app.kubernetes.io/version: "1.2.1"
+        app.kubernetes.io/version: "1.2.2"
     spec:
       serviceAccountName: wally-controller-sa
       automountServiceAccountToken: false
@@ -48,7 +48,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: wally-controller
-          image: ghcr.io/eriktonon/wally-west:1.2.1
+          image: ghcr.io/eriktonon/wally-west:1.2.2
           imagePullPolicy: IfNotPresent
           ports:
             - name: http

@@ -673,8 +673,10 @@ defmodule WallyWest.Templates do
     |> inherit_runs_on(caller)
     |> inherit_paths(caller)
     |> inherit_if(caller, root_step?)
+    |> inherit_when(caller, root_step?)
     |> inherit_continue_on_error(caller)
     |> inherit_timeout(caller)
+    |> inherit_optional_field(caller, :workdir, "workdir")
     |> inherit_optional_field(caller, :cache, "cache")
     |> inherit_optional_field(caller, :retry, "retry")
     |> inherit_optional_field(caller, :reports, "reports")
@@ -687,6 +689,27 @@ defmodule WallyWest.Templates do
     |> inherit_optional_field(caller, :allowed_secrets, "allowed_secrets")
     |> inherit_matrix_and_dynamic_meta(caller)
   end
+
+  defp inherit_when(inner, caller, true) do
+    caller_when = Map.get(caller, :when) || Map.get(caller, "when")
+    inner_when = Map.get(inner, :when) || Map.get(inner, "when")
+
+    cond do
+      is_map(caller_when) and is_map(inner_when) ->
+        Map.put(inner, :when, Map.merge(inner_when, caller_when))
+
+      is_map(caller_when) ->
+        Map.put(inner, :when, caller_when)
+
+      is_map(inner_when) ->
+        Map.put(inner, :when, inner_when)
+
+      true ->
+        inner
+    end
+  end
+
+  defp inherit_when(inner, _caller, false), do: inner
 
   defp inherit_env(inner, caller) do
     inner_env = step_env_map(inner)

@@ -107,6 +107,11 @@ defmodule WallyWest.Dispatcher do
                         unless trigger.rule, do: admit_trigger(live, trigger)
                         pump()
 
+                        if not trigger.rule and active_jobs(trigger.id) == [] do
+                          maybe_cleanup_finished_run(pipeline_id, trigger.id)
+                          maybe_schedule_downstream(pipeline_id, trigger.id)
+                        end
+
                         {:ok, WallyWest.Queue.get_trigger(trigger.id) || trigger}
                       end
                   end
@@ -485,7 +490,7 @@ defmodule WallyWest.Dispatcher do
     end)
   end
 
-  defp enqueue_ready(pipeline, trigger) do
+  defp enqueue_ready(pipeline, trigger, depth \\ 0) do
     steps = graph_steps(trigger, pipeline)
 
     jobs =
@@ -509,32 +514,169 @@ defmodule WallyWest.Dispatcher do
       |> Enum.filter(&(&1.status == "failed" and &1.step_key not in continued))
       |> MapSet.new(& &1.step_key)
 
+    skipped =
+      jobs
+      |> Enum.filter(&(&1.status == "skipped"))
+      |> MapSet.new(& &1.step_key)
+
+    resolved =
+      done
+      |> MapSet.union(failed)
+      |> MapSet.union(skipped)
+
     existing =
       jobs
       |> Enum.reject(&Map.get(&1, :superseded, false))
       |> MapSet.new(& &1.step_key)
 
+    outputs_by_step = collect_trigger_outputs(jobs)
+    outputs_env = build_trigger_outputs_env(outputs_by_step)
+
     failed_matrix_groups = failed_fail_fast_matrix_groups(steps, jobs, continued)
     active_by_group = active_matrix_group_counts(steps, jobs)
 
-    Enum.reduce(steps, active_by_group, fn step, acc_groups ->
-      grp = Map.get(step, :matrix_group)
-      cap = Map.get(step, :matrix_max_parallel)
-      in_flight = if is_binary(grp), do: Map.get(acc_groups, grp, 0), else: 0
+    {_final_groups, skipped_any?} =
+      Enum.reduce(steps, {active_by_group, false}, fn step, {acc_groups, acc_skipped?} ->
+        grp = Map.get(step, :matrix_group)
+        cap = Map.get(step, :matrix_max_parallel)
+        in_flight = if is_binary(grp), do: Map.get(acc_groups, grp, 0), else: 0
 
-      blocked_by_fail_fast? = is_binary(grp) and MapSet.member?(failed_matrix_groups, grp)
-      blocked_by_cap? = is_binary(grp) and is_integer(cap) and cap >= 1 and in_flight >= cap
+        blocked_by_fail_fast? = is_binary(grp) and MapSet.member?(failed_matrix_groups, grp)
+        blocked_by_cap? = is_binary(grp) and is_integer(cap) and cap >= 1 and in_flight >= cap
+        needs = Map.get(step, :needs, [])
+        when_spec = Map.get(step, :when)
+        all_needs_resolved? = Enum.all?(needs, &MapSet.member?(resolved, &1))
 
-      if step.key not in existing and not blocked_by_fail_fast? and not blocked_by_cap? and
-           step_ready?(step, done, failed) do
-        WallyWest.Queue.enqueue_dispatched(pipeline.id, trigger.id, step)
-        if is_binary(grp), do: Map.put(acc_groups, grp, in_flight + 1), else: acc_groups
-      else
-        acc_groups
+        cond do
+          step.key in existing or blocked_by_fail_fast? or blocked_by_cap? ->
+            {acc_groups, acc_skipped?}
+
+          step_ready?(step, done, failed, skipped) ->
+            if is_map(when_spec) and map_size(when_spec) > 0 and
+                 not WallyWest.Contract.evaluate_when(
+                   when_spec,
+                   build_when_context(pipeline, trigger, step, outputs_by_step, outputs_env)
+                 ) do
+              _ =
+                WallyWest.Queue.enqueue_skipped(
+                  pipeline.id,
+                  trigger.id,
+                  step,
+                  "[when] condição declarativa avaliada como false — step skipped"
+                )
+
+              {acc_groups, true}
+            else
+              WallyWest.Queue.enqueue_dispatched(pipeline.id, trigger.id, step)
+
+              next_groups =
+                if is_binary(grp), do: Map.put(acc_groups, grp, in_flight + 1), else: acc_groups
+
+              {next_groups, acc_skipped?}
+            end
+
+          all_needs_resolved? and is_map(when_spec) and Map.get(when_spec, "status") == "failure" ->
+            _ =
+              WallyWest.Queue.enqueue_skipped(
+                pipeline.id,
+                trigger.id,
+                step,
+                "[when] status=failure não satisfeito — step skipped"
+              )
+
+            {acc_groups, true}
+
+          all_needs_resolved? and not Enum.any?(needs, &MapSet.member?(failed, &1)) and
+              Enum.any?(needs, &MapSet.member?(skipped, &1)) ->
+            _ =
+              WallyWest.Queue.enqueue_skipped(
+                pipeline.id,
+                trigger.id,
+                step,
+                "[when] step ignorado (dependência anterior skipped)"
+              )
+
+            {acc_groups, true}
+
+          true ->
+            {acc_groups, acc_skipped?}
+        end
+      end)
+
+    if skipped_any? and depth < 32 do
+      enqueue_ready(pipeline, trigger, depth + 1)
+    else
+      :ok
+    end
+  end
+
+  defp collect_trigger_outputs(jobs) when is_list(jobs) do
+    Enum.reduce(jobs, %{}, fn job, acc ->
+      case Map.get(job, :outputs) do
+        out when is_map(out) and map_size(out) > 0 ->
+          Map.put(acc, job.step_key, out)
+
+        _ ->
+          acc
       end
     end)
+  end
 
-    :ok
+  defp build_trigger_outputs_env(outputs_by_step) when is_map(outputs_by_step) do
+    Enum.reduce(outputs_by_step, %{}, fn {step_k, kv}, acc ->
+      Enum.reduce(kv, acc, fn {out_k, out_v}, inner ->
+        case WallyWest.Contract.wally_out_env_name(step_k, out_k) do
+          name when is_binary(name) -> Map.put(inner, name, to_string(out_v))
+          _ -> inner
+        end
+      end)
+    end)
+  end
+
+  defp build_when_context(pipeline, trigger, step, outputs_by_step, outputs_env) do
+    builtins = WallyWest.Contract.build_builtin_wally_env(pipeline, trigger, step)
+
+    pipeline_env =
+      case Map.get(pipeline, :env) do
+        m when is_map(m) -> Map.new(m, fn {k, v} -> {to_string(k), to_string(v)} end)
+        _ -> %{}
+      end
+
+    trigger_env =
+      case Map.get(trigger, :env) do
+        m when is_map(m) -> Map.new(m, fn {k, v} -> {to_string(k), to_string(v)} end)
+        _ -> %{}
+      end
+
+    base_env =
+      builtins
+      |> Map.merge(outputs_env)
+      |> Map.merge(pipeline_env)
+      |> Map.merge(trigger_env)
+
+    raw_step_env =
+      case Map.get(step, :env) do
+        m when is_map(m) -> Map.new(m, fn {k, v} -> {to_string(k), to_string(v)} end)
+        _ -> %{}
+      end
+
+    expanded_step_env =
+      WallyWest.Contract.expand_runtime_env_map(raw_step_env, base_env, outputs_by_step)
+
+    effective_env =
+      builtins
+      |> Map.merge(outputs_env)
+      |> Map.merge(pipeline_env)
+      |> Map.merge(expanded_step_env)
+      |> Map.merge(trigger_env)
+
+    %{
+      event: Map.get(effective_env, "WALLY_EVENT") || Map.get(builtins, "WALLY_EVENT", ""),
+      branch: Map.get(effective_env, "WALLY_BRANCH") || Map.get(builtins, "WALLY_BRANCH", ""),
+      tag: Map.get(effective_env, "WALLY_TAG") || Map.get(builtins, "WALLY_TAG", ""),
+      env: effective_env,
+      outputs: outputs_by_step
+    }
   end
 
   defp enforce_matrix_fail_fast(pipeline, trigger) do
@@ -864,11 +1006,17 @@ defmodule WallyWest.Dispatcher do
     end
   end
 
-  defp step_ready?(step, done, failed) do
+  defp step_ready?(step, done, failed, skipped) do
     needs = Map.get(step, :needs, [])
-    finished = MapSet.union(done, failed)
+    finished = done |> MapSet.union(failed) |> MapSet.union(skipped)
 
-    case Map.get(step, :if, "success") do
+    effective_if =
+      case Map.get(step, :when) do
+        %{"status" => st} when is_binary(st) -> st
+        _ -> Map.get(step, :if, "success")
+      end
+
+    case effective_if do
       "always" -> Enum.all?(needs, &MapSet.member?(finished, &1))
       "failure" -> needs != [] and Enum.any?(needs, &MapSet.member?(failed, &1))
       _ -> Enum.all?(needs, &MapSet.member?(done, &1))

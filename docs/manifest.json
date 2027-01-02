@@ -1,12 +1,12 @@
 {
-  "version": "1.2.1",
+  "version": "1.2.2",
   "default_slug": "introducao-e-arquitetura",
   "categories": [
     {
       "id": "visao-geral",
       "title": "Visão Geral & Arquitetura",
       "order": 1,
-      "description": "Fundamentos do motor DAG em Elixir/OTP, escopo da v1.2.1, console web ativável e supervisão BEAM."
+      "description": "Fundamentos do motor DAG em Elixir/OTP, escopo da v1.2.2, console web ativável e supervisão BEAM."
     },
     {
       "id": "operacao-e-deploy",
@@ -163,7 +163,7 @@
     {
       "slug": "roadmap-limites-e-features",
       "title": "Roadmap, limites e features ainda não suportadas",
-      "summary": "Matriz sincronizada das ondas entregues (v0.9.0 multi-arch, v1.0.0 Cluster HA PostgreSQL 16 + Pre-Signed S3 + KEDA, v1.1.0 WebSocket /runners/stream, OIDC Workload Identity + Cosign/SLSA L3 e strategy.matrix, e v1.2.0 Workspaces Multi-Tenant + Fair-Share WFQ + Ambientes Protegidos, Plugin SDK OCI/Ed25519 + plugin:storage e MCP SSE + wally_simulate_dag).",
+      "summary": "Matriz sincronizada das ondas entregues (v0.9.0 multi-arch, v1.0.0 Cluster HA PostgreSQL 16 + Pre-Signed S3 + KEDA, v1.1.0 WebSocket /runners/stream, OIDC Workload Identity + Cosign/SLSA L3 e strategy.matrix, v1.2.0 Workspaces Multi-Tenant + Plugin SDK OCI/Ed25519 + MCP dry-run, v1.2.1 auto-instalador de runners em 1 comando e v1.2.2 padrão ergonômico .wally.json + wally fmt).",
       "category": "operacao-e-deploy",
       "order": 7,
       "file": "02-operacao-e-deploy/roadmap-limites-e-features.md",

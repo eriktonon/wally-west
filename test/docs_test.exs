@@ -43,7 +43,7 @@ defmodule WallyWest.DocsTest do
     assert get_resp_header(resp, "content-language") == ["pt-BR"]
     catalog = Jason.decode!(resp.resp_body)
 
-    assert catalog["version"] == "1.2.1"
+    assert catalog["version"] == "1.2.2"
     assert catalog["default_slug"] == "introducao-e-arquitetura"
 
     assert Enum.map(catalog["categories"], & &1["id"]) == [

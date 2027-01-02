@@ -13,6 +13,7 @@ defmodule WallyWest.Queue do
   @ready_jobs_table :wally_ready_jobs_ets
   @trigger_jobs_table :wally_trigger_jobs_ets
   @running_runner_jobs_table :wally_running_runner_jobs_ets
+  @running_workspace_jobs_table :wally_running_workspace_jobs_ets
   @total_runs_counter_key {:wally_west, :total_runs_dispatched_counter}
   @schema_version 1
   @default_max_log_bytes 1_048_576
@@ -91,6 +92,14 @@ defmodule WallyWest.Queue do
       pg_enqueue_dispatched(pipeline_id, trigger_id, step)
     else
       GenServer.call(__MODULE__, {:enqueue_dispatched, pipeline_id, trigger_id, step})
+    end
+  end
+
+  def enqueue_skipped(pipeline_id, trigger_id, step, reason \\ nil) do
+    if WallyWest.Storage.postgres?() do
+      pg_enqueue_skipped(pipeline_id, trigger_id, step, reason)
+    else
+      GenServer.call(__MODULE__, {:enqueue_skipped, pipeline_id, trigger_id, step, reason})
     end
   end
 
@@ -257,6 +266,8 @@ defmodule WallyWest.Queue do
       GenServer.call(__MODULE__, {:finish, id, outcome})
     end
   end
+
+  def finish_job(id, outcome), do: finish(id, outcome)
 
   def append_log(id, log) do
     if WallyWest.Storage.postgres?() do
@@ -828,7 +839,7 @@ defmodule WallyWest.Queue do
       |> Enum.reduce({[], 0, 0}, fn job, {acc_rows, cnt, bytes} ->
         raw = Map.get(job, :log)
 
-        if job.status in ["succeeded", "failed", "cancelled"] and is_binary(raw) and
+        if job.status in ["succeeded", "failed", "cancelled", "skipped"] and is_binary(raw) and
              byte_size(raw) > 0 do
           before_len = byte_size(raw)
           compacted = WallyWest.LogStore.compact_job(job)
@@ -954,6 +965,47 @@ defmodule WallyWest.Queue do
         WallyWest.RunnerStream.notify_job_queued(job.runs_on || [])
       end
 
+      WallyWest.CommitStatus.enqueue(job.trigger_id)
+      {:reply, {:ok, job}, state}
+    else
+      _ ->
+        {:reply, :discarded, state}
+    end
+  end
+
+  def handle_call({:enqueue_skipped, pipeline_id, trigger_id, step, reason}, _from, state) do
+    with pipeline when is_map(pipeline) <- lookup(state.table, {:pipeline, pipeline_id}),
+         trigger when is_map(trigger) <- lookup(state.table, {:trigger, trigger_id}),
+         false <- active_step_exists?(state.table, trigger_id, step.key) do
+      runs_on = effective_runs_on(pipeline, step)
+      base_job = build_job(pipeline.id, trigger.id, step, 1, runs_on, pipeline, trigger)
+      now = DateTime.utc_now()
+
+      note =
+        if is_binary(reason) and reason != "",
+          do: reason,
+          else: "[when] step ignorado (when=false)"
+
+      skipped_log = stamp_merge("", note, job_log_limit(base_job))
+
+      job =
+        base_job
+        |> Map.merge(%{
+          status: "skipped",
+          exit_code: nil,
+          outputs: %{},
+          log: skipped_log,
+          approval_expires_at: nil,
+          started_at: now,
+          finished_at: now,
+          schema_version: @schema_version
+        })
+
+      key = {:job, job.id}
+      put_job_ets(state.table, job)
+      WallyWest.Store.put(key, job)
+      WallyWest.Events.broadcast("job_updated", WallyWest.Events.job_summary(job))
+      broadcast_run_updated_for_job(state.table, job)
       WallyWest.CommitStatus.enqueue(job.trigger_id)
       {:reply, {:ok, job}, state}
     else
@@ -1202,6 +1254,7 @@ defmodule WallyWest.Queue do
           }
           |> Map.put(:lease_expires_at, nil)
           |> maybe_put_job_tests(outcome)
+          |> maybe_put_job_outputs(outcome)
           |> Map.put(:schema_version, @schema_version)
 
         maybe_broadcast_job_log(updated, delta)
@@ -1317,6 +1370,7 @@ defmodule WallyWest.Queue do
               finished_at: DateTime.utc_now()
           }
           |> maybe_put_job_tests(outcome)
+          |> maybe_put_job_outputs(outcome)
           |> Map.put(:schema_version, @schema_version)
 
         maybe_broadcast_job_log(updated, delta)
@@ -1965,6 +2019,7 @@ defmodule WallyWest.Queue do
       started_at: nil,
       finished_at: nil,
       tests: nil,
+      outputs: %{},
       schema_version: @schema_version
     }
 
@@ -2055,6 +2110,9 @@ defmodule WallyWest.Queue do
       repo: attrs.repo,
       revision: revision,
       branch: Map.get(attrs, :branch) || revision,
+      base_branch: Map.get(attrs, :base_branch),
+      pr_merged: Map.get(attrs, :pr_merged) == true or Map.get(attrs, "pr_merged") == true,
+      tag: Map.get(attrs, :tag),
       env: trigger_env,
       fork_mr: Map.get(attrs, :fork_mr) == true or Map.get(attrs, "fork_mr") == true,
       event: Map.get(attrs, :event),
@@ -2291,6 +2349,9 @@ defmodule WallyWest.Queue do
     |> Map.put_new(:repo, nil)
     |> Map.put_new(:revision, nil)
     |> Map.put_new(:branch, Map.get(t, :revision))
+    |> Map.put_new(:base_branch, nil)
+    |> Map.put_new(:pr_merged, false)
+    |> Map.put_new(:tag, nil)
     |> Map.put_new(:env, %{})
     |> Map.put_new(:event, nil)
     |> Map.put_new(:project_id, nil)
@@ -2329,6 +2390,7 @@ defmodule WallyWest.Queue do
     |> Map.put_new(:started_at, nil)
     |> Map.put_new(:finished_at, nil)
     |> Map.put_new(:tests, nil)
+    |> Map.put_new(:outputs, %{})
     |> Map.put(:schema_version, @schema_version)
   end
 
@@ -2340,6 +2402,52 @@ defmodule WallyWest.Queue do
   end
 
   defp maybe_put_job_tests(job, _), do: job
+
+  defp maybe_put_job_outputs(job, outcome) when is_map(job) and is_map(outcome) do
+    if Map.get(outcome, :status) == "cancelled" do
+      Map.put(job, :outputs, %{})
+    else
+      case Map.get(outcome, :outputs) do
+        outputs when is_map(outputs) ->
+          Map.put(job, :outputs, sanitize_job_outputs(outputs))
+
+        _ ->
+          Map.put_new(job, :outputs, %{})
+      end
+    end
+  end
+
+  defp maybe_put_job_outputs(job, _), do: Map.put_new(job, :outputs, %{})
+
+  defp sanitize_job_outputs(outputs) when is_map(outputs) do
+    outputs
+    |> Enum.reduce([], fn {k, v}, acc ->
+      key = String.trim(to_string(k))
+
+      if length(acc) < 64 and WallyWest.Contract.valid_output_key?(key) and
+           (is_binary(v) or is_number(v) or is_boolean(v)) do
+        str_val = sanitize_utf8(to_string(v))
+
+        bounded =
+          if byte_size(str_val) > 4096 do
+            sanitize_utf8(binary_part(str_val, 0, 4096))
+          else
+            str_val
+          end
+
+        if String.contains?(bounded, <<0>>) do
+          acc
+        else
+          [{key, bounded} | acc]
+        end
+      else
+        acc
+      end
+    end)
+    |> Map.new()
+  end
+
+  defp sanitize_job_outputs(_), do: %{}
 
   defp coerce_pipeline_origin(pipeline) do
     case Map.get(pipeline, :origin) do
@@ -3365,6 +3473,7 @@ defmodule WallyWest.Queue do
     ensure_ready_jobs_table()
     ensure_trigger_jobs_table()
     ensure_running_runner_jobs_table()
+    ensure_running_workspace_jobs_table()
     :ok
   end
 
@@ -3413,11 +3522,31 @@ defmodule WallyWest.Queue do
     end
   end
 
+  defp ensure_running_workspace_jobs_table do
+    case :ets.whereis(@running_workspace_jobs_table) do
+      :undefined ->
+        :ets.new(@running_workspace_jobs_table, [
+          :named_table,
+          :set,
+          :public,
+          read_concurrency: true
+        ])
+
+      tid ->
+        tid
+    end
+  end
+
   defp clear_secondary_indexes do
     clear_pipeline_runs_index()
 
     Enum.each(
-      [@ready_jobs_table, @trigger_jobs_table, @running_runner_jobs_table],
+      [
+        @ready_jobs_table,
+        @trigger_jobs_table,
+        @running_runner_jobs_table,
+        @running_workspace_jobs_table
+      ],
       fn tbl ->
         if :ets.whereis(tbl) != :undefined do
           :ets.delete_all_objects(tbl)
@@ -3450,6 +3579,7 @@ defmodule WallyWest.Queue do
       old_job.status == new_job.status and
         Map.get(old_job, :superseded, false) == Map.get(new_job, :superseded, false) and
         Map.get(old_job, :runner_id) == Map.get(new_job, :runner_id) and
+        Map.get(old_job, :workspace_id) == Map.get(new_job, :workspace_id) and
         Map.get(old_job, :trigger_id) == Map.get(new_job, :trigger_id) and
         Map.get(old_job, :runs_on) == Map.get(new_job, :runs_on) and
         job_inserted_unix_us(old_job) == job_inserted_unix_us(new_job)
@@ -3474,6 +3604,12 @@ defmodule WallyWest.Queue do
       :ets.insert(@ready_jobs_table, {ready_key, runs_on})
     end
 
+    if job.status == "running" and not Map.get(job, :superseded, false) and
+         :ets.whereis(@running_workspace_jobs_table) != :undefined do
+      ws = WallyWest.Workspaces.normalize_workspace_id(Map.get(job, :workspace_id))
+      :ets.insert(@running_workspace_jobs_table, {job_id, ws})
+    end
+
     runner_id = Map.get(job, :runner_id)
 
     if job.status == "running" and is_binary(runner_id) and runner_id != "" and
@@ -3487,6 +3623,10 @@ defmodule WallyWest.Queue do
   defp unindex_job_secondary(%{id: job_id} = job) when is_binary(job_id) do
     if :ets.whereis(@ready_jobs_table) != :undefined do
       :ets.delete(@ready_jobs_table, {job_inserted_unix_us(job), job_id})
+    end
+
+    if :ets.whereis(@running_workspace_jobs_table) != :undefined do
+      :ets.delete(@running_workspace_jobs_table, job_id)
     end
 
     if is_binary(Map.get(job, :trigger_id)) and :ets.whereis(@trigger_jobs_table) != :undefined do
@@ -3655,16 +3795,24 @@ defmodule WallyWest.Queue do
   end
 
   defp ets_running_counts_by_workspace(table) do
-    table
-    |> list_kind(:job)
-    |> Enum.reduce(%{}, fn job, acc ->
-      if job.status == "running" and not Map.get(job, :superseded, false) do
-        ws = WallyWest.Workspaces.normalize_workspace_id(Map.get(job, :workspace_id))
-        Map.update(acc, ws, 1, &(&1 + 1))
-      else
-        acc
-      end
-    end)
+    if :ets.whereis(@running_workspace_jobs_table) != :undefined do
+      :ets.foldl(
+        fn {_job_id, ws}, acc -> Map.update(acc, ws, 1, &(&1 + 1)) end,
+        %{},
+        @running_workspace_jobs_table
+      )
+    else
+      table
+      |> list_kind(:job)
+      |> Enum.reduce(%{}, fn job, acc ->
+        if job.status == "running" and not Map.get(job, :superseded, false) do
+          ws = WallyWest.Workspaces.normalize_workspace_id(Map.get(job, :workspace_id))
+          Map.update(acc, ws, 1, &(&1 + 1))
+        else
+          acc
+        end
+      end)
+    end
   end
 
   defp job_duration_ms(job) when is_map(job) do
@@ -4049,6 +4197,9 @@ defmodule WallyWest.Queue do
         repo: attrs.repo,
         revision: revision,
         branch: Map.get(attrs, :branch) || revision,
+        base_branch: Map.get(attrs, :base_branch),
+        pr_merged: Map.get(attrs, :pr_merged) == true or Map.get(attrs, "pr_merged") == true,
+        tag: Map.get(attrs, :tag),
         env: trigger_env,
         fork_mr: Map.get(attrs, :fork_mr) == true or Map.get(attrs, "fork_mr") == true,
         event: Map.get(attrs, :event),
@@ -4367,6 +4518,89 @@ defmodule WallyWest.Queue do
     end
   end
 
+  defp pg_enqueue_skipped(pipeline_id, trigger_id, step, reason) do
+    {:ok, tx_res} =
+      WallyWest.Storage.Postgres.transaction(fn tx ->
+        pipeline_row =
+          Postgrex.query!(
+            tx,
+            "SELECT payload FROM wally_pipelines WHERE id = $1 LIMIT 1",
+            [pipeline_id]
+          ).rows
+
+        trigger_row =
+          Postgrex.query!(
+            tx,
+            "SELECT payload FROM wally_triggers WHERE id = $1 FOR UPDATE LIMIT 1",
+            [trigger_id]
+          ).rows
+
+        case {pipeline_row, trigger_row} do
+          {[[pbin]], [[tbin]]} ->
+            existing_rows =
+              Postgrex.query!(
+                tx,
+                """
+                SELECT 1
+                FROM wally_jobs
+                WHERE trigger_id = $1
+                  AND step_key = $2
+                  AND superseded = FALSE
+                LIMIT 1
+                """,
+                [trigger_id, step.key]
+              ).rows
+
+            if existing_rows != [] do
+              :discarded
+            else
+              pipeline = WallyWest.Storage.Postgres.decode_term(pbin)
+              trigger = WallyWest.Storage.Postgres.decode_term(tbin)
+              runs_on = effective_runs_on(pipeline, step)
+              base_job = build_job(pipeline.id, trigger.id, step, 1, runs_on, pipeline, trigger)
+              now = DateTime.utc_now()
+
+              note =
+                if is_binary(reason) and reason != "",
+                  do: reason,
+                  else: "[when] step ignorado (when=false)"
+
+              skipped_log = stamp_merge("", note, job_log_limit(base_job))
+
+              job =
+                base_job
+                |> Map.merge(%{
+                  status: "skipped",
+                  exit_code: nil,
+                  outputs: %{},
+                  log: skipped_log,
+                  approval_expires_at: nil,
+                  started_at: now,
+                  finished_at: now,
+                  schema_version: @schema_version
+                })
+                |> WallyWest.Storage.Postgres.put_job_conn(tx)
+
+              {:ok, job}
+            end
+
+          _ ->
+            :discarded
+        end
+      end)
+
+    case tx_res do
+      {:ok, job} ->
+        WallyWest.Events.broadcast("job_updated", WallyWest.Events.job_summary(job))
+        broadcast_run_updated_for_job_pg(job)
+        WallyWest.CommitStatus.enqueue(job.trigger_id)
+        {:ok, job}
+
+      :discarded ->
+        :discarded
+    end
+  end
+
   defp pg_claim_next do
     case WallyWest.Storage.Postgres.claim_next() do
       :empty ->
@@ -4511,6 +4745,7 @@ defmodule WallyWest.Queue do
           }
           |> Map.put(:lease_expires_at, nil)
           |> maybe_put_job_tests(outcome)
+          |> maybe_put_job_outputs(outcome)
           |> Map.put(:schema_version, @schema_version)
 
         maybe_broadcast_job_log(updated, delta)
@@ -4569,7 +4804,7 @@ defmodule WallyWest.Queue do
       nil ->
         :error
 
-      %{status: status} = job when status in ["succeeded", "failed", "cancelled"] ->
+      %{status: status} = job when status in ["succeeded", "failed", "cancelled", "skipped"] ->
         prev = WallyWest.LogStore.resolve_log(job)
         next_log = stamp_merge(prev, log, job_log_limit(job))
         delta = compute_log_delta(prev, next_log)
@@ -4622,6 +4857,7 @@ defmodule WallyWest.Queue do
               finished_at: DateTime.utc_now()
           }
           |> maybe_put_job_tests(outcome)
+          |> maybe_put_job_outputs(outcome)
           |> Map.put(:schema_version, @schema_version)
 
         maybe_broadcast_job_log(updated, delta)
@@ -4881,7 +5117,7 @@ defmodule WallyWest.Queue do
       |> Enum.reduce({[], 0, 0}, fn job, {acc, cnt, bytes} ->
         raw = Map.get(job, :log)
 
-        if job.status in ["succeeded", "failed", "cancelled"] and is_binary(raw) and
+        if job.status in ["succeeded", "failed", "cancelled", "skipped"] and is_binary(raw) and
              byte_size(raw) > 0 do
           before_len = byte_size(raw)
           compacted = WallyWest.LogStore.compact_job(job)

@@ -308,7 +308,7 @@ defmodule WallyWest.GithubApi do
       {~c"authorization", String.to_charlist("Bearer " <> token)},
       {~c"accept", String.to_charlist(accept)},
       {~c"x-github-api-version", ~c"2022-11-28"},
-      {~c"user-agent", ~c"wally-west/1.2.1"}
+      {~c"user-agent", ~c"wally-west/1.2.2"}
     ]
 
     headers =
@@ -492,11 +492,14 @@ defmodule WallyWest.GithubApi do
          "error" => "WALLY_JSON_TOO_LARGE"
        }}
     else
-      case WallyWest.Jsonc.decode(raw_body) do
+      case WallyWest.Jsonc.decode_pipeline(raw_body) do
         {:ok, decoded} when is_map(decoded) ->
+          inner = decoded["pipeline"]
+
           candidate =
-            if is_map(decoded["pipeline"]) and is_list(get_in(decoded, ["pipeline", "steps"])) do
-              decoded["pipeline"]
+            if is_map(inner) and
+                 (is_list(Map.get(inner, "steps")) or is_map(Map.get(inner, "jobs"))) do
+              inner
             else
               decoded
             end

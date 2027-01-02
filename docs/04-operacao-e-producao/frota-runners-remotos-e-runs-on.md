@@ -4,12 +4,12 @@ slug: "frota-runners-remotos-e-runs-on"
 sidebar_position: 3
 category: "operacao-e-deploy"
 order: 3
-version: "1.2.1"
+version: "1.2.2"
 ---
 
 # Frota de Runners Remotos, WALLY_ROLE e Roteamento runs_on
 
-O mesmo binário OTP do Wally West (`v1.2.1`) pode operar como nó único autônomo ou separar o plano de controle de uma frota horizontal de workers remotos. A comunicação entre workers e controlador usa exclusivamente conexões HTTP Pull iniciadas pelo runner, eliminando brokers externos e abertura de portas de entrada nos nós de execução.
+O mesmo binário OTP do Wally West (`v1.2.2`) pode operar como nó único autônomo ou separar o plano de controle de uma frota horizontal de workers remotos. A comunicação entre workers e controlador usa exclusivamente conexões HTTP Pull iniciadas pelo runner, eliminando brokers externos e abertura de portas de entrada nos nós de execução.
 
 ## Topologia `WALLY_ROLE` (`all`, `controller` e `runner`)
 
@@ -100,7 +100,7 @@ WALLY_RUNNER_TAGS=linux,oci,x86_64
 WALLY_SCHEDULER_SLOTS=8
 EOF
 $SUDO docker run -d --name wally-runner-01 --restart unless-stopped \
-  --env-file /etc/wally-west/runner.env ghcr.io/eriktonon/wally-west:1.2.1
+  --env-file /etc/wally-west/runner.env ghcr.io/eriktonon/wally-west:1.2.2
 
 ## 3. Inspecionar frota, ocupação de slots, runtime OCI e último heartbeat (para remover: /opt/wally-runner/uninstall.sh)
 curl -fsS -H "Authorization: Bearer ${WALLY_ADMIN_TOKEN}" \

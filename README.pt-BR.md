@@ -1,6 +1,6 @@
 **Idioma:** Português (Brasil) | [English](README.md)
 
-# Wally West: Orquestrador Self-Hosted de CI/CD e Pipelines em DAG (`v1.2.1`)
+# Wally West: Orquestrador Self-Hosted de CI/CD e Pipelines em DAG (`v1.2.2`)
 
 [![CI](https://github.com/eriktonon/wally-west/actions/workflows/ci.yml/badge.svg)](https://github.com/eriktonon/wally-west/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/eriktonon/wally-west)](https://github.com/eriktonon/wally-west/releases/latest)
@@ -13,7 +13,7 @@ Steps locais iniciam em menos de `70 ms` usando um binário C11 de isolamento de
 
 | Orquestrador | Banco / Broker Externo | Partida Fria de Step Local | Servidor MCP Nativo | SDK de Plugins UI Isolado | Quando Outra Ferramenta Atende Melhor |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Wally West (`v1.2.1`)** | Zero-SQL `ETS` + `DETS` *(padrão)* ou PostgreSQL 16 HA | `< 70 ms` (queda de UID em `C11`) | 15 tools + SSE (`read_only` / `author_only` / `full`) | Pacotes OCI/Ed25519 `.tgz` em iframe + STS proxy (desligado no Dia 0) | Executores bare-metal Windows ou macOS nativos (runners apenas Linux/POSIX) |
+| **Wally West (`v1.2.2`)** | Zero-SQL `ETS` + `DETS` *(padrão)* ou PostgreSQL 16 HA | `< 70 ms` (queda de UID em `C11`) | 15 tools + SSE (`read_only` / `author_only` / `full`) | Pacotes OCI/Ed25519 `.tgz` em iframe + STS proxy (desligado no Dia 0) | Executores bare-metal Windows ou macOS nativos (runners apenas Linux/POSIX) |
 | **Jenkins** | Arquivos XML (`JVM`) | Segundos (overhead de agente JVM) | Plugins externos da comunidade | Plugins clássicos na JVM/Groovy | Shared libraries legadas em Groovy e ecossistema antigo |
 | **Drone / Woodpecker CI** | SQLite / PostgreSQL | Subida de container por step | Não embutido | Extensões externas | Esteiras 100% containerizadas em que todo step exige Docker |
 
@@ -207,7 +207,7 @@ Autenticação e extensões ficam desacopladas para não complicar o uso básico
 | Recurso | Como Funciona | Console / CLI | Guia |
 | :--- | :--- | :--- | :--- |
 | **IAM Plugável** | Roda direto com `WALLY_ADMIN_TOKEN` ou `OIDC / JWKS` padrão (Keycloak / Entra ID / Okta). O acoplamento opcional com o [Salus IAM Auth](https://github.com/eriktonon/salus-iam-auth) (`v1.2.1+`) adiciona sessão Phantom, tokens S2S pós-quânticos (`Ed25519+ML-DSA-65` / RFC 10073), RBAC Zanzibar por workspace e segregação `forbid_trigger_author`. | `#/integracoes` / `wally status` | [07. Acoplamento Salus IAM PQC](docs/04-integracoes-e-cofre/07-acoplamento-salus-iam-pqc.md) |
-| **Modelos, Matrix e Step Actions** | 6 modelos offline `.wally.json` (+ federação read-only de catálogos), `strategy.matrix`, DAGs dinâmicos `.wally.child.json`, workflows reusáveis pinados por SHA e 7 Step Actions tipadas (`uses: nome@1`, incluindo `cosign-attest@1`). | `#/pipelines/new` / `wally marketplace` | [13. Marketplace e Step Actions](docs/03-guia-de-steps-e-dag/13-marketplace-e-step-actions.md) |
+| **Modelos, Matrix e Step Actions** | 6 modelos offline `.wally.json` (+ federação read-only de catálogos), sintaxe ergonômica `jobs`/`inputs`/`run`/`when` + `$WALLY_OUTPUT` + `wally fmt`, `strategy.matrix`, DAGs dinâmicos `.wally.child.json`, workflows reusáveis pinados por SHA e 8 Step Actions tipadas (`uses: nome@1`, incluindo `cosign-attest@1` e `aks-deploy@1`). | `#/pipelines/new` / `wally marketplace` | [13. Marketplace e Step Actions](docs/03-guia-de-steps-e-dag/13-marketplace-e-step-actions.md) |
 | **SDK de Plugins (`v1.0`)** | Vem **100% desabilitado no Dia 0** (`pin_to_menu: false` não polui o menu lateral). Suporta pulls `oci://` pinados por `@sha256:` com assinatura Ed25519 pré-extração, KV `plugin:storage` com cota/CAS, 3 pacotes `.tgz` sem daemon externo (`artifact-inspector`, `dora-delivery`, `finops-estimator`) em `iframe sandbox="allow-scripts"` e proxy `/api/v1/x/<id>/*` STS Ed25519 + OBO (`examples/plugins/cost-explorer/`). | `#/plugins` / `wally plugin-packages` | [09. SDK de Plugins em Camadas](docs/04-integracoes-e-cofre/09-sdk-plugins-acoplamento-codigo.md) |
 | **Servidor MCP (15 Tools)** | Endpoint Streamable HTTP/SSE (`POST` e `GET /api/v1/mcp`) e `stdio` (`wally mcp`) para Claude Code, Cursor, VS Code ou Antigravity, incluindo simulação pré-voo `wally_simulate_dag`. Controlado por `WALLY_MCP_MODE` (`read_only` / `author_only` / `full`) sem expor valores do cofre. | `#/mcp` / `wally mcp` | [08. Servidor MCP para LLMs](docs/04-integracoes-e-cofre/08-servidor-mcp-controle-llms.md) |
 

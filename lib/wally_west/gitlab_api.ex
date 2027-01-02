@@ -387,11 +387,14 @@ defmodule WallyWest.GitlabApi do
          "error" => "WALLY_JSON_TOO_LARGE"
        }}
     else
-      case WallyWest.Jsonc.decode(body) do
+      case WallyWest.Jsonc.decode_pipeline(body) do
         {:ok, decoded} when is_map(decoded) ->
+          inner = decoded["pipeline"]
+
           candidate =
-            if is_map(decoded["pipeline"]) and is_list(get_in(decoded, ["pipeline", "steps"])) do
-              decoded["pipeline"]
+            if is_map(inner) and
+                 (is_list(Map.get(inner, "steps")) or is_map(Map.get(inner, "jobs"))) do
+              inner
             else
               decoded
             end

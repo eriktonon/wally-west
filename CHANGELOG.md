@@ -4,6 +4,26 @@
 ## English
 All notable changes to Wally West are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+### [1.2.2] - 2027-01-02
+
+Introduces an ergonomic JSON-native `.wally.json` authoring standard, structured inter-job `$WALLY_OUTPUT` propagation, declarative `when` skip rules, the `aks-deploy@1` Step Action, and the canonical `./bin/wally fmt` formatter (`Issue #15`). Developers can author multi-stage cloud CI/CD definitions without nested backslash or quote escaping while keeping existing `steps` + `commands` manifests 100% compatible with identical `definition_hash` digests.
+
+#### Added
+
+- Ordered `jobs` map (`"jobs": { "<key>": { ... } }` with `Jason.OrderedObject` order preservation, deterministic Kahn topological fallback on plain JSON maps, and optional `name` defaulting to the job key) and concise `inputs` map (`options` / `choices`, `default`, `type`, `required`, `description`) accepting kebab-case, snake_case, or `UPPER_SNAKE_CASE` trigger keys (`Issue #15`).
+- Zero-escape `run` field supporting command strings, command lists, safe POSIX-quoted `argv` arrays (preserving `$VAR` / `${VAR}` expansion without word-splitting), and `{ "script", "args" }` objects binding positional `$1..$N` via `set --`, plus workspace-relative `workdir` in `exec` and `oci` (`-w /workspace/<workdir>`) (`Issue #15`).
+- Per-step `0600` `$WALLY_OUTPUT` capture (`key=value` and multiline `key<<EOF` blocks up to `64 KiB` across local and remote runners) propagated downstream as `${outputs.<job>.<key>}` and `WALLY_OUT_<JOB>_<KEY>`, alongside 11 built-in `WALLY_*` context variables (`WALLY_PIPELINE`, `WALLY_RUN_ID`, `WALLY_STEP_KEY`, `WALLY_EVENT`, `WALLY_REPO`, `WALLY_SHA`, `WALLY_SHORT_SHA`, `WALLY_BRANCH`, `WALLY_BASE_BRANCH`, `WALLY_PR_MERGED`, `WALLY_TAG`) (`Issue #15`).
+- Declarative `when` condition object (`status`, `event`, `branch`, `tag`, `env`, `outputs`) marking non-matching jobs `"skipped"` without consuming runner slots, plus the built-in `aks-deploy@1` Step Action (`az aks get-credentials`, `kubelogin`, `envsubst`, `kubectl apply` + `kubectl rollout status`) (`Issue #15`).
+- Canonical clean `.wally.json` formatter across `POST /api/v1/pipelines/format`, Studio (`Format clean .wally.json`), and offline `./bin/wally fmt [file|-] [--write|-w] [--steps] [--check]` (`Issue #15`).
+
+#### Fixed
+
+- Replaced the `O(N)` ETS job-table scan in `ets_running_counts_by_workspace/1` with an `O(running)` `:wally_running_workspace_jobs_ets` secondary index, keeping Weighted Fair-Queueing (`WFQ`) runner claims sub-millisecond across large terminal job histories.
+
+#### Security
+
+- Enforced segment-by-segment `File.lstat` anti-symlink and `..` traversal checks on `workdir`, zero shell injection across `run` `argv` arrays and `{ "script", "args" }` positional arguments, secret redaction on captured `$WALLY_OUTPUT` entries, and pre-archive removal of `.wally_step_output` before artifact bundling (`Issue #15`).
+
 ### [1.2.1] - 2027-01-01
 
 Adds a one-command remote runner auto-installer (`GET /install-runner.sh`), controller-hosted multi-arch bundle distribution (`/runners/dist/*`), and multi-tab installation commands in the `#/queue` registration modal (`Issue #14`). Operators can now connect bare-metal Linux servers, VMs, Proxmox VE hypervisors, or Docker/Podman workers with a single copy-paste command without manual tarball extraction.
@@ -141,6 +161,26 @@ Workload OIDC tokens and dynamic DAG mutations enforce strict least-privilege de
 ## Português (PT-BR)
 
 Todas as alterações relevantes do Wally West são documentadas neste arquivo. O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o projeto adota [Versionamento Semântico](https://semver.org/lang/pt-BR/).
+
+### [1.2.2] - 2027-01-02
+
+Introduz o padrão ergonômico JSON-nativo do `.wally.json`, propagação estruturada de outputs entre jobs via `$WALLY_OUTPUT`, filtros declarativos `when`, a Step Action `aks-deploy@1` e o formatador canônico `./bin/wally fmt` (`Issue #15`). Desenvolvedores passam a escrever esteiras cloud multi-estágio sem cascatas de barras e aspas escapadas, mantendo compatibilidade integral e mesmo `definition_hash` com manifestos `steps` + `commands` existentes.
+
+#### Adicionado
+
+- Mapa ordenado `jobs` (`"jobs": { "<key>": { ... } }` com preservação da ordem visual via `Jason.OrderedObject`, fallback topológico determinístico de Kahn em mapas comuns e `name` opcional assumindo a chave do job) e mapa enxuto `inputs` (`options` / `choices`, `default`, `type`, `required`, `description`) com matching flexível de chaves no disparo (`Issue #15`).
+- Campo `run` sem escape de aspas aceitando string, lista de comandos, vetores `argv` com quoting POSIX seguro (preservando expansão de `$VAR` / `${VAR}` sem *word-splitting*) e objetos `{ "script", "args" }` vinculando `$1..$N` via `set --`, além de `workdir` relativo nos modos `exec` e `oci` (`-w /workspace/<workdir>`) (`Issue #15`).
+- Captura `$WALLY_OUTPUT` `0600` por step (`chave=valor` e blocos multilinha `chave<<EOF` até `64 KiB` em runners locais e remotos) propagada aos dependentes via `${outputs.<job>.<chave>}` e `WALLY_OUT_<JOB>_<CHAVE>`, somada a 11 variáveis nativas de contexto `WALLY_*` (`WALLY_PIPELINE`, `WALLY_RUN_ID`, `WALLY_STEP_KEY`, `WALLY_EVENT`, `WALLY_REPO`, `WALLY_SHA`, `WALLY_SHORT_SHA`, `WALLY_BRANCH`, `WALLY_BASE_BRANCH`, `WALLY_PR_MERGED`, `WALLY_TAG`) (`Issue #15`).
+- Objeto declarativo `when` (`status`, `event`, `branch`, `tag`, `env`, `outputs`) marcando jobs fora do critério como `"skipped"` sem ocupar slots de runner, além da Step Action nativa `aks-deploy@1` (`az aks get-credentials`, `kubelogin`, `envsubst`, `kubectl apply` + `kubectl rollout status`) (`Issue #15`).
+- Formatador canônico de `.wally.json` limpo em `POST /api/v1/pipelines/format`, no Studio (`Formatar .wally.json limpo`) e na CLI offline `./bin/wally fmt [arquivo|-] [--write|-w] [--steps] [--check]` (`Issue #15`).
+
+#### Corrigido
+
+- Substituído o scan `O(N)` da tabela ETS de jobs em `ets_running_counts_by_workspace/1` pelo índice secundário `:wally_running_workspace_jobs_ets` em `O(running)`, mantendo claims de runner sob Weighted Fair-Queueing (`WFQ`) abaixo de `1 ms` mesmo com grandes históricos terminais.
+
+#### Segurança
+
+- Validação anti-symlink segmento a segmento via `File.lstat` e bloqueio de `..` em `workdir`, zero injeção de shell em vetores `argv` e argumentos posicionais de `{ "script", "args" }`, redação automática de segredos do cofre nos valores capturados em `$WALLY_OUTPUT` e remoção de `.wally_step_output` antes do empacotamento de artefatos (`Issue #15`).
 
 ### [1.2.1] - 2027-01-01
 

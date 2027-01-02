@@ -369,11 +369,12 @@ const draft = {
   wallyJsonState: "",
   parameters: [],
   runs_on: "",
+  jsonStyle: "steps",
   extra: {}
 };
 
 const UNSAFE_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const PIPELINE_MANAGED_KEYS = new Set(["name", "steps", "branches", "every_seconds", "parameters", "runs_on"]);
+const PIPELINE_MANAGED_KEYS = new Set(["name", "steps", "jobs", "branches", "every_seconds", "parameters", "inputs", "runs_on"]);
 const PIPELINE_READONLY_META_KEYS = new Set([
   "id",
   "inserted_at",
@@ -401,6 +402,9 @@ const STEP_MANAGED_KEYS = new Set([
   "key",
   "name",
   "commands",
+  "run",
+  "workdir",
+  "when",
   "needs",
   "source",
   "image",
@@ -578,15 +582,27 @@ function stripJsonc(rawInput) {
   return out;
 }
 
+function isPlainObject(value) {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function hasPipelineStepsOrJobsField(doc) {
+  if (!isPlainObject(doc)) return false;
+  return Array.isArray(doc.steps) || isPlainObject(doc.jobs);
+}
+
+function hasNonEmptyPipelineStepsOrJobs(doc) {
+  if (!isPlainObject(doc)) return false;
+  if (Array.isArray(doc.steps) && doc.steps.length > 0) return true;
+  if (isPlainObject(doc.jobs) && Object.keys(doc.jobs).length > 0) return true;
+  return false;
+}
+
 function unwrapWallyDocument(parsed) {
   if (
-    parsed &&
-    typeof parsed === "object" &&
-    !Array.isArray(parsed) &&
-    parsed.pipeline &&
-    typeof parsed.pipeline === "object" &&
-    !Array.isArray(parsed.pipeline) &&
-    Array.isArray(parsed.pipeline.steps)
+    isPlainObject(parsed) &&
+    isPlainObject(parsed.pipeline) &&
+    hasPipelineStepsOrJobsField(parsed.pipeline)
   ) {
     const inner = { ...parsed.pipeline };
     if (typeof parsed.$schema === "string" && parsed.$schema.trim() && !inner.$schema) {
@@ -777,6 +793,11 @@ function defaultSteps() {
       key: "echo",
       name: "Echo",
       commands: "echo wally-a",
+      commandsList: ["echo wally-a"],
+      runSpec: null,
+      runDisplayText: "",
+      workdir: "",
+      when: null,
       needs: "",
       provider: "",
       repo: "",
@@ -792,12 +813,18 @@ function defaultSteps() {
       cache: null,
       uses: "",
       with: null,
+      runs_on: "",
       extra: {}
     },
     {
       key: "after",
       name: wwText("Depois", "After"),
       commands: "echo wally-b",
+      commandsList: ["echo wally-b"],
+      runSpec: null,
+      runDisplayText: "",
+      workdir: "",
+      when: null,
       needs: "echo",
       provider: "",
       repo: "",
@@ -813,6 +840,7 @@ function defaultSteps() {
       cache: null,
       uses: "",
       with: null,
+      runs_on: "",
       extra: {}
     }
   ];
@@ -2672,7 +2700,7 @@ function localRuns() {
           timeout_seconds: step.timeout_seconds || 60,
           source: step.source || null,
           paths: step.paths || [],
-          commands: step.commands || [],
+          commands: stepDisplayCommandsArray(step),
           runs_on: step.runs_on || [],
           matrix_group: step.matrix_group || null,
           matrix_index: Number.isInteger(step.matrix_index) ? step.matrix_index : null,
@@ -3294,7 +3322,11 @@ function resolveStepSpec(run, stepKey) {
     ...fromRun,
     key: stepKey || fromRun.key || fromPipe.key || "",
     name: fromRun.name || fromGraph.name || fromPipe.name || stepKey || "",
-    commands: pickList(fromRun.commands, fromGraph.commands, fromPipe.commands),
+    commands: pickList(
+      Array.isArray(fromRun.commands) ? fromRun.commands : (fromRun.run ? runSpecToDisplayLines(fromRun.run) : null),
+      Array.isArray(fromGraph.commands) ? fromGraph.commands : (fromGraph.run ? runSpecToDisplayLines(fromGraph.run) : null),
+      Array.isArray(fromPipe.commands) ? fromPipe.commands : (fromPipe.run ? runSpecToDisplayLines(fromPipe.run) : null)
+    ),
     paths: pickList(fromRun.paths, fromGraph.paths, fromPipe.paths),
     needs: pickList(fromRun.needs, fromGraph.needs, fromPipe.needs),
     source: fromRun.source || fromGraph.source || fromPipe.source || null,
@@ -4365,6 +4397,648 @@ function pipelinesView() {
   );
 }
 
+function formatArgvTokenForDisplay(token) {
+  const str = String(token ?? "");
+  if (!str.length) return '""';
+  if (/^[A-Za-z0-9_./:@%+=,-]+$/.test(str)) return str;
+  return JSON.stringify(str);
+}
+
+function formatRunEntryForDisplay(entry) {
+  if (typeof entry === "string") {
+    return entry.trim();
+  }
+  if (Array.isArray(entry)) {
+    return entry.map((tok) => formatArgvTokenForDisplay(tok)).join(" ").trim();
+  }
+  if (isPlainObject(entry)) {
+    const head = typeof entry.script === "string"
+      ? entry.script
+      : (typeof entry.cmd === "string" ? entry.cmd : (typeof entry.command === "string" ? entry.command : ""));
+    if (head) {
+      const args = Array.isArray(entry.args)
+        ? entry.args.map((tok) => formatArgvTokenForDisplay(tok))
+        : [];
+      return [formatArgvTokenForDisplay(head), ...args].join(" ").trim();
+    }
+    return JSON.stringify(entry);
+  }
+  if (entry === null || entry === undefined) return "";
+  return String(entry).trim();
+}
+
+function runSpecToDisplayLines(runVal) {
+  if (typeof runVal === "string") {
+    return listField(runVal, "lines");
+  }
+  if (Array.isArray(runVal)) {
+    const lines = [];
+    for (const entry of runVal) {
+      if (typeof entry === "string") {
+        const subLines = listField(entry, "lines");
+        for (const sl of subLines) lines.push(sl);
+      } else {
+        const formatted = formatRunEntryForDisplay(entry);
+        if (formatted) lines.push(formatted);
+      }
+    }
+    return lines;
+  }
+  if (isPlainObject(runVal)) {
+    const formatted = formatRunEntryForDisplay(runVal);
+    return formatted ? [formatted] : [];
+  }
+  return [];
+}
+
+function isStructuredRunSpec(runVal) {
+  if (isPlainObject(runVal)) return true;
+  if (Array.isArray(runVal)) {
+    return runVal.some((entry) => Array.isArray(entry) || isPlainObject(entry));
+  }
+  return false;
+}
+
+function hasPreservedStructuredRunSpec(step) {
+  if (!step || isGateApproval(step.approval) || String(step.uses || "").trim()) return false;
+  if (step.runSpec === null || step.runSpec === undefined) return false;
+  if (!isStructuredRunSpec(step.runSpec)) return false;
+  return String(step.commands || "") === String(step.runDisplayText || "");
+}
+
+function stepDisplayCommandsArray(step) {
+  if (!step || typeof step !== "object") return [];
+  if (Array.isArray(step.commands) && step.commands.length > 0) {
+    return step.commands;
+  }
+  if (step.run !== undefined && step.run !== null) {
+    return runSpecToDisplayLines(step.run);
+  }
+  if (typeof step.commands === "string" && step.commands.trim()) {
+    return listField(step.commands, "lines");
+  }
+  return [];
+}
+
+function normalizeIncomingWallySteps(safeDoc) {
+  if (!isPlainObject(safeDoc)) return [];
+  if (Array.isArray(safeDoc.steps)) {
+    return safeDoc.steps;
+  }
+  if (isPlainObject(safeDoc.jobs)) {
+    const list = [];
+    for (const [jobKey, jobBody] of Object.entries(safeDoc.jobs)) {
+      if (UNSAFE_OBJECT_KEYS.has(jobKey)) continue;
+      if (!isPlainObject(jobBody)) continue;
+      const cleanKey = String(jobBody.key || jobKey || "").trim();
+      const cleanName = String(jobBody.name || cleanKey || "").trim();
+      list.push({
+        ...jobBody,
+        key: cleanKey,
+        name: cleanName || cleanKey
+      });
+    }
+    return list;
+  }
+  return [];
+}
+
+function normalizeInputsToParameters(safeDoc) {
+  if (!isPlainObject(safeDoc)) return [];
+  if (Array.isArray(safeDoc.parameters)) {
+    return cloneJsonValue(safeDoc.parameters);
+  }
+  if (!isPlainObject(safeDoc.inputs)) return [];
+  const params = [];
+  for (const [rawKey, rawSpec] of Object.entries(safeDoc.inputs)) {
+    if (UNSAFE_OBJECT_KEYS.has(rawKey)) continue;
+    const cleanKey = String(rawKey || "").trim();
+    if (!cleanKey) continue;
+    const paramName = cleanKey.toUpperCase().replace(/-/g, "_");
+    if (isPlainObject(rawSpec)) {
+      const rawChoices = Array.isArray(rawSpec.options)
+        ? rawSpec.options
+        : (Array.isArray(rawSpec.choices) ? rawSpec.choices : null);
+      let paramType = typeof rawSpec.type === "string" && rawSpec.type.trim()
+        ? rawSpec.type.trim()
+        : "";
+      if (!paramType) {
+        if (rawChoices && rawChoices.length > 0) paramType = "choice";
+        else if (typeof rawSpec.default === "boolean") paramType = "boolean";
+        else paramType = "string";
+      }
+      const item = { name: paramName, type: paramType };
+      if (rawChoices && rawChoices.length > 0) {
+        item.choices = cloneJsonValue(rawChoices);
+      }
+      if (rawSpec.default !== undefined && rawSpec.default !== null && rawSpec.default !== "") {
+        item.default = cloneJsonValue(rawSpec.default);
+      }
+      if (typeof rawSpec.required === "boolean") {
+        item.required = rawSpec.required;
+      }
+      if (typeof rawSpec.description === "string" && rawSpec.description.trim()) {
+        item.description = rawSpec.description.trim();
+      }
+      for (const extraKey of Object.keys(rawSpec)) {
+        if (
+          UNSAFE_OBJECT_KEYS.has(extraKey) ||
+          ["name", "type", "options", "choices", "default", "required", "description"].includes(extraKey)
+        ) {
+          continue;
+        }
+        if (rawSpec[extraKey] !== undefined && rawSpec[extraKey] !== null) {
+          item[extraKey] = cloneJsonValue(rawSpec[extraKey]);
+        }
+      }
+      params.push(item);
+    } else if (typeof rawSpec === "boolean") {
+      params.push({ name: paramName, type: "boolean", default: rawSpec, required: false });
+    } else if (typeof rawSpec === "string" || typeof rawSpec === "number") {
+      const strDef = String(rawSpec);
+      const entry = { name: paramName, type: "string", required: false };
+      if (strDef !== "") entry.default = strDef;
+      params.push(entry);
+    }
+  }
+  return params;
+}
+
+function pruneCleanWallyValue(val) {
+  if (val === null || val === undefined) return undefined;
+  if (typeof val === "string") {
+    return val.trim() === "" ? undefined : val;
+  }
+  if (typeof val === "boolean" || typeof val === "number") {
+    return Number.isNaN(val) ? undefined : val;
+  }
+  if (Array.isArray(val)) {
+    const arr = [];
+    for (const item of val) {
+      const cleaned = pruneCleanWallyValue(item);
+      if (cleaned !== undefined) arr.push(cleaned);
+    }
+    return arr.length > 0 ? arr : undefined;
+  }
+  if (isPlainObject(val)) {
+    const out = {};
+    for (const key of Object.keys(val)) {
+      if (UNSAFE_OBJECT_KEYS.has(key)) continue;
+      const cleaned = pruneCleanWallyValue(val[key]);
+      if (cleaned !== undefined) out[key] = cleaned;
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+  }
+  return undefined;
+}
+
+function pruneCleanRunValue(runVal) {
+  if (runVal === null || runVal === undefined) return undefined;
+  if (typeof runVal === "string") {
+    return runVal.trim() === "" ? undefined : runVal;
+  }
+  if (Array.isArray(runVal)) {
+    const out = [];
+    for (const entry of runVal) {
+      if (typeof entry === "string") {
+        if (entry.trim() !== "") out.push(entry);
+      } else if (Array.isArray(entry)) {
+        if (entry.length > 0) out.push(entry.map((tok) => String(tok ?? "")));
+      } else if (isPlainObject(entry)) {
+        const cleanedObj = pruneCleanWallyValue(entry);
+        if (cleanedObj !== undefined) out.push(cleanedObj);
+      }
+    }
+    return out.length > 0 ? out : undefined;
+  }
+  if (isPlainObject(runVal)) {
+    return pruneCleanWallyValue(runVal);
+  }
+  return undefined;
+}
+
+function formatCleanInputsOrParameters(rawDoc, style) {
+  const entries = [];
+  if (isPlainObject(rawDoc.inputs) && Object.keys(rawDoc.inputs).length > 0) {
+    for (const [rawKey, rawSpec] of Object.entries(rawDoc.inputs)) {
+      if (UNSAFE_OBJECT_KEYS.has(rawKey)) continue;
+      const cleanKey = String(rawKey || "").trim();
+      if (!cleanKey) continue;
+      const paramName = cleanKey.toUpperCase().replace(/-/g, "_");
+      if (isPlainObject(rawSpec)) {
+        const opts = pruneCleanWallyValue(Array.isArray(rawSpec.options) ? rawSpec.options : rawSpec.choices);
+        const hasDefault = rawSpec.default !== undefined && rawSpec.default !== null && rawSpec.default !== "";
+        let pType = typeof rawSpec.type === "string" && rawSpec.type.trim() ? rawSpec.type.trim() : "";
+        if (!pType) {
+          if (Array.isArray(opts) && opts.length > 0) pType = "choice";
+          else if (typeof rawSpec.default === "boolean") pType = "boolean";
+          else pType = "string";
+        }
+        const extra = {};
+        for (const ek of Object.keys(rawSpec)) {
+          if (UNSAFE_OBJECT_KEYS.has(ek) || ["name", "type", "options", "choices", "default", "required", "description"].includes(ek)) continue;
+          const ce = pruneCleanWallyValue(rawSpec[ek]);
+          if (ce !== undefined) extra[ek] = ce;
+        }
+        entries.push({
+          inputKey: cleanKey,
+          paramName,
+          type: pType,
+          options: Array.isArray(opts) ? opts : undefined,
+          hasDefault,
+          defaultVal: hasDefault ? cloneJsonValue(rawSpec.default) : undefined,
+          required: typeof rawSpec.required === "boolean" ? rawSpec.required : undefined,
+          description: typeof rawSpec.description === "string" && rawSpec.description.trim() ? rawSpec.description.trim() : undefined,
+          extra
+        });
+      } else if (typeof rawSpec === "boolean") {
+        entries.push({
+          inputKey: cleanKey,
+          paramName,
+          type: "boolean",
+          options: undefined,
+          hasDefault: true,
+          defaultVal: rawSpec,
+          required: false,
+          description: undefined,
+          extra: {}
+        });
+      } else if (typeof rawSpec === "string" || typeof rawSpec === "number") {
+        const strVal = String(rawSpec);
+        const hasDef = strVal.trim() !== "";
+        entries.push({
+          inputKey: cleanKey,
+          paramName,
+          type: "string",
+          options: undefined,
+          hasDefault: hasDef,
+          defaultVal: hasDef ? strVal : undefined,
+          required: false,
+          description: undefined,
+          extra: {}
+        });
+      }
+    }
+  } else if (Array.isArray(rawDoc.parameters) && rawDoc.parameters.length > 0) {
+    for (const rawParam of rawDoc.parameters) {
+      if (!isPlainObject(rawParam)) continue;
+      const cleanName = String(rawParam.name || "").trim();
+      if (!cleanName) continue;
+      const opts = pruneCleanWallyValue(Array.isArray(rawParam.choices) ? rawParam.choices : rawParam.options);
+      const hasDefault = rawParam.default !== undefined && rawParam.default !== null && rawParam.default !== "";
+      let pType = typeof rawParam.type === "string" && rawParam.type.trim() ? rawParam.type.trim() : "";
+      if (!pType) {
+        if (Array.isArray(opts) && opts.length > 0) pType = "choice";
+        else if (typeof rawParam.default === "boolean") pType = "boolean";
+        else pType = "string";
+      }
+      const extra = {};
+      for (const ek of Object.keys(rawParam)) {
+        if (UNSAFE_OBJECT_KEYS.has(ek) || ["name", "type", "options", "choices", "default", "required", "description"].includes(ek)) continue;
+        const ce = pruneCleanWallyValue(rawParam[ek]);
+        if (ce !== undefined) extra[ek] = ce;
+      }
+      entries.push({
+        inputKey: cleanName,
+        paramName: cleanName.toUpperCase().replace(/-/g, "_"),
+        type: pType,
+        options: Array.isArray(opts) ? opts : undefined,
+        hasDefault,
+        defaultVal: hasDefault ? cloneJsonValue(rawParam.default) : undefined,
+        required: typeof rawParam.required === "boolean" ? rawParam.required : undefined,
+        description: typeof rawParam.description === "string" && rawParam.description.trim() ? rawParam.description.trim() : undefined,
+        extra
+      });
+    }
+  }
+
+  if (!entries.length) return undefined;
+
+  if (style === "steps") {
+    return entries.map((entry) => {
+      const p = { name: entry.paramName, type: entry.type };
+      if (entry.options && entry.options.length > 0) p.choices = entry.options;
+      if (entry.hasDefault) p.default = entry.defaultVal;
+      if (entry.required === true || (entry.required === false && !entry.hasDefault)) {
+        p.required = entry.required;
+      }
+      if (entry.description) p.description = entry.description;
+      for (const ek of Object.keys(entry.extra)) p[ek] = entry.extra[ek];
+      return p;
+    });
+  }
+
+  const inputsMap = {};
+  for (const entry of entries) {
+    const spec = { type: entry.type };
+    if (entry.options && entry.options.length > 0) spec.options = entry.options;
+    if (entry.hasDefault) spec.default = entry.defaultVal;
+    if (entry.required === true || (entry.required === false && !entry.hasDefault)) {
+      spec.required = entry.required;
+    }
+    if (entry.description) spec.description = entry.description;
+    for (const ek of Object.keys(entry.extra)) spec[ek] = entry.extra[ek];
+    inputsMap[entry.inputKey] = spec;
+  }
+  return inputsMap;
+}
+
+const STEP_CANONICAL_KNOWN_KEYS = new Set([
+  "key",
+  "name",
+  "needs",
+  "when",
+  "if",
+  "runs_on",
+  "image",
+  "network",
+  "services",
+  "workdir",
+  "source",
+  "env",
+  "uses",
+  "with",
+  "approval",
+  "run",
+  "commands",
+  "paths",
+  "cache",
+  "reports",
+  "retry",
+  "strategy",
+  "timeout_seconds",
+  "max_log_bytes",
+  "continue_on_error",
+  "allow_dynamic_steps",
+  "id_token",
+  "permissions",
+  "environment",
+  "secrets"
+]);
+
+const ROOT_CANONICAL_KNOWN_KEYS = new Set([
+  "$schema",
+  "name",
+  "on",
+  "schedule",
+  "every_seconds",
+  "branches",
+  "inputs",
+  "parameters",
+  "concurrency",
+  "runs_on",
+  "priority",
+  "workspace_id",
+  "keep_runs",
+  "keep_days",
+  "acl",
+  "env",
+  "jobs",
+  "steps"
+]);
+
+function formatCleanStepBody(rawStep, style) {
+  const key = String((rawStep && rawStep.key) || "").trim();
+  const rawName = String((rawStep && rawStep.name) || "").trim();
+  const name = rawName || key;
+  const out = {};
+
+  if (style === "steps") {
+    if (key) out.key = key;
+    if (name) out.name = name;
+  } else if (name && name !== key) {
+    out.name = name;
+  }
+
+  const needsList = listField(rawStep && rawStep.needs);
+  if (needsList.length > 0) out.needs = needsList;
+
+  const cleanWhen = pruneCleanWallyValue(rawStep && rawStep.when);
+  if (isPlainObject(cleanWhen)) out.when = cleanWhen;
+
+  const stepIf = typeof (rawStep && rawStep.if) === "string" ? rawStep.if.trim() : "";
+  if (stepIf && stepIf !== "success") out.if = stepIf;
+
+  const stepRunsOn = listField(rawStep && rawStep.runs_on);
+  if (stepRunsOn.length > 0) out.runs_on = stepRunsOn;
+
+  const isApproval = isGateApproval(rawStep && rawStep.approval);
+  const image = typeof (rawStep && rawStep.image) === "string" ? rawStep.image.trim() : "";
+  if (!isApproval && image) out.image = image;
+
+  const network = typeof (rawStep && rawStep.network) === "string" ? rawStep.network.trim() : "";
+  if (!isApproval && network) out.network = network;
+
+  const cleanServices = pruneCleanWallyValue(rawStep && rawStep.services);
+  if (Array.isArray(cleanServices)) out.services = cleanServices;
+
+  const workdir = typeof (rawStep && rawStep.workdir) === "string" ? rawStep.workdir.trim() : "";
+  if (!isApproval && workdir) out.workdir = workdir;
+
+  const cleanSource = pruneCleanWallyValue(rawStep && rawStep.source);
+  if (isPlainObject(cleanSource)) out.source = cleanSource;
+
+  const cleanEnv = pruneCleanWallyValue(rawStep && rawStep.env);
+  if (isPlainObject(cleanEnv)) out.env = cleanEnv;
+
+  const uses = typeof (rawStep && rawStep.uses) === "string" ? rawStep.uses.trim() : "";
+  if (uses) out.uses = uses;
+
+  const cleanWith = pruneCleanWallyValue(rawStep && rawStep.with);
+  if (isPlainObject(cleanWith)) out.with = cleanWith;
+
+  if (isApproval) {
+    if (isPlainObject(rawStep.approval)) {
+      const cleanedPol = pruneCleanWallyValue(rawStep.approval);
+      out.approval = isPlainObject(cleanedPol) ? cleanedPol : true;
+    } else {
+      out.approval = true;
+    }
+  }
+
+  const hasRawRun = rawStep && rawStep.run !== undefined && rawStep.run !== null;
+  if (!isApproval) {
+    if (style === "jobs") {
+      if (hasRawRun) {
+        const cleanedRun = pruneCleanRunValue(rawStep.run);
+        if (cleanedRun !== undefined) out.run = cleanedRun;
+      } else {
+        const cmds = Array.isArray(rawStep && rawStep.commands)
+          ? rawStep.commands.map((c) => String(c ?? "").trim()).filter(Boolean)
+          : listField(rawStep && rawStep.commands, "lines");
+        if (cmds.length > 0) out.run = cmds;
+      }
+    } else if (hasRawRun && isStructuredRunSpec(rawStep.run)) {
+      const cleanedRun = pruneCleanRunValue(rawStep.run);
+      if (cleanedRun !== undefined) out.run = cleanedRun;
+    } else if (hasRawRun) {
+      const lines = runSpecToDisplayLines(rawStep.run);
+      if (lines.length > 0) out.commands = lines;
+    } else {
+      const cmds = Array.isArray(rawStep && rawStep.commands)
+        ? rawStep.commands.map((c) => String(c ?? "").trim()).filter(Boolean)
+        : listField(rawStep && rawStep.commands, "lines");
+      if (cmds.length > 0) out.commands = cmds;
+    }
+  }
+
+  const pathsList = listField(rawStep && rawStep.paths);
+  if (pathsList.length > 0) out.paths = pathsList;
+
+  const cleanCache = pruneCleanWallyValue(rawStep && rawStep.cache);
+  if (isPlainObject(cleanCache)) out.cache = cleanCache;
+
+  const cleanReports = pruneCleanWallyValue(rawStep && rawStep.reports);
+  if (isPlainObject(cleanReports)) out.reports = cleanReports;
+
+  const cleanRetry = pruneCleanWallyValue(rawStep && rawStep.retry);
+  if (isPlainObject(cleanRetry)) out.retry = cleanRetry;
+
+  const cleanStrategy = pruneCleanWallyValue(rawStep && rawStep.strategy);
+  if (isPlainObject(cleanStrategy)) out.strategy = cleanStrategy;
+
+  const timeout = Number(rawStep && rawStep.timeout_seconds);
+  if (Number.isFinite(timeout) && timeout > 0 && timeout !== 60) {
+    out.timeout_seconds = timeout;
+  }
+
+  const maxLogBytes = Number(rawStep && rawStep.max_log_bytes);
+  if (Number.isFinite(maxLogBytes) && maxLogBytes > 0) {
+    out.max_log_bytes = maxLogBytes;
+  }
+
+  if (rawStep && rawStep.continue_on_error === true) {
+    out.continue_on_error = true;
+  }
+
+  if (rawStep && rawStep.allow_dynamic_steps === true) {
+    out.allow_dynamic_steps = true;
+  }
+
+  if (rawStep && rawStep.id_token !== undefined && rawStep.id_token !== null && rawStep.id_token !== "none") {
+    const cleanIdTok = pruneCleanWallyValue(rawStep.id_token);
+    if (cleanIdTok !== undefined) out.id_token = cleanIdTok;
+  }
+
+  const cleanPerms = pruneCleanWallyValue(rawStep && rawStep.permissions);
+  if (cleanPerms !== undefined) out.permissions = cleanPerms;
+
+  const cleanEnvTarget = pruneCleanWallyValue(rawStep && rawStep.environment);
+  if (cleanEnvTarget !== undefined) out.environment = cleanEnvTarget;
+
+  const cleanSecrets = pruneCleanWallyValue(rawStep && rawStep.secrets);
+  if (cleanSecrets !== undefined) out.secrets = cleanSecrets;
+
+  if (isPlainObject(rawStep)) {
+    for (const extraKey of Object.keys(rawStep)) {
+      if (UNSAFE_OBJECT_KEYS.has(extraKey) || STEP_CANONICAL_KNOWN_KEYS.has(extraKey)) continue;
+      const cleanedExtra = pruneCleanWallyValue(rawStep[extraKey]);
+      if (cleanedExtra !== undefined) out[extraKey] = cleanedExtra;
+    }
+  }
+
+  return out;
+}
+
+function formatCleanWallyDoc(doc, opts = { style: "jobs" }) {
+  const style = opts && opts.style === "steps" ? "steps" : "jobs";
+  const unwrapped = unwrapWallyDocument(doc);
+  const safeDoc = isPlainObject(unwrapped) ? unwrapped : {};
+  const out = {};
+
+  if (typeof safeDoc.$schema === "string" && safeDoc.$schema.trim()) {
+    out.$schema = safeDoc.$schema.trim();
+  }
+
+  const cleanName = String(safeDoc.name || "").trim();
+  if (cleanName) out.name = cleanName;
+
+  const cleanOn = pruneCleanWallyValue(safeDoc.on);
+  if (cleanOn !== undefined) out.on = cleanOn;
+
+  const everyNum = Number(safeDoc.every_seconds);
+  const hasEvery = safeDoc.every_seconds !== null && safeDoc.every_seconds !== undefined && safeDoc.every_seconds !== "" && Number.isFinite(everyNum) && everyNum >= 1;
+  const cleanSchedule = pruneCleanWallyValue(safeDoc.schedule);
+  if (!hasEvery && isPlainObject(cleanSchedule)) {
+    out.schedule = cleanSchedule;
+  }
+  if (hasEvery) {
+    out.every_seconds = everyNum;
+  }
+
+  const branches = listField(safeDoc.branches);
+  if (branches.length > 0) out.branches = branches;
+
+  const formattedInputsOrParams = formatCleanInputsOrParameters(safeDoc, style);
+  if (formattedInputsOrParams !== undefined) {
+    if (style === "steps") out.parameters = formattedInputsOrParams;
+    else out.inputs = formattedInputsOrParams;
+  }
+
+  const cleanConcurrency = pruneCleanWallyValue(safeDoc.concurrency);
+  if (isPlainObject(cleanConcurrency)) out.concurrency = cleanConcurrency;
+
+  const pipeRunsOn = listField(safeDoc.runs_on);
+  if (pipeRunsOn.length > 0) out.runs_on = pipeRunsOn;
+
+  const priority = typeof safeDoc.priority === "string" ? safeDoc.priority.trim() : "";
+  if (priority && priority !== "normal") out.priority = priority;
+
+  const keepRuns = Number(safeDoc.keep_runs);
+  if (safeDoc.keep_runs !== null && safeDoc.keep_runs !== undefined && safeDoc.keep_runs !== "" && Number.isFinite(keepRuns) && keepRuns > 0) {
+    out.keep_runs = keepRuns;
+  }
+
+  const keepDays = Number(safeDoc.keep_days);
+  if (safeDoc.keep_days !== null && safeDoc.keep_days !== undefined && safeDoc.keep_days !== "" && Number.isFinite(keepDays) && keepDays > 0) {
+    out.keep_days = keepDays;
+  }
+
+  const cleanAcl = pruneCleanWallyValue(safeDoc.acl);
+  if (isPlainObject(cleanAcl)) out.acl = cleanAcl;
+
+  const cleanPipeEnv = pruneCleanWallyValue(safeDoc.env);
+  if (isPlainObject(cleanPipeEnv)) out.env = cleanPipeEnv;
+
+  const workspaceId = typeof safeDoc.workspace_id === "string" ? safeDoc.workspace_id.trim() : "";
+  if (workspaceId && workspaceId !== "default") out.workspace_id = workspaceId;
+
+  for (const extraKey of Object.keys(safeDoc)) {
+    if (
+      UNSAFE_OBJECT_KEYS.has(extraKey) ||
+      ROOT_CANONICAL_KNOWN_KEYS.has(extraKey) ||
+      PIPELINE_READONLY_META_KEYS.has(extraKey)
+    ) {
+      continue;
+    }
+    const cleanedExtra = pruneCleanWallyValue(safeDoc[extraKey]);
+    if (cleanedExtra !== undefined) out[extraKey] = cleanedExtra;
+  }
+
+  const rawSteps = normalizeIncomingWallySteps(safeDoc);
+  if (style === "steps") {
+    out.steps = rawSteps.map((step) => formatCleanStepBody(step, "steps"));
+  } else {
+    const jobsMap = {};
+    rawSteps.forEach((step, idx) => {
+      const jobKey = String((step && step.key) || `step-${idx + 1}`).trim();
+      if (!jobKey || UNSAFE_OBJECT_KEYS.has(jobKey)) return;
+      jobsMap[jobKey] = formatCleanStepBody({ ...step, key: jobKey }, "jobs");
+    });
+    out.jobs = jobsMap;
+  }
+
+  return out;
+}
+
+function serializeStudioEditorJson(doc) {
+  const targetDoc = doc || readDoc();
+  if (draft.jsonStyle === "jobs") {
+    return JSON.stringify(formatCleanWallyDoc(targetDoc, { style: "jobs" }), null, 2);
+  }
+  return JSON.stringify(targetDoc, null, 2);
+}
+
 function readStepCommands(step) {
   const text = String((step && step.commands) || "");
   const preserved = Array.isArray(step && step.commandsList) ? step.commandsList : null;
@@ -4399,16 +5073,26 @@ function readDoc() {
   doc.steps = draft.steps.map((step) => {
       const approval = isGateApproval(step.approval);
       const key = String(step.key || "").trim();
+      const preserveStructuredRun = hasPreservedStructuredRunSpec(step);
       const item = {
         key,
         name: String(step.name || "").trim() || key,
-        commands: approval ? [] : readStepCommands(step),
+        ...(preserveStructuredRun
+          ? { run: cloneJsonValue(step.runSpec) }
+          : { commands: approval ? [] : readStepCommands(step) }),
         needs: listField(step.needs),
         if: step.if || "success",
         continue_on_error: step.continue_on_error === true,
         paths: listField(step.paths)
       };
       if (approval) item.approval = cloneJsonValue(gateApprovalValue(step.approval));
+      const workdir = String(step.workdir || "").trim();
+      if (!approval && workdir) {
+        item.workdir = workdir;
+      }
+      if (step.when && isPlainObject(step.when) && Object.keys(step.when).length > 0) {
+        item.when = cloneJsonValue(step.when);
+      }
       const timeout = Number(step.timeout_seconds);
       if (Number.isInteger(timeout) && timeout >= 10 && timeout <= 86400 && timeout !== 60) {
         item.timeout_seconds = timeout;
@@ -4434,7 +5118,7 @@ function readDoc() {
         if (step.with && typeof step.with === "object" && !Array.isArray(step.with)) {
           item.with = cloneJsonValue(step.with);
         }
-        if (!item.commands.length) delete item.commands;
+        if (Array.isArray(item.commands) && !item.commands.length) delete item.commands;
       }
       const stepRunsOn = listField(step.runs_on);
       if (stepRunsOn.length > 0) {
@@ -4496,14 +5180,20 @@ function clampStudioStepIndex() {
 }
 
 function writeDoc(doc, keepText) {
-  const safeDoc = doc && typeof doc === "object" && !Array.isArray(doc) ? doc : {};
+  const unwrapped = unwrapWallyDocument(doc);
+  const safeDoc = isPlainObject(unwrapped) ? unwrapped : {};
+  if (isPlainObject(safeDoc.jobs) && !Array.isArray(safeDoc.steps)) {
+    draft.jsonStyle = "jobs";
+  } else if (keepText && Array.isArray(safeDoc.steps) && !isPlainObject(safeDoc.jobs)) {
+    draft.jsonStyle = "steps";
+  }
   const text = keepText ? draft.text : null;
   draft.name = String(safeDoc.name || "").trim();
   const branches = Array.isArray(safeDoc.branches) ? safeDoc.branches : listField(safeDoc.branches);
   draft.branches = branches.join(", ");
   const every = safeDoc.every_seconds;
   draft.every_seconds = every === null || every === undefined || every === "" ? "" : String(every);
-  draft.parameters = Array.isArray(safeDoc.parameters) ? cloneJsonValue(safeDoc.parameters) : [];
+  draft.parameters = normalizeInputsToParameters(safeDoc);
   const docRunsOn = Array.isArray(safeDoc.runs_on) ? safeDoc.runs_on : listField(safeDoc.runs_on);
   draft.runs_on = docRunsOn.join(", ");
   const hasServerMeta = [
@@ -4530,9 +5220,19 @@ function writeDoc(doc, keepText) {
     docExtra[key] = cloneJsonValue(val);
   }
   draft.extra = docExtra;
-  draft.steps = (safeDoc.steps || []).map((step) => {
+  const incomingSteps = normalizeIncomingWallySteps(safeDoc);
+  draft.steps = incomingSteps.map((step) => {
     const source = step && step.source ? step.source : {};
-    const commands = Array.isArray(step && step.commands) ? step.commands : listField(step && step.commands, "lines");
+    const hasRun = Boolean(step && Object.prototype.hasOwnProperty.call(step, "run") && step.run !== null && step.run !== undefined);
+    const commands = hasRun
+      ? runSpecToDisplayLines(step.run)
+      : (Array.isArray(step && step.commands) ? step.commands : listField(step && step.commands, "lines"));
+    const commandsJoined = commands.join("\n");
+    const preservedRunSpec = hasRun ? cloneJsonValue(step.run) : null;
+    const workdir = (step && typeof step.workdir === "string" && step.workdir.trim()) ? step.workdir.trim() : "";
+    const whenVal = (step && isPlainObject(step.when) && Object.keys(step.when).length > 0)
+      ? cloneJsonValue(step.when)
+      : null;
     const needs = Array.isArray(step && step.needs) ? step.needs : listField(step && step.needs);
     const paths = Array.isArray(step && step.paths) ? step.paths : listField(step && step.paths);
     const stepRunsOn = Array.isArray(step && step.runs_on) ? step.runs_on : listField(step && step.runs_on);
@@ -4548,8 +5248,12 @@ function writeDoc(doc, keepText) {
     return {
       key: String((step && step.key) || ""),
       name: String((step && (step.name || step.key)) || ""),
-      commands: commands.join("\n"),
+      commands: commandsJoined,
       commandsList: commands.slice(),
+      runSpec: preservedRunSpec,
+      runDisplayText: hasRun ? commandsJoined : "",
+      workdir,
+      when: whenVal,
       needs: needs.join(", "),
       provider: String(source.provider || ""),
       repo: String(source.repo || ""),
@@ -4572,7 +5276,7 @@ function writeDoc(doc, keepText) {
     };
   });
   clampStudioStepIndex();
-  draft.text = text === null ? JSON.stringify(readDoc(), null, 2) : text;
+  draft.text = text === null ? serializeStudioEditorJson(readDoc()) : text;
 }
 
 function syncDraft() {
@@ -4595,9 +5299,10 @@ function syncDraft() {
     draft.id = id;
     draft.missing = false;
     draft.loadedFor = `edit:${id}`;
+    draft.jsonStyle = isPlainObject(pipeline.jobs) && !Array.isArray(pipeline.steps) ? "jobs" : "steps";
     state.studioStepIndex = 0;
     state.inspectorOpen = true;
-    const sourceStep = (pipeline.steps || []).find((step) => step && step.source && step.source.provider);
+    const sourceStep = normalizeIncomingWallySteps(pipeline).find((step) => step && step.source && step.source.provider);
     if (pipeline.provider) state.webhookProvider = pipeline.provider;
     else if (sourceStep) state.webhookProvider = sourceStep.source.provider;
     writeDoc(pipeline, false);
@@ -4627,6 +5332,7 @@ function syncDraft() {
       draft.every_seconds = "";
       draft.parameters = [];
       draft.runs_on = "";
+      draft.jsonStyle = "steps";
       draft.extra = {};
       draft.steps = defaultSteps();
       draft.bindOrigin = "studio";
@@ -4641,7 +5347,7 @@ function syncDraft() {
       state.studioFileMenuOpen = false;
       state.studioTriggersOpen = false;
       state.studioStepAdvancedOpen = false;
-      draft.text = JSON.stringify(readDoc(), null, 2);
+      draft.text = serializeStudioEditorJson(readDoc());
       if (bpSlug && typeof hydrateStudioBlueprintFromSlug === "function") {
         hydrateStudioBlueprintFromSlug(bpSlug);
       }
@@ -4688,6 +5394,8 @@ function boardNodes() {
     if (step.uses) badges.push(`<span class="micro-tag">uses: ${esc(step.uses)}</span>`);
     if (Array.isArray(step.runs_on) && step.runs_on.length) badges.push(`<span class="micro-tag micro-elixir">runs_on: ${esc(step.runs_on.join(","))}</span>`);
     if (step.image) badges.push(`<span class="micro-tag">img: ${esc(step.image)}</span>`);
+    if (step.workdir) badges.push(`<span class="micro-tag">workdir: ${esc(step.workdir)}</span>`);
+    if (isPlainObject(step.when) && Object.keys(step.when).length) badges.push(`<span class="micro-tag micro-teal">when</span>`);
     if (step.source && step.source.provider) badges.push(`<span class="micro-tag">${esc(providerNames[step.source.provider] || step.source.provider)}</span>`);
     if (step.timeout_seconds && step.timeout_seconds !== 60) badges.push(`<span class="micro-tag">${esc(step.timeout_seconds)}s</span>`);
 
@@ -4698,13 +5406,15 @@ function boardNodes() {
       needsSummaryHtml = `<span class="node-needs-k">${wwText('Espera:', 'Waits for:')}</span>${visibleNeeds}${restCount}`;
     }
 
+    const previewCmd = stepDisplayCommandsArray(step)[0] || wwText('sem comando', 'no command');
+
     return `<article class="node${selected ? " is-selected" : ""}${selected && !state.inspectorOpen ? " is-inspector-closed" : ""}" data-step-index="${index}">
       <div class="node-stage-row">
         <span class="stage-pill">${wwText('Estágio', 'Stage')} ${stageInfo.stage}${stageInfo.parallel ? wwText(' · Paralelo', ' · Parallel') : ""}</span>
         <button type="button" class="quiet" data-action="select-step" data-index="${index}" data-focus-id="select-${index}" aria-pressed="${isEditing ? "true" : "false"}" aria-expanded="${isEditing ? "true" : "false"}" aria-controls="step-inspector">${selectLabel}</button>
       </div>
       <header><strong>${esc(step.name || step.key || `Step ${index + 1}`)}</strong><code>${esc(step.key)}</code></header>
-      <p class="node-cmd">${esc(isGateApproval(step.approval) ? wwText('gate de aprovação manual', 'manual approval gate') : (step.uses ? `uses ${step.uses}` : ((step.commands || [])[0] || wwText('sem comando', 'no command'))))}</p>
+      <p class="node-cmd">${esc(isGateApproval(step.approval) ? wwText('gate de aprovação manual', 'manual approval gate') : (step.uses ? `uses ${step.uses}` : previewCmd))}</p>
       <div class="node-badges">${badges.join("")}</div>
       <div class="node-actions">
         <button type="button" class="quiet" data-action="move-step" data-index="${index}" data-dir="-1" data-focus-id="before-${index}" aria-keyshortcuts="Alt+ArrowLeft" aria-label="${esc(wwText(`Mover ${step.key} para a posição anterior`, `Move ${step.key} to the previous position`))}"${first}>${wwText('Mover antes', 'Move earlier')}</button>
@@ -4838,6 +5548,7 @@ function studioFileMenuHtml(scope = "board") {
     </button>
     <div class="studio-file-menu" role="menu"${isOpen ? "" : " hidden"}>
       <button type="button" class="studio-file-menu-item" role="menuitem" data-action="import-wally-json" data-focus-id="import-wally-json${suffix}">${wwText("Importar .json / JSONC…", "Import .json / JSONC…")}</button>
+      <button type="button" class="studio-file-menu-item" role="menuitem" data-action="format-clean-wally-json" data-focus-id="format-clean-wally-json${suffix}">${wwText("Simplificar JSON (padrão jobs)", "Simplify JSON (jobs standard)")}</button>
       <button type="button" class="studio-file-menu-item" role="menuitem" data-action="export-wally-json" data-focus-id="export-wally-json${suffix}">${wwText("Baixar .wally.json", "Download .wally.json")}</button>
       <button type="button" class="studio-file-menu-item" role="menuitem" data-action="copy-wally-json" data-focus-id="copy-wally-json${suffix}">${state.copiedWallyJson ? wwText("JSON copiado ✓", "JSON copied ✓") : wwText("Copiar JSON", "Copy JSON")}</button>
     </div>
@@ -5313,7 +6024,7 @@ function stepApprovalPolicyHtml(step) {
 
 function syncStudioJsonAndBoard() {
   const doc = readDoc();
-  draft.text = JSON.stringify(doc, null, 2);
+  draft.text = serializeStudioEditorJson(doc);
   const area = document.getElementById("pipeline-json");
   if (area) {
     area.value = draft.text;
@@ -5463,7 +6174,7 @@ function studioView() {
     return shell(title, lede, `<p class="empty">${wwText("Carregando pipeline...", "Loading pipeline...")}</p>`);
   }
   const doc = readDoc();
-  if (!draft.text) draft.text = JSON.stringify(doc, null, 2);
+  if (!draft.text) draft.text = serializeStudioEditorJson(doc);
   if (draft.steps.some((s) => s && String(s.uses || "").trim()) && typeof ensurePluginsCatalogLoaded === "function") {
     ensurePluginsCatalogLoaded(true, false);
   }
@@ -5536,8 +6247,8 @@ function studioView() {
         <span>${wwText("Documento JSON / JSONC", "JSON / JSONC document")} <em>.wally.json</em></span>
         <div class="studio-json-tools">
           ${mode === "json"
-            ? `${studioModeSwitchHtml()}<span id="json-valid-pill" class="json-valid-pill${dagCycle ? " is-bad" : ""}">${esc(jsonStatusText)}</span>${studioFileMenuHtml("json")}`
-            : `<span id="json-valid-pill" class="json-valid-pill${dagCycle ? " is-bad" : ""}">${esc(jsonStatusText)}</span><button class="quiet" type="button" data-action="copy-wally-json" data-focus-id="copy-wally-json-pane">${state.copiedWallyJson ? wwText("Copiado", "Copied") : wwText("Copiar", "Copy")}</button>`}
+            ? `${studioModeSwitchHtml()}<span id="json-valid-pill" class="json-valid-pill${dagCycle ? " is-bad" : ""}">${esc(jsonStatusText)}</span><button class="quiet" type="button" data-action="format-clean-wally-json" data-focus-id="format-clean-wally-json-pane">${wwText("Simplificar JSON (padrão jobs)", "Simplify JSON (jobs standard)")}</button>${studioFileMenuHtml("json")}`
+            : `<span id="json-valid-pill" class="json-valid-pill${dagCycle ? " is-bad" : ""}">${esc(jsonStatusText)}</span><button class="quiet" type="button" data-action="format-clean-wally-json" data-focus-id="format-clean-wally-json-pane">${wwText("Simplificar JSON (padrão jobs)", "Simplify JSON (jobs standard)")}</button><button class="quiet" type="button" data-action="copy-wally-json" data-focus-id="copy-wally-json-pane">${state.copiedWallyJson ? wwText("Copiado", "Copied") : wwText("Copiar", "Copy")}</button>`}
         </div>
       </h2>
       <textarea id="pipeline-json" spellcheck="false" aria-label="${wwText("Documento JSON ou JSONC da pipeline (aceita comentários //, /* */ e $schema)", "Pipeline JSON or JSONC document (supports //, /* */ comments and $schema)")}" aria-describedby="json-error">${esc(draft.text)}</textarea>
@@ -6029,7 +6740,7 @@ async function savePipeline(event) {
           throw new Error(wwText(`Papel inválido em roles do gate "${key}": use até 32 papéis com letras, números, ":", "_" ou "-".`, `Invalid role in gate "${key}": use up to 32 roles with letters, numbers, ":", "_" or "-".`));
         }
       }
-      if (!isGateApproval(rawStep.approval) && !String(rawStep.uses || "").trim() && !readStepCommands(rawStep).length) {
+      if (!isGateApproval(rawStep.approval) && !String(rawStep.uses || "").trim() && !hasPreservedStructuredRunSpec(rawStep) && !readStepCommands(rawStep).length) {
         state.studioStepIndex = i;
         state.inspectorOpen = true;
         state.focusId = "step-commands";
@@ -6778,13 +7489,13 @@ function extractParsedBlobDocument(blob) {
   if (!blob || blob.present !== true || blob.error) return null;
   if (blob.parsed && typeof blob.parsed === "object") {
     const doc = unwrapWallyDocument(blob.parsed);
-    if (doc && Array.isArray(doc.steps) && doc.steps.length) return doc;
+    if (hasNonEmptyPipelineStepsOrJobs(doc)) return doc;
   }
   const rawText = typeof blob.content === "string" ? blob.content : (typeof blob.raw === "string" ? blob.raw : "");
   if (rawText) {
     try {
       const doc = parseWallyJsonc(rawText);
-      if (doc && typeof doc === "object" && Array.isArray(doc.steps) && doc.steps.length) return doc;
+      if (hasNonEmptyPipelineStepsOrJobs(doc)) return doc;
     } catch (_err) {
       return null;
     }
@@ -7032,7 +7743,7 @@ async function selectGitlabRepo(repo, defaultBranch) {
       draft.name = `${path.split("/").pop() || path}${suffix}`.slice(0, 80);
     }
     draft.dirty = true;
-    draft.text = JSON.stringify(readDoc(), null, 2);
+    draft.text = serializeStudioEditorJson(readDoc());
     cat.blobBusy = false;
     cat.open = false;
     state.focusId = "save-pipeline";
@@ -7156,24 +7867,26 @@ async function submitTriggerModal(event) {
   }
 }
 
-function buildCleanWallyJsonPayload() {
+function buildCleanWallyJsonPayload(opts = { style: "jobs" }) {
   const area = document.getElementById("pipeline-json");
+  let sourceDoc = null;
   if (state.studioMode === "json" && area && area.value.trim()) {
     try {
       const parsed = parseWallyJsonc(area.value);
-      if (parsed && Array.isArray(parsed.steps)) writeDoc(parsed, true);
+      if (hasPipelineStepsOrJobsField(parsed)) {
+        writeDoc(parsed, true);
+        sourceDoc = parsed;
+      }
     } catch (_err) {
       // Export last valid draft state if JSON textarea currently has syntax error
     }
   }
-  const doc = readDoc();
-  const { $schema: docSchema, name: docName, steps: docSteps, ...docRest } = doc;
-  const cleanDoc = {
-    ...(docSchema ? { $schema: docSchema } : {}),
-    name: docName || "pipeline",
-    ...docRest,
-    steps: docSteps || []
-  };
+  const style = opts && opts.style === "steps" ? "steps" : "jobs";
+  const baseDoc = sourceDoc || readDoc();
+  const cleanDoc = formatCleanWallyDoc(
+    { ...baseDoc, name: String(baseDoc.name || "").trim() || "pipeline" },
+    { style }
+  );
   const slug = String(cleanDoc.name || "pipeline")
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, "-")
@@ -7181,6 +7894,66 @@ function buildCleanWallyJsonPayload() {
   const fileName = `${slug}.wally.json`;
   const jsonText = `${JSON.stringify(cleanDoc, null, 2)}\n`;
   return { cleanDoc, fileName, jsonText };
+}
+
+function formatStudioWallyJsonClean() {
+  const area = document.getElementById("pipeline-json");
+  const errorEl = document.getElementById("json-error");
+  let sourceDoc = null;
+  if (area && typeof area.value === "string" && area.value.trim()) {
+    try {
+      const parsed = parseWallyJsonc(area.value);
+      if (!hasPipelineStepsOrJobsField(parsed)) {
+        throw new Error("MISSING_STEPS_OR_JOBS");
+      }
+      writeDoc(parsed, true);
+      sourceDoc = parsed;
+    } catch (failure) {
+      if (area) area.setAttribute("aria-invalid", "true");
+      if (errorEl) {
+        errorEl.textContent = failure && failure.message === "MISSING_STEPS_OR_JOBS"
+          ? wwText("O documento precisa declarar jobs (mapa) ou steps (lista).", "The document must declare jobs (map) or steps (list).")
+          : wwText("JSON/JSONC inválido — corrija a sintaxe antes de simplificar.", "Invalid JSON/JSONC — fix syntax before simplifying.");
+      }
+      announce(wwText(
+        "Corrija o erro de sintaxe JSON/JSONC antes de simplificar o documento.",
+        "Fix the JSON/JSONC syntax error before simplifying the document."
+      ));
+      return false;
+    }
+  }
+  const targetDoc = sourceDoc || readDoc();
+  const cleanDoc = formatCleanWallyDoc(targetDoc, { style: "jobs" });
+  draft.jsonStyle = "jobs";
+  draft.text = JSON.stringify(cleanDoc, null, 2);
+  draft.dirty = true;
+  if (area) {
+    area.value = draft.text;
+    area.setAttribute("aria-invalid", "false");
+  }
+  if (errorEl) errorEl.textContent = "";
+  const normalizedDoc = readDoc();
+  const board = document.getElementById("board");
+  if (board) board.innerHTML = boardNodes();
+  const stages = document.getElementById("stage-overview");
+  if (stages) stages.innerHTML = stageOverviewHtml(normalizedDoc);
+  const edges = document.getElementById("board-edges");
+  if (edges) edges.innerHTML = boardEdgesHtml(normalizedDoc);
+  const inspectorSlot = document.getElementById("step-inspector-slot");
+  if (inspectorSlot) inspectorSlot.innerHTML = stepInspectorHtml();
+  const jsonStatusEl = document.getElementById("json-valid-pill");
+  if (jsonStatusEl) {
+    const { cols, hasCycle } = analyzeDag(normalizedDoc.steps);
+    jsonStatusEl.textContent = hasCycle
+      ? wwText("Ciclo detectado nas dependências", "Cycle detected in dependencies")
+      : `${wwText("JSON válido ·", "Valid JSON ·")} ${normalizedDoc.steps.length} steps · ${cols.length} ${wwText("estágios", "stages")}`;
+    jsonStatusEl.classList.toggle("is-bad", hasCycle);
+  }
+  announce(wwText(
+    "JSON simplificado para o padrão jobs sem campos nulos ou valores padrão redundantes.",
+    "JSON simplified to the jobs standard without null fields or redundant defaults."
+  ));
+  return true;
 }
 
 function exportWallyJson() {
@@ -7226,8 +7999,13 @@ async function handleImportWallyJsonFile(file) {
   try {
     const rawText = await file.text();
     const candidate = parseWallyJsonc(rawText);
-    if (!candidate || typeof candidate !== "object" || !Array.isArray(candidate.steps) || !candidate.steps.length) {
-      throw new Error(wwText("O arquivo precisa conter um objeto JSON/JSONC com uma lista não vazia em steps.", "The file must contain a JSON/JSONC object with a non-empty steps list."));
+    const hasSteps = Boolean(candidate && typeof candidate === "object" && Array.isArray(candidate.steps) && candidate.steps.length > 0);
+    const hasJobs = Boolean(candidate && typeof candidate === "object" && candidate.jobs && typeof candidate.jobs === "object" && !Array.isArray(candidate.jobs) && Object.keys(candidate.jobs).length > 0);
+    if (!hasSteps && !hasJobs) {
+      throw new Error(wwText(
+        "O arquivo precisa conter um objeto JSON/JSONC com jobs (mapa não vazio) ou steps (lista não vazia).",
+        "The file must contain a JSON/JSONC object with non-empty jobs (map) or steps (list)."
+      ));
     }
     writeDoc(candidate, false);
     draft.dirty = true;
@@ -8202,6 +8980,11 @@ document.body.addEventListener("click", (event) => {
   if (action === "import-wally-json") {
     closeStudioFileMenuDom();
     document.getElementById("wally-import-file")?.click();
+    return;
+  }
+  if (action === "format-clean-wally-json") {
+    closeStudioFileMenuDom();
+    formatStudioWallyJsonClean();
     return;
   }
   if (action === "export-wally-json") {
@@ -9494,7 +10277,9 @@ document.body.addEventListener("input", (event) => {
   const error = document.getElementById("json-error");
   try {
     const doc = parseWallyJsonc(draft.text);
-    if (!doc || !Array.isArray(doc.steps)) throw new Error("O documento precisa de uma lista em steps.");
+    if (!hasPipelineStepsOrJobsField(doc)) {
+      throw new Error("MISSING_STEPS_OR_JOBS");
+    }
     writeDoc(doc, true);
     const nameEl = document.getElementById("pipeline-name");
     if (nameEl && nameEl.value !== draft.name) nameEl.value = draft.name;
@@ -9535,8 +10320,8 @@ document.body.addEventListener("input", (event) => {
       jsonStatusEl.classList.add("is-bad");
     }
     if (error) {
-      error.textContent = failure.message === "O documento precisa de uma lista em steps."
-        ? wwText("O documento precisa de uma lista em steps.", "The document needs a steps list.")
+      error.textContent = failure.message === "MISSING_STEPS_OR_JOBS"
+        ? wwText("O documento precisa declarar jobs (mapa) ou steps (lista).", "The document must declare jobs (map) or steps (list).")
         : wwText("JSON/JSONC inválido", "Invalid JSON/JSONC");
     }
   }

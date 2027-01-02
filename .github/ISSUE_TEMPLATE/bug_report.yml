@@ -8,7 +8,7 @@ body:
     attributes:
       label: Wally West Version & Topology
       description: Release tag or commit SHA, plus WALLY_ROLE (all / controller / runner) and deployment mode (Docker Compose, Kubernetes, systemd).
-      placeholder: "v1.2.1 — Docker Compose (WALLY_ROLE=all)"
+      placeholder: "v1.2.2 — Docker Compose (WALLY_ROLE=all)"
     validations:
       required: true
   - type: textarea

@@ -1,7 +1,7 @@
 defmodule WallyWest.Plugins do
   @moduledoc """
   Catálogo de Step Plugins Tipados (`uses: "<nome>@<versao>"`, `kind: "plugin"`).
-  Combina os 7 plugins built-in curados e imutáveis (`source: "builtin"`) com
+  Combina os 8 plugins built-in curados e imutáveis (`source: "builtin"`) com
   plugins customizados publicados via `POST /api/v1/plugins` (`source: "custom"`).
 
   Invariante AppSec: nenhum plugin interpola texto bruto `${{ ... }}` em `commands`.
@@ -298,14 +298,17 @@ defmodule WallyWest.Plugins do
 
   defp validate_input_value(%{type: "choice"}, _), do: {:error, :invalid_plugin_input}
 
+  @runtime_input_expr_regex ~r/\$\{(?:outputs\.[a-z0-9][a-z0-9_-]{0,63}\.[A-Za-z_][A-Za-z0-9_-]{0,63}|matrix\.[A-Za-z_][A-Za-z0-9_]{0,47}|[A-Za-z_][A-Za-z0-9_]{0,127})\}/
+  @single_runtime_input_expr_regex ~r/\A\$\{(?:outputs\.[a-z0-9][a-z0-9_-]{0,63}\.[A-Za-z_][A-Za-z0-9_-]{0,63}|matrix\.[A-Za-z_][A-Za-z0-9_]{0,47}|[A-Za-z_][A-Za-z0-9_]{0,127})\}\z/
+
   defp validate_input_value(%{type: "string"} = input, val) when is_binary(val) do
     cond do
       byte_size(val) > @max_string_bytes or not String.valid?(val) or
-          String.contains?(val, <<0>>) ->
+        String.contains?(val, <<0>>) or String.contains?(val, "${{") ->
         {:error, :invalid_plugin_input}
 
       is_binary(Map.get(input, :pattern)) and Map.get(input, :pattern) != "" ->
-        if matches_strict_pattern?(Map.get(input, :pattern), val) do
+        if matches_input_pattern_or_runtime_expr?(Map.get(input, :pattern), val) do
           {:ok, val}
         else
           {:error, :invalid_plugin_input}
@@ -321,6 +324,32 @@ defmodule WallyWest.Plugins do
 
   defp validate_input_value(%{type: "string"}, _), do: {:error, :invalid_plugin_input}
   defp validate_input_value(_, _), do: {:error, :invalid_plugin_input}
+
+  defp matches_input_pattern_or_runtime_expr?(pattern, val)
+       when is_binary(pattern) and is_binary(val) do
+    cond do
+      matches_strict_pattern?(pattern, val) ->
+        true
+
+      not String.contains?(val, ["\r", "\n"]) and
+          Regex.match?(@single_runtime_input_expr_regex, val) ->
+        true
+
+      not String.contains?(val, ["\r", "\n"]) and Regex.match?(@runtime_input_expr_regex, val) ->
+        replacement =
+          if String.contains?(pattern, "sha256:") do
+            String.duplicate("a", 64)
+          else
+            "wallyref"
+          end
+
+        probe = Regex.replace(@runtime_input_expr_regex, val, replacement)
+        matches_strict_pattern?(pattern, probe)
+
+      true ->
+        false
+    end
+  end
 
   @pcre_match_opts [{:capture, :none}, {:match_limit, 10_000}, {:match_limit_recursion, 500}]
 
@@ -650,6 +679,7 @@ defmodule WallyWest.Plugins do
       builtin_oci_hardened_build(),
       builtin_eks_rollout(),
       builtin_aks_rollout(),
+      builtin_aks_deploy(),
       builtin_node_ci_guard(),
       builtin_cosign_attest()
     ]
@@ -1046,6 +1076,79 @@ defmodule WallyWest.Plugins do
         }
       ],
       steps: [builtin_step("aks_rollout", "Azure AKS Rollout", 300, commands)]
+    }
+  end
+
+  defp builtin_aks_deploy do
+    commands = [
+      sh(~S"""
+      case "$WALLY_INPUT_TEMPLATE" in ""|/*|-*|*../*|../*|*/..|..) echo "[aks-deploy] invalid template path" >&2; exit 2 ;; esac
+      """),
+      sh(~S"""
+      test -e "$WALLY_INPUT_TEMPLATE" || { echo "[aks-deploy] template path not found: $WALLY_INPUT_TEMPLATE" >&2; exit 2; }
+      """),
+      sh(~S"""
+      command -v az >/dev/null 2>&1 || { echo "[aks-deploy] az CLI not found in PATH" >&2; exit 127; }
+      """),
+      sh(~S"""
+      command -v kubectl >/dev/null 2>&1 || { echo "[aks-deploy] kubectl not found in PATH" >&2; exit 127; }
+      """),
+      sh(~S"""
+      umask 077; __kc="$(mktemp "${TMPDIR:-/tmp}/wally-aks-deploy-kc.XXXXXX")"; az aks get-credentials --resource-group "$WALLY_INPUT_RESOURCE_GROUP" --name "$WALLY_INPUT_CLUSTER_NAME" --file "$__kc" --overwrite-existing || { rm -f "$__kc"; exit 1; }; if [ "$WALLY_INPUT_USE_KUBELOGIN" = "true" ]; then command -v kubelogin >/dev/null 2>&1 || { rm -f "$__kc"; echo "[aks-deploy] kubelogin CLI not found in PATH" >&2; exit 127; }; kubelogin convert-kubeconfig -l azurecli --kubeconfig "$__kc" || { rm -f "$__kc"; exit 1; }; fi; kubectl --kubeconfig "$__kc" -n "$WALLY_INPUT_NAMESPACE" apply -f "$WALLY_INPUT_TEMPLATE"; __rc=$?; rm -f "$__kc"; exit "$__rc"
+      """)
+    ]
+
+    %{
+      kind: "plugin",
+      source: "builtin",
+      name: "aks-deploy",
+      version: 1,
+      title: "Azure AKS Declarative Manifest Deploy",
+      description:
+        "Obtém kubeconfig efêmero 0600 do cluster Azure AKS, converte opcionalmente via kubelogin e aplica manifestos Kubernetes com kubectl apply.",
+      category: "cloud-azure",
+      tags: ["azure", "aks", "kubernetes", "kubectl", "kubelogin", "deploy"],
+      inputs: [
+        %{
+          name: "resource_group",
+          type: "string",
+          required: true,
+          pattern: "^[A-Za-z0-9_][A-Za-z0-9._()-]{0,89}$",
+          description: "Resource Group do cluster AKS na Azure."
+        },
+        %{
+          name: "cluster_name",
+          type: "string",
+          required: true,
+          pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$",
+          description: "Nome do cluster Azure AKS."
+        },
+        %{
+          name: "template",
+          type: "string",
+          required: true,
+          pattern: @safe_rel_path_pattern,
+          description:
+            "Caminho relativo do manifesto ou diretório Kubernetes a aplicar (ex.: k8s/deployment.yaml)."
+        },
+        %{
+          name: "namespace",
+          type: "string",
+          default: "default",
+          required: false,
+          pattern: "^[a-z0-9][a-z0-9-]{0,62}$",
+          description: "Namespace Kubernetes de destino."
+        },
+        %{
+          name: "use_kubelogin",
+          type: "boolean",
+          default: false,
+          required: false,
+          description:
+            "Converte o kubeconfig efêmero com kubelogin convert-kubeconfig -l azurecli antes do kubectl apply."
+        }
+      ],
+      steps: [builtin_step("aks_deploy", "Azure AKS Deploy", 300, commands)]
     }
   end
 

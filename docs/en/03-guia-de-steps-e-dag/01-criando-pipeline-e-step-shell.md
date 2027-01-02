@@ -56,6 +56,84 @@ curl -fsS -X POST http://127.0.0.1:8390/api/v1/pipelines \
   }'
 ```
 
+## Ergonomic JSON-Native `.wally.json` Standard (`v1.2.2+`)
+
+Starting in `v1.2.2`, `.wally.json` supports a JSON-native authoring layout that removes nested quote escaping (`\"`, `\\n`, `'\"'\"'`) while remaining 100% compatible with existing `steps` + `commands` pipelines (preserving identical `definition_hash` digests on legacy manifests):
+
+- **Ordered `jobs` map (`"jobs": { "<key>": { ... } }`)**: replaces `"steps": [{ "key": "...", "name": "..." }]` without repeating `key` inside every object. JSON/JSONC key order is preserved via `WallyWest.Jsonc.decode_ordered/1` (or deterministically ordered by Kahn topological wave + lexical key on unordered JSON maps), and `name` defaults to the job key when omitted.
+- **Concise `inputs` map (`"inputs": { "<name>": { ... } }`)**: declares typed trigger inputs (`options` or `choices`, `default`, `type`, `required`, `description`) and binds validated values as `UPPER_SNAKE_CASE` environment variables (accepting kebab-case, snake_case, or uppercase keys at trigger time).
+- **Zero-escape `run` forms**: instead of escaping shell quotes inside `commands` strings, `run` accepts a single command string, an array of command strings, an **`argv` array** (`[["docker", "run", "--rm", "--user", "$UID:$GID", "-v", "$PWD:/app", "-w", "/app", "node:20-alpine", "sh", "-c", "yarn install --frozen-lockfile && yarn lint"]]`) compiled with safe POSIX quoting and `$VAR` / `${VAR}` expansion without word-splitting, or a **parameterized `{ "script", "args" }` object** (`{ "script": "docker build -t \"$1:$2\" . && docker push \"$1:$2\"", "args": ["myacr.azurecr.io/web", "${outputs.resolve.tag}"] }`) binding positional `$1..$N` via `set --`.
+- **Workspace-relative `workdir`**: moves execution into a relative subdirectory (verified segment-by-segment with `File.lstat` against `..` traversal and symlinks in both `exec` mode and `oci` `-w /workspace/<workdir>`).
+- **Structured step outputs (`$WALLY_OUTPUT`) & 11 built-in `WALLY_*` variables**: any step can write `key=value` lines (or multiline `key<<EOF ... EOF` blocks) to its `0600` `$WALLY_OUTPUT` file (`<= 64 KiB`, secret-redacted). Downstream jobs read `${outputs.<job>.<key>}` in `env`, `run.args`, or `when.outputs`, plus `WALLY_OUT_<JOB>_<KEY>` in the process environment alongside `WALLY_PIPELINE`, `WALLY_RUN_ID`, `WALLY_STEP_KEY`, `WALLY_EVENT`, `WALLY_REPO`, `WALLY_SHA`, `WALLY_SHORT_SHA`, `WALLY_BRANCH`, `WALLY_BASE_BRANCH`, `WALLY_PR_MERGED`, and `WALLY_TAG`.
+- **Declarative `when` routing & `aks-deploy@1`**: structured `when` conditions (`status`, `event`, `branch`, `tag`, `env`, `outputs`) mark non-matching jobs `"skipped"` in the controller without allocating runner slots, pairing cleanly with the built-in `aks-deploy@1` Step Action (`resource_group`, `cluster_name`, `namespace`, `manifest`, `render_envsubst`, `kubelogin`).
+- **Canonical formatter (`./bin/wally fmt`, `POST /api/v1/pipelines/format`, Studio `Format clean .wally.json`)**: strips `null`, `[]`, `{}`, default timeouts, and server metadata into a deterministic top-down `.wally.json` (`$schema` -> `name` -> `on` -> `inputs` -> `concurrency` -> `runs_on` -> `env` -> `jobs`). Run `./bin/wally fmt --check .wally.json` in CI or `./bin/wally fmt -w .wally.json` locally.
+
+```jsonc
+{
+  "$schema": "http://127.0.0.1:8390/schema/wally.schema.json",
+  "name": "ci-cd-aks",
+  "on": {
+    "merge_request": ["main", "develop"],
+    "push": ["main", "develop"]
+  },
+  "inputs": {
+    "environment": {
+      "description": "Target environment for manual dispatch",
+      "options": ["dev", "prod"],
+      "default": "dev"
+    }
+  },
+  "runs_on": ["linux", "x64"],
+  "env": {
+    "AZURE_CONTAINER_REGISTRY": "edgesiteacr.azurecr.io",
+    "CONTAINER_NAME": "edgesite-web"
+  },
+  "jobs": {
+    "lint": {
+      "run": [
+        [
+          "docker", "run", "--rm",
+          "-v", "$PWD:/app", "-w", "/app",
+          "node:20-alpine",
+          "sh", "-c", "yarn install --frozen-lockfile && yarn lint"
+        ]
+      ]
+    },
+    "build": {
+      "needs": ["lint"],
+      "secrets": ["AZURE_CREDENTIALS"],
+      "run": [
+        "if [ \"$WALLY_BASE_BRANCH\" = \"main\" ] || [ \"$ENVIRONMENT\" = \"prod\" ]; then ENV_NAME=prod; else ENV_NAME=dev; fi",
+        "printf 'env_name=%s\\nimage_tag=%s-%s\\n' \"$ENV_NAME\" \"$ENV_NAME\" \"$WALLY_SHORT_SHA\" >> \"$WALLY_OUTPUT\"",
+        {
+          "script": "docker build -t \"$1/$2:$3\" . && docker push \"$1/$2:$3\"",
+          "args": ["$AZURE_CONTAINER_REGISTRY", "$CONTAINER_NAME", "${outputs.self.image_tag}"]
+        }
+      ]
+    },
+    "deploy-prod": {
+      "needs": ["build"],
+      "environment": "prod",
+      "when": {
+        "outputs": { "build.env_name": "prod" }
+      },
+      "secrets": ["AZURE_CREDENTIALS"],
+      "env": {
+        "IMAGE_TAG": "${outputs.build.image_tag}"
+      },
+      "uses": "aks-deploy@1",
+      "with": {
+        "resource_group": "rg-edgesite-prod",
+        "cluster_name": "aks-edgesite-prod",
+        "namespace": "site",
+        "manifest": "k8s/deployment.tpl.yaml",
+        "render_envsubst": "true"
+      }
+    }
+  }
+}
+```
+
 ## `env` Maps and Manual Triggers (`revision`, `env`, and `parameters`)
 
 You can declare `"env": {"KEY": "value"}` maps at both the pipeline root and on individual steps (keys matching `^[A-Z_][A-Z0-9_]{0,63}$`; reserved OS/runtime keys such as `LD_PRELOAD` or `WALLY_*` are rejected with `422 INVALID_ENV`). Precedence follows a strict order:

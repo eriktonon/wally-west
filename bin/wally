@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# wally — Official CLI for Wally West v1.2.1 (Elixir/OTP Zero-SQL & Cluster HA CI/CD Engine)
+# wally — Official CLI for Wally West v1.2.2 (Elixir/OTP Zero-SQL & Cluster HA CI/CD Engine)
 # Requires: bash, curl, jq, sha256sum (or shasum)
 # ==============================================================================
 set -euo pipefail
 
-WALLY_CLI_VERSION="1.2.1"
+WALLY_CLI_VERSION="1.2.2"
 WALLY_URL="${WALLY_URL:-http://127.0.0.1:8390}"
 WALLY_URL="${WALLY_URL%/}"
 
@@ -138,6 +138,7 @@ wally v${WALLY_CLI_VERSION} — CLI oficial do Wally West
 
 Uso:
   wally status
+  wally fmt [arquivo=.wally.json|-] [--write|-w] [--steps] [--check]
   wally lint [arquivo=.wally.json] [--offline]
   wally apply [-f] [arquivo=.wally.json]
   wally run <id-ou-nome> [--rev <revisao>] [--env CHAVE=VALOR ...] [--wait]
@@ -229,34 +230,108 @@ strip_jsonc_to_file() {
   if command -v node >/dev/null 2>&1; then
     node -e '
       const fs = require("fs");
-      let s = fs.readFileSync(process.argv[1], "utf8").replace(/^\uFEFF/, "");
-      let out = "", i = 0, n = s.length, inStr = false, esc = false;
+      const s = fs.readFileSync(process.argv[1], "utf8").replace(/^\uFEFF/, "");
+      let p1 = "", i = 0, n = s.length, inStr = false;
       while (i < n) {
         const ch = s[i], nx = s[i + 1];
         if (inStr) {
-          out += ch;
-          if (esc) esc = false;
-          else if (ch === "\\") esc = true;
-          else if (ch === "\"") inStr = false;
+          p1 += ch;
+          if (ch === "\\" && i + 1 < n) { p1 += nx; i += 2; continue; }
+          if (ch === "\"") inStr = false;
           i++;
         } else if (ch === "\"") {
-          inStr = true; out += ch; i++;
+          inStr = true; p1 += ch; i++;
         } else if (ch === "/" && nx === "/") {
           i += 2;
-          while (i < n && s[i] !== "\n") i++;
+          while (i < n && s[i] !== "\n" && s[i] !== "\r") i++;
         } else if (ch === "/" && nx === "*") {
           i += 2;
           while (i < n && !(s[i] === "*" && s[i + 1] === "/")) {
-            if (s[i] === "\n") out += "\n";
+            if (s[i] === "\n" || s[i] === "\r") p1 += s[i];
             i++;
           }
           i += 2;
         } else {
+          p1 += ch; i++;
+        }
+      }
+      let out = "";
+      inStr = false;
+      i = 0;
+      const m = p1.length;
+      while (i < m) {
+        const ch = p1[i];
+        if (inStr) {
+          out += ch;
+          if (ch === "\\" && i + 1 < m) { out += p1[i + 1]; i += 2; continue; }
+          if (ch === "\"") inStr = false;
+          i++;
+        } else if (ch === "\"") {
+          inStr = true; out += ch; i++;
+        } else if (ch === ",") {
+          let j = i + 1;
+          while (j < m && (p1[j] === " " || p1[j] === "\t" || p1[j] === "\n" || p1[j] === "\r")) j++;
+          if (j < m && (p1[j] === "}" || p1[j] === "]")) { i++; continue; }
+          out += ch; i++;
+        } else {
           out += ch; i++;
         }
       }
-      out = out.replace(/,\s*([}\]])/g, "$1");
       fs.writeFileSync(process.argv[2], out);
+    ' "${src}" "${dst}" 2>/dev/null || cp "${src}" "${dst}"
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import sys
+s = open(sys.argv[1], "r", encoding="utf-8-sig").read()
+p1, i, n, in_s = [], 0, len(s), False
+while i < n:
+    ch = s[i]
+    nx = s[i + 1] if i + 1 < n else ""
+    if in_s:
+        p1.append(ch)
+        if ch == "\\" and i + 1 < n:
+            p1.append(nx); i += 2; continue
+        if ch == "\"":
+            in_s = False
+        i += 1
+    elif ch == "\"":
+        in_s = True; p1.append(ch); i += 1
+    elif ch == "/" and nx == "/":
+        i += 2
+        while i < n and s[i] not in "\r\n":
+            i += 1
+    elif ch == "/" and nx == "*":
+        i += 2
+        while i < n and not (s[i] == "*" and (s[i + 1] if i + 1 < n else "") == "/"):
+            if s[i] in "\r\n":
+                p1.append(s[i])
+            i += 1
+        i += 2
+    else:
+        p1.append(ch); i += 1
+t = "".join(p1)
+out, i, m, in_s = [], 0, len(t), False
+while i < m:
+    ch = t[i]
+    if in_s:
+        out.append(ch)
+        if ch == "\\" and i + 1 < m:
+            out.append(t[i + 1]); i += 2; continue
+        if ch == "\"":
+            in_s = False
+        i += 1
+    elif ch == "\"":
+        in_s = True; out.append(ch); i += 1
+    elif ch == ",":
+        j = i + 1
+        while j < m and t[j] in " \t\r\n":
+            j += 1
+        if j < m and t[j] in "}]":
+            i += 1; continue
+        out.append(ch); i += 1
+    else:
+        out.append(ch); i += 1
+open(sys.argv[2], "w", encoding="utf-8").write("".join(out))
     ' "${src}" "${dst}" 2>/dev/null || cp "${src}" "${dst}"
   else
     awk '
@@ -295,7 +370,41 @@ strip_jsonc_to_file() {
         buf = buf "\n"
       }
       END {
-        printf "%s", buf
+        m = length(buf)
+        in_s = 0; e = 0; out = ""
+        k = 1
+        while (k <= m) {
+          ch = substr(buf, k, 1)
+          if (in_s) {
+            out = out ch
+            if (e) { e = 0 }
+            else if (ch == "\\") { e = 1 }
+            else if (ch == "\"") { in_s = 0 }
+            k++
+          } else if (ch == "\"") {
+            in_s = 1
+            out = out ch
+            k++
+          } else if (ch == ",") {
+            j = k + 1
+            while (j <= m) {
+              wj = substr(buf, j, 1)
+              if (wj == " " || wj == "\t" || wj == "\n" || wj == "\r") j++
+              else break
+            }
+            nx_tok = (j <= m) ? substr(buf, j, 1) : ""
+            if (nx_tok == "}" || nx_tok == "]") {
+              k++
+            } else {
+              out = out ch
+              k++
+            }
+          } else {
+            out = out ch
+            k++
+          }
+        }
+        printf "%s", out
       }
     ' "${src}" > "${dst}" 2>/dev/null || cp "${src}" "${dst}"
   fi
@@ -320,24 +429,45 @@ offline_lint_file() {
     jq --arg file "${file}" '
       def trim: sub("^\\s+"; "") | sub("\\s+$"; "");
       def err($code; $msg): {code: $code, message: $msg};
+      def unwrap_doc:
+        if (type == "object") and (.pipeline | type == "object") and (((.pipeline.steps | type) == "array") or ((.pipeline.jobs | type) == "object")) then
+          (. as $outer | .pipeline | if (($outer["$schema"] | type) == "string") and (($outer["$schema"] | trim | length) > 0) and (has("$schema") | not) then . + {"$schema": ($outer["$schema"] | trim)} else . end)
+        else . end;
       def known_pipe_key($k):
-        (["$schema","name","env","steps","branches","every_seconds","schedule","concurrency","on","parameters","keep_runs","keep_days","acl","runs_on","id","inserted_at","created_at","updated_at","schema_version","definition_hash","origin","provider","repo","file_path","last_run","next_fire_at","action"] | index($k) != null) or ($k | startswith("x_"));
+        (["$schema","name","env","steps","jobs","branches","every_seconds","schedule","concurrency","on","parameters","inputs","keep_runs","keep_days","acl","runs_on","priority","workspace_id","id","inserted_at","created_at","updated_at","schema_version","definition_hash","origin","provider","repo","file_path","last_run","next_fire_at","action"] | index($k) != null) or ($k | startswith("x_"));
       def known_step_key($k):
-        (["key","name","commands","uses","with","approval","needs","timeout_seconds","max_log_bytes","image","network","services","if","continue_on_error","paths","cache","retry","reports","runs_on","env","source","strategy","allow_dynamic_steps","id_token","permissions","environment","secrets"] | index($k) != null) or ($k | startswith("x_"));
+        (["key","name","commands","run","workdir","when","uses","with","approval","needs","timeout_seconds","max_log_bytes","image","network","services","if","continue_on_error","paths","cache","retry","reports","runs_on","env","source","strategy","allow_dynamic_steps","id_token","permissions","environment","secrets"] | index($k) != null) or ($k | startswith("x_"));
       def step_hint($k):
         if (["artifacts","artifact","artifact_paths","outputs"] | index($k) != null) then " Para arquivar artefatos entre steps, use \"paths\"."
-        elif (["script","run","cmd","command"] | index($k) != null) then " Para declarar comandos shell, use \"commands\"."
+        elif (["script","cmd","command"] | index($k) != null) then " Para declarar comandos, use \"run\" ou \"commands\"."
         elif (["depends_on","requires","after","dependencies"] | index($k) != null) then " Para declarar dependencias na DAG, use \"needs\"."
         elif (["timeout","timeout_minutes"] | index($k) != null) then " No step, use \"timeout_seconds\"."
-        elif (["variables","environment"] | index($k) != null) then " Para variaveis do step, use \"env\"."
+        elif (["variables"] | index($k) != null) then " Para variaveis do step, use \"env\"."
         else " Campos customizados de extensao devem iniciar com \"x_\"." end;
+      def valid_run_item:
+        if type == "string" then (trim | length) > 0
+        elif type == "array" then (length > 0) and all(type == "string") and ((.[0] | trim | length) > 0)
+        elif type == "object" then (((( .script // .cmd // .command // "" ) | tostring | trim) | length) > 0)
+        else false end;
+      def has_valid_commands_or_run($s):
+        (
+          (($s.commands | type) == "array") and (($s.commands | map(select(type == "string" and (trim | length) > 0)) | length) > 0)
+        ) or (
+          ($s | has("run")) and ($s.run != null) and (
+            if ($s.run | type) == "string" then ($s.run | trim | length) > 0
+            elif ($s.run | type) == "object" then ($s.run | valid_run_item)
+            elif ($s.run | type) == "array" then (($s.run | length) > 0) and ($s.run | all(valid_run_item))
+            else false end
+          )
+        );
 
-      if type != "object" then
+      unwrap_doc
+      | if type != "object" then
         {valid: false, mode: "offline", file: $file, errors: [err("INVALID_PIPELINE"; "Raiz do pipeline deve ser um objeto JSON.")]}
       else
         . as $root
         | (
-            reduce ($root | keys[]) as $pk ([];
+            reduce ($root | keys_unsorted[]) as $pk ([];
               if known_pipe_key($pk) then .
               else . + [err("UNKNOWN_PIPELINE_FIELD"; "Campo desconhecido \"\($pk)\" na raiz da pipeline.")]
               end
@@ -348,16 +478,41 @@ offline_lint_file() {
               $errs + [err("INVALID_PIPELINE"; "Campo \"name\" obrigatorio (1..80 caracteres).")]
             else $errs end
           ) as $errs
+        | (($root | has("steps")) and ($root.steps != null)) as $has_steps
+        | (($root | has("jobs")) and ($root.jobs != null)) as $has_jobs
         | (
-            if ($root.steps | type) != "array" then
+            if ($has_steps | not) and ($has_jobs | not) then
+              $errs + [err("INVALID_PIPELINE"; "Pipeline deve declarar \"jobs\" (objeto) ou \"steps\" (array).")]
+            elif $has_steps and (($root.steps | type) != "array") then
               $errs + [err("INVALID_PIPELINE"; "Campo \"steps\" deve ser um array.")]
-            elif ($root.steps | length) == 0 then
-              $errs + [err("DAG_EMPTY"; "Pipeline deve declarar ao menos 1 step.")]
-            elif ($root.steps | length) > 64 then
-              $errs + [err("DAG_TOO_MANY_STEPS"; "Pipeline excede o limite de 64 steps.")]
+            elif $has_jobs and (($root.jobs | type) != "object") then
+              $errs + [err("INVALID_PIPELINE"; "Campo \"jobs\" deve ser um objeto JSON.")]
             else $errs end
           ) as $errs
-        | (if ($root.steps | type) == "array" then $root.steps else [] end) as $steps
+        | (
+            if $has_steps and (($root.steps | type) == "array") then
+              $root.steps
+            elif $has_jobs and (($root.jobs | type) == "object") then
+              [
+                $root.jobs
+                | to_entries[]
+                | if (.value | type) == "object" then
+                    (.value + { key: ((.value.key // .key) | tostring), name: ((.value.name // .key) | tostring) })
+                  else
+                    .value
+                  end
+              ]
+            else [] end
+          ) as $steps
+        | (
+            if ($has_steps and (($root.steps | type) == "array")) or ($has_jobs and (($root.jobs | type) == "object")) then
+              if ($steps | length) == 0 then
+                $errs + [err("DAG_EMPTY"; "Pipeline deve declarar ao menos 1 step/job.")]
+              elif ($steps | length) > 64 then
+                $errs + [err("DAG_TOO_MANY_STEPS"; "Pipeline excede o limite de 64 steps/jobs.")]
+              else $errs end
+            else $errs end
+          ) as $errs
         | ($steps | map(select(type == "object" and (.key | type) == "string") | .key)) as $all_keys
         | (
             if ($all_keys | length) != ($all_keys | unique | length) then
@@ -371,7 +526,7 @@ offline_lint_file() {
               | if ($s | type) != "object" then
                   . + [err("INVALID_STEP_KEY"; "\($loc): step deve ser um objeto.")]
                 else
-                  (reduce ($s | keys[]) as $sk (.;
+                  (reduce ($s | keys_unsorted[]) as $sk (.;
                     if known_step_key($sk) then .
                     else . + [err("UNKNOWN_STEP_FIELD"; "\($loc): campo desconhecido \"\($sk)\"." + step_hint($sk))]
                     end
@@ -388,8 +543,8 @@ offline_lint_file() {
                   | (
                       (($s.approval == true) or (($s.approval | type) == "object") or (($s.uses | type) == "string" and ($s.uses | trim | length) > 0)) as $exempt
                       | if $exempt then .
-                        elif (($s.commands | type) != "array") or (($s.commands | map(select(type == "string" and (trim | length) > 0)) | length) == 0) then
-                          . + [err("EMPTY_COMMANDS"; "\($loc): \"commands\" deve conter ao menos 1 comando nao-vazio.")]
+                        elif (has_valid_commands_or_run($s) | not) then
+                          . + [err("EMPTY_COMMANDS"; "\($loc): \"run\" ou \"commands\" deve conter ao menos 1 comando nao-vazio.")]
                         else . end
                     )
                   | (if ($s | has("timeout_seconds")) and ($s.timeout_seconds != null) and ((($s.timeout_seconds | type) != "number") or (($s.timeout_seconds | floor) != $s.timeout_seconds) or ($s.timeout_seconds < 10) or ($s.timeout_seconds > 86400)) then
@@ -466,6 +621,532 @@ offline_lint_file() {
 
   printf '%s\n' "${report}"
   printf '%s\n' "${report}" | jq -e '.valid == true' >/dev/null 2>&1 || return 1
+}
+
+format_wally_json_to_file() {
+  local clean_in="$1"
+  local out_file="$2"
+  local style="$3"
+
+  jq --arg style "${style}" '
+    def trim_str: sub("^\\s+"; "") | sub("\\s+$"; "");
+
+    def unwrap_doc:
+      if (type == "object") and (.pipeline | type == "object") and (((.pipeline.steps | type) == "array") or ((.pipeline.jobs | type) == "object")) then
+        (. as $outer | .pipeline | if (($outer["$schema"] | type) == "string") and (($outer["$schema"] | trim_str | length) > 0) and (has("$schema") | not) then . + {"$schema": ($outer["$schema"] | trim_str)} else . end)
+      else . end;
+
+    def clean_generic:
+      if . == null then
+        empty
+      elif type == "string" then
+        if (trim_str | length) == 0 then empty else . end
+      elif type == "array" then
+        [ .[] | clean_generic ] | if length == 0 then empty else . end
+      elif type == "object" then
+        (
+          reduce (to_entries[]) as $e ({};
+            ([ $e.value | clean_generic ]) as $cv
+            | if ($cv | length) > 0 then . + { ($e.key): $cv[0] } else . end
+          )
+        ) | if length == 0 then empty else . end
+      else
+        .
+      end;
+
+    def clean_run_val:
+      if . == null then
+        empty
+      elif type == "string" then
+        if (trim_str | length) == 0 then empty else . end
+      elif type == "array" then
+        [
+          .[]
+          | if type == "string" then
+              if (trim_str | length) == 0 then empty else . end
+            elif type == "array" then
+              if length == 0 then empty else map(tostring) end
+            elif type == "object" then
+              clean_generic
+            else
+              empty
+            end
+        ] | if length == 0 then empty else . end
+      elif type == "object" then
+        clean_generic
+      else
+        empty
+      end;
+
+    def is_structured_run:
+      if type == "object" then true
+      elif type == "array" then any(type == "array" or type == "object")
+      else false end;
+
+    def list_str($v; $by_lines):
+      if ($v | type) == "array" then
+        [ $v[] | tostring | trim_str | select(length > 0) ]
+      elif ($v | type) == "string" then
+        if $by_lines then
+          [ $v | split("\n")[] | trim_str | select(length > 0) ]
+        else
+          [ $v | split(",")[] | split("\n")[] | trim_str | select(length > 0) ]
+        end
+      else
+        []
+      end;
+
+    def add_opt($k; $list_wrapped):
+      if ($list_wrapped | length) > 0 then . + { ($k): $list_wrapped[0] } else . end;
+
+    def normalize_param_entries($root):
+      if (($root.inputs | type) == "object") and (($root.inputs | length) > 0) then
+        [
+          $root.inputs
+          | to_entries[]
+          | (.key | tostring | trim_str) as $ik
+          | select(($ik | length) > 0)
+          | ($ik | ascii_upcase | gsub("-"; "_")) as $pname
+          | (.value) as $spec
+          | if ($spec | type) == "object" then
+              ([ ($spec.options // $spec.choices) | clean_generic ]) as $opts_w
+              | (($spec | has("default")) and ($spec.default != null) and ($spec.default != "")) as $has_def
+              | (
+                  if (($spec.type | type) == "string") and (($spec.type | trim_str | length) > 0) then ($spec.type | trim_str)
+                  elif ($opts_w | length) > 0 and (($opts_w[0] | type) == "array") then "choice"
+                  elif ($spec.default | type) == "boolean" then "boolean"
+                  else "string" end
+                ) as $ptype
+              | (
+                  reduce ($spec | to_entries[]) as $se ({};
+                    if (["name","type","options","choices","default","required","description"] | index($se.key)) != null then .
+                    else
+                      ([ $se.value | clean_generic ]) as $cev
+                      | if ($cev | length) > 0 then . + { ($se.key): $cev[0] } else . end
+                    end
+                  )
+                ) as $extra
+              | {
+                  input_key: $ik,
+                  param_name: $pname,
+                  type: $ptype,
+                  options: (if ($opts_w | length) > 0 then $opts_w[0] else null end),
+                  has_default: $has_def,
+                  default_val: (if $has_def then $spec.default else null end),
+                  required: (if ($spec.required | type) == "boolean" then $spec.required else null end),
+                  description: (if (($spec.description | type) == "string") and (($spec.description | trim_str | length) > 0) then ($spec.description | trim_str) else null end),
+                  extra: $extra
+                }
+            elif ($spec | type) == "boolean" then
+              {
+                input_key: $ik,
+                param_name: $pname,
+                type: "boolean",
+                options: null,
+                has_default: true,
+                default_val: $spec,
+                required: false,
+                description: null,
+                extra: {}
+              }
+            elif (($spec | type) == "string") or (($spec | type) == "number") then
+              ($spec | tostring) as $sv
+              | (($sv | trim_str | length) > 0) as $hd
+              | {
+                  input_key: $ik,
+                  param_name: $pname,
+                  type: "string",
+                  options: null,
+                  has_default: $hd,
+                  default_val: (if $hd then $sv else null end),
+                  required: false,
+                  description: null,
+                  extra: {}
+                }
+            else empty end
+        ]
+      elif (($root.parameters | type) == "array") and (($root.parameters | length) > 0) then
+        [
+          $root.parameters[]
+          | select(type == "object")
+          | ((.name // "") | tostring | trim_str) as $nm
+          | select(($nm | length) > 0)
+          | ([ (.choices // .options) | clean_generic ]) as $opts_w
+          | ((has("default")) and (.default != null) and (.default != "")) as $has_def
+          | (
+              if ((.type | type) == "string") and ((.type | trim_str | length) > 0) then (.type | trim_str)
+              elif ($opts_w | length) > 0 and (($opts_w[0] | type) == "array") then "choice"
+              elif (.default | type) == "boolean" then "boolean"
+              else "string" end
+            ) as $ptype
+          | (
+              reduce (to_entries[]) as $pe ({};
+                if (["name","type","options","choices","default","required","description"] | index($pe.key)) != null then .
+                else
+                  ([ $pe.value | clean_generic ]) as $cev
+                  | if ($cev | length) > 0 then . + { ($pe.key): $cev[0] } else . end
+                end
+              )
+            ) as $extra
+          | {
+              input_key: $nm,
+              param_name: ($nm | ascii_upcase | gsub("-"; "_")),
+              type: $ptype,
+              options: (if ($opts_w | length) > 0 then $opts_w[0] else null end),
+              has_default: $has_def,
+              default_val: (if $has_def then .default else null end),
+              required: (if (.required | type) == "boolean" then .required else null end),
+              description: (if ((.description | type) == "string") and ((.description | trim_str | length) > 0) then (.description | trim_str) else null end),
+              extra: $extra
+            }
+        ]
+      else [] end;
+
+    def format_step($s; $mode):
+      (($s.key // "") | tostring | trim_str) as $k
+      | (($s.name // "") | tostring | trim_str) as $raw_name
+      | (if ($raw_name | length) > 0 then $raw_name else $k end) as $nm
+      | (($s.approval == true) or (($s.approval | type) == "object")) as $is_gate
+      | {}
+      | (
+          if $mode == "steps" then
+            (if ($k | length) > 0 then . + {key: $k} else . end)
+            | (if ($nm | length) > 0 then . + {name: $nm} else . end)
+          else
+            if ($nm | length) > 0 and $nm != $k then . + {name: $nm} else . end
+          end
+        )
+      | (list_str($s.needs; false) as $needs | if ($needs | length) > 0 then . + {needs: $needs} else . end)
+      | add_opt("when"; [ $s.when | select(type == "object") | clean_generic ])
+      | (
+          if (($s.if | type) == "string") and (($s.if | trim_str | length) > 0) and (($s.if | trim_str) != "success") then
+            . + {"if": ($s.if | trim_str)}
+          else . end
+        )
+      | (list_str($s.runs_on; false) as $ro | if ($ro | length) > 0 then . + {runs_on: $ro} else . end)
+      | (
+          if ($is_gate | not) and (($s.image | type) == "string") and (($s.image | trim_str | length) > 0) then
+            . + {image: ($s.image | trim_str)}
+          else . end
+        )
+      | (
+          if ($is_gate | not) and (($s.network | type) == "string") and (($s.network | trim_str | length) > 0) then
+            . + {network: ($s.network | trim_str)}
+          else . end
+        )
+      | add_opt("services"; [ $s.services | select(type == "array") | clean_generic ])
+      | (
+          if ($is_gate | not) and (($s.workdir | type) == "string") and (($s.workdir | trim_str | length) > 0) then
+            . + {workdir: ($s.workdir | trim_str)}
+          else . end
+        )
+      | add_opt("source"; [ $s.source | select(type == "object") | clean_generic ])
+      | add_opt("env"; [ $s.env | select(type == "object") | clean_generic ])
+      | (
+          if (($s.uses | type) == "string") and (($s.uses | trim_str | length) > 0) then
+            . + {uses: ($s.uses | trim_str)}
+          else . end
+        )
+      | add_opt("with"; [ $s.with | select(type == "object") | clean_generic ])
+      | (
+          if $is_gate then
+            if ($s.approval | type) == "object" then
+              ([ $s.approval | clean_generic ]) as $apol
+              | . + {approval: (if ($apol | length) > 0 then $apol[0] else true end)}
+            else
+              . + {approval: true}
+            end
+          else . end
+        )
+      | (
+          if $is_gate then .
+          elif $mode == "jobs" then
+            if ($s | has("run")) and ($s.run != null) then
+              add_opt("run"; [ $s.run | clean_run_val ])
+            else
+              (list_str($s.commands; true)) as $cmds
+              | if ($cmds | length) > 0 then . + {run: $cmds} else . end
+            end
+          else
+            if ($s | has("run")) and ($s.run != null) and ($s.run | is_structured_run) then
+              add_opt("run"; [ $s.run | clean_run_val ])
+            elif ($s | has("run")) and ($s.run != null) then
+              (list_str($s.run; true)) as $cmds
+              | if ($cmds | length) > 0 then . + {commands: $cmds} else . end
+            else
+              (list_str($s.commands; true)) as $cmds
+              | if ($cmds | length) > 0 then . + {commands: $cmds} else . end
+            end
+          end
+        )
+      | (list_str($s.paths; false) as $paths | if ($paths | length) > 0 then . + {paths: $paths} else . end)
+      | add_opt("cache"; [ $s.cache | select(type == "object") | clean_generic ])
+      | add_opt("reports"; [ $s.reports | select(type == "object") | clean_generic ])
+      | add_opt("retry"; [ $s.retry | select(type == "object") | clean_generic ])
+      | add_opt("strategy"; [ $s.strategy | select(type == "object") | clean_generic ])
+      | (
+          if (($s.timeout_seconds | type) == "number") and ($s.timeout_seconds > 0) and ($s.timeout_seconds != 60) then
+            . + {timeout_seconds: $s.timeout_seconds}
+          else . end
+        )
+      | (
+          if (($s.max_log_bytes | type) == "number") and ($s.max_log_bytes > 0) then
+            . + {max_log_bytes: $s.max_log_bytes}
+          else . end
+        )
+      | (if $s.continue_on_error == true then . + {continue_on_error: true} else . end)
+      | (if $s.allow_dynamic_steps == true then . + {allow_dynamic_steps: true} else . end)
+      | (
+          if ($s | has("id_token")) and ($s.id_token != null) and ($s.id_token != "none") then
+            add_opt("id_token"; [ $s.id_token | clean_generic ])
+          else . end
+        )
+      | add_opt("permissions"; [ $s.permissions | clean_generic ])
+      | add_opt("environment"; [ $s.environment | clean_generic ])
+      | add_opt("secrets"; [ $s.secrets | clean_generic ])
+      | (
+          reduce ($s | to_entries[]) as $se (.;
+            if (["key","name","needs","when","if","runs_on","image","network","services","workdir","source","env","uses","with","approval","run","commands","paths","cache","reports","retry","strategy","timeout_seconds","max_log_bytes","continue_on_error","allow_dynamic_steps","id_token","permissions","environment","secrets"] | index($se.key)) != null then
+              .
+            else
+              ([ $se.value | clean_generic ]) as $cev
+              | if ($cev | length) > 0 then . + { ($se.key): $cev[0] } else . end
+            end
+          )
+        );
+
+    unwrap_doc
+    | . as $root
+    | (
+        if (($root.jobs | type) == "object") and ((($root.steps | type) != "array") or (($root.steps | length) == 0)) then
+          [
+            $root.jobs
+            | to_entries[]
+            | select((.value | type) == "object")
+            | (.value + { key: ((.value.key // .key) | tostring | trim_str), name: ((.value.name // .key) | tostring | trim_str) })
+          ]
+        elif ($root.steps | type) == "array" then
+          [ $root.steps[] | select(type == "object") ]
+        else [] end
+      ) as $raw_steps
+    | normalize_param_entries($root) as $pentries
+    | (($root.every_seconds | type) == "number" and $root.every_seconds >= 1) as $has_every
+    | {}
+    | (
+        if (($root["$schema"] | type) == "string") and (($root["$schema"] | trim_str | length) > 0) then
+          . + {"$schema": ($root["$schema"] | trim_str)}
+        else . end
+      )
+    | (
+        if (($root.name | type) == "string") and (($root.name | trim_str | length) > 0) then
+          . + {name: ($root.name | trim_str)}
+        else . end
+      )
+    | add_opt("on"; [ $root.on | clean_generic ])
+    | (
+        if ($has_every | not) then
+          add_opt("schedule"; [ $root.schedule | select(type == "object") | clean_generic ])
+        else . end
+      )
+    | (if $has_every then . + {every_seconds: $root.every_seconds} else . end)
+    | (list_str($root.branches; false) as $br | if ($br | length) > 0 then . + {branches: $br} else . end)
+    | (
+        if ($pentries | length) == 0 then .
+        elif $style == "steps" then
+          . + {
+            parameters: [
+              $pentries[]
+              | . as $pe
+              | {name: $pe.param_name, type: $pe.type}
+              | (if ($pe.options != null) then . + {choices: $pe.options} else . end)
+              | (if $pe.has_default then . + {default: $pe.default_val} else . end)
+              | (if ($pe.required == true) or (($pe.required == false) and ($pe.has_default | not)) then . + {required: $pe.required} else . end)
+              | (if ($pe.description != null) then . + {description: $pe.description} else . end)
+              | . + $pe.extra
+            ]
+          }
+        else
+          . + {
+            inputs: (
+              reduce $pentries[] as $pe ({};
+                . + {
+                  ($pe.input_key): (
+                    {type: $pe.type}
+                    | (if ($pe.options != null) then . + {options: $pe.options} else . end)
+                    | (if $pe.has_default then . + {default: $pe.default_val} else . end)
+                    | (if ($pe.required == true) or (($pe.required == false) and ($pe.has_default | not)) then . + {required: $pe.required} else . end)
+                    | (if ($pe.description != null) then . + {description: $pe.description} else . end)
+                    | . + $pe.extra
+                  )
+                }
+              )
+            )
+          }
+        end
+      )
+    | add_opt("concurrency"; [ $root.concurrency | select(type == "object") | clean_generic ])
+    | (list_str($root.runs_on; false) as $pro | if ($pro | length) > 0 then . + {runs_on: $pro} else . end)
+    | (
+        if (($root.priority | type) == "string") and (($root.priority | trim_str | length) > 0) and (($root.priority | trim_str) != "normal") then
+          . + {priority: ($root.priority | trim_str)}
+        else . end
+      )
+    | (
+        if (($root.keep_runs | type) == "number") and ($root.keep_runs > 0) then
+          . + {keep_runs: $root.keep_runs}
+        else . end
+      )
+    | (
+        if (($root.keep_days | type) == "number") and ($root.keep_days > 0) then
+          . + {keep_days: $root.keep_days}
+        else . end
+      )
+    | add_opt("acl"; [ $root.acl | select(type == "object") | clean_generic ])
+    | add_opt("env"; [ $root.env | select(type == "object") | clean_generic ])
+    | (
+        if (($root.workspace_id | type) == "string") and (($root.workspace_id | trim_str | length) > 0) and (($root.workspace_id | trim_str) != "default") then
+          . + {workspace_id: ($root.workspace_id | trim_str)}
+        else . end
+      )
+    | (
+        reduce ($root | to_entries[]) as $re (.;
+          if (["$schema","name","on","schedule","every_seconds","branches","inputs","parameters","concurrency","runs_on","priority","workspace_id","keep_runs","keep_days","acl","env","jobs","steps","id","inserted_at","created_at","updated_at","schema_version","definition_hash","origin","provider","repo","file_path","last_run","next_fire_at","action"] | index($re.key)) != null then
+            .
+          else
+            ([ $re.value | clean_generic ]) as $crev
+            | if ($crev | length) > 0 then . + { ($re.key): $crev[0] } else . end
+          end
+        )
+      )
+    | (
+        if $style == "steps" then
+          . + { steps: [ $raw_steps[] | format_step(.; "steps") ] }
+        else
+          . + {
+            jobs: (
+              reduce ($raw_steps | to_entries[]) as $entry ({};
+                (($entry.value.key // ("step-" + (($entry.key + 1) | tostring))) | tostring | trim_str) as $jk
+                | if ($jk | length) > 0 then
+                    . + { ($jk): format_step(($entry.value + {key: $jk}); "jobs") }
+                  else . end
+              )
+            )
+          }
+        end
+      )
+  ' "${clean_in}" > "${out_file}"
+}
+
+cmd_fmt() {
+  command -v jq >/dev/null 2>&1 || die "dependencia obrigatoria ausente no PATH: jq"
+
+  local file=".wally.json"
+  local file_set=0
+  local write_in_place=0
+  local check_only=0
+  local style="jobs"
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -w|--write)
+        write_in_place=1
+        shift
+        ;;
+      --steps)
+        style="steps"
+        shift
+        ;;
+      --jobs)
+        style="jobs"
+        shift
+        ;;
+      --check)
+        check_only=1
+        shift
+        ;;
+      -f|--file)
+        [ $# -ge 2 ] || die "flag $1 requer o caminho do arquivo"
+        file="$2"
+        file_set=1
+        shift 2
+        ;;
+      -h|--help)
+        usage
+        return 0
+        ;;
+      -)
+        if [ "${file_set}" -eq 1 ]; then
+          die "apenas um arquivo pode ser informado em fmt"
+        fi
+        file="-"
+        file_set=1
+        shift
+        ;;
+      -*)
+        die "opcao desconhecida em fmt: $1"
+        ;;
+      *)
+        if [ "${file_set}" -eq 1 ]; then
+          die "apenas um arquivo pode ser informado em fmt"
+        fi
+        file="$1"
+        file_set=1
+        shift
+        ;;
+    esac
+  done
+
+  local src_file="${file}"
+  local display_name="${file}"
+  if [ "${file}" = "-" ]; then
+    if [ "${write_in_place}" -eq 1 ]; then
+      die "flag --write nao pode ser usada quando a entrada e stdin (-)"
+    fi
+    src_file="${WALLY_CLI_TMP}/fmt_stdin.raw"
+    display_name="<stdin>"
+    cat > "${src_file}"
+  else
+    [ -f "${file}" ] || die "arquivo nao encontrado: ${file}"
+  fi
+
+  local clean_in="${WALLY_CLI_TMP}/fmt_clean_in.json"
+  local fmt_out="${WALLY_CLI_TMP}/fmt_out.json"
+  strip_jsonc_to_file "${src_file}" "${clean_in}"
+
+  if ! jq empty "${clean_in}" >/dev/null 2>&1; then
+    die "JSON/JSONC invalido em ${display_name}"
+  fi
+
+  if ! jq -e '
+    (if (type == "object") and (.pipeline | type == "object") and (((.pipeline.steps | type) == "array") or ((.pipeline.jobs | type) == "object")) then .pipeline else . end)
+    | (type == "object") and (((.steps | type) == "array" and (.steps | length) > 0) or ((.jobs | type) == "object" and (.jobs | length) > 0))
+  ' "${clean_in}" >/dev/null 2>&1; then
+    die "${display_name} deve ser um objeto JSON/JSONC contendo \"jobs\" (mapa nao vazio) ou \"steps\" (lista nao vazia)"
+  fi
+
+  format_wally_json_to_file "${clean_in}" "${fmt_out}" "${style}"
+
+  if [ "${check_only}" -eq 1 ]; then
+    if cmp -s "${src_file}" "${fmt_out}"; then
+      return 0
+    fi
+    info "${display_name} nao esta formatado no padrao canonico (${style}). Execute: wally fmt --write${style:+$([ "${style}" = "steps" ] && printf ' --steps' || printf '')} ${file}"
+    return 1
+  fi
+
+  if [ "${write_in_place}" -eq 1 ]; then
+    local target_dir target_base atomic_tmp
+    target_dir="$(dirname "${file}")"
+    target_base="$(basename "${file}")"
+    atomic_tmp="$(mktemp "${target_dir}/.${target_base}.fmt.XXXXXX")"
+    chmod --reference="${file}" "${atomic_tmp}" 2>/dev/null || chmod 644 "${atomic_tmp}" 2>/dev/null || true
+    cp "${fmt_out}" "${atomic_tmp}"
+    mv -f "${atomic_tmp}" "${file}"
+    info "formatado (${style}): ${file}"
+    return 0
+  fi
+
+  cat "${fmt_out}"
 }
 
 online_lint_file() {
@@ -1915,6 +2596,9 @@ main() {
   case "${sub}" in
     status)
       cmd_status "$@"
+      ;;
+    fmt|format)
+      cmd_fmt "$@"
       ;;
     lint)
       cmd_lint "$@"

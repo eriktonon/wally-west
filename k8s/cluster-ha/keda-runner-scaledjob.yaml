@@ -20,7 +20,7 @@ metadata:
   labels:
     app.kubernetes.io/name: wally-west
     app.kubernetes.io/component: runner
-    app.kubernetes.io/version: "1.2.1"
+    app.kubernetes.io/version: "1.2.2"
 automountServiceAccountToken: false
 ---
 apiVersion: keda.sh/v1alpha1
@@ -31,7 +31,7 @@ metadata:
   labels:
     app.kubernetes.io/name: wally-west
     app.kubernetes.io/component: runner
-    app.kubernetes.io/version: "1.2.1"
+    app.kubernetes.io/version: "1.2.2"
 spec:
   minReplicaCount: 0
   maxReplicaCount: 100
@@ -53,7 +53,7 @@ spec:
         labels:
           app.kubernetes.io/name: wally-west
           app.kubernetes.io/component: runner
-          app.kubernetes.io/version: "1.2.1"
+          app.kubernetes.io/version: "1.2.2"
       spec:
         serviceAccountName: wally-runner-sa
         automountServiceAccountToken: false
@@ -73,7 +73,7 @@ spec:
             type: RuntimeDefault
         containers:
           - name: wally-runner
-            image: ghcr.io/eriktonon/wally-west:1.2.1
+            image: ghcr.io/eriktonon/wally-west:1.2.2
             imagePullPolicy: IfNotPresent
             env:
               - name: WALLY_ROLE

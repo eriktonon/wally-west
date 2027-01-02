@@ -29,7 +29,8 @@ defmodule WallyWest.Run do
       steps != [] and settled?(steps, active) ->
         "succeeded"
 
-      steps == [] and active != [] and Enum.all?(active, &(&1.status == "succeeded")) ->
+      steps == [] and active != [] and
+          Enum.all?(active, &(&1.status in ["succeeded", "skipped"])) ->
         "succeeded"
 
       true ->
@@ -76,6 +77,17 @@ defmodule WallyWest.Run do
 
     tests = WallyWest.Junit.aggregate(active)
 
+    run_outputs =
+      Enum.reduce(steps, %{}, fn step, acc ->
+        case Map.get(by_key, step.key) do
+          %{outputs: out} when is_map(out) and map_size(out) > 0 ->
+            Map.put(acc, step.key, out)
+
+          _ ->
+            acc
+        end
+      end)
+
     %{
       id: id,
       trigger_id: id,
@@ -88,6 +100,7 @@ defmodule WallyWest.Run do
       upstream_trigger_id: trigger && Map.get(trigger, :upstream_trigger_id),
       upstream_pipeline_id: trigger && Map.get(trigger, :upstream_pipeline_id),
       env_keys: env_keys,
+      outputs: run_outputs,
       status: derive(%{steps: steps}, jobs),
       inserted_at: inserted(trigger, jobs),
       tests: %{
@@ -139,6 +152,9 @@ defmodule WallyWest.Run do
             log_bytes: if(job, do: byte_size(Map.get(job, :log) || ""), else: 0),
             artifacts_count: if(job, do: WallyWest.Artifacts.count_for_job(job), else: 0),
             tests: job && Map.get(job, :tests),
+            outputs: (job && Map.get(job, :outputs)) || %{},
+            workdir: Map.get(step, :workdir),
+            when: Map.get(step, :when),
             environment: Map.get(step, :environment),
             matrix_group: Map.get(step, :matrix_group),
             matrix_index: Map.get(step, :matrix_index),
@@ -200,10 +216,10 @@ defmodule WallyWest.Run do
   def has_pending_ready_step?(steps, jobs) when is_list(steps) and is_list(jobs) do
     active = Enum.reject(jobs, &(Map.get(&1, :superseded, false) == true))
     existing = MapSet.new(active, & &1.step_key)
-    {done, failed} = classify(steps, active)
+    {done, failed, skipped_set} = classify(steps, active)
 
     Enum.any?(steps, fn step ->
-      not MapSet.member?(existing, step.key) and step_ready?(step, done, failed)
+      not MapSet.member?(existing, step.key) and step_ready?(step, done, failed, skipped_set)
     end)
   end
 
@@ -239,8 +255,8 @@ defmodule WallyWest.Run do
 
   defp settled?(steps, jobs) do
     by_key = Map.new(jobs, &{&1.step_key, &1})
-    {done, failed} = classify(steps, jobs)
-    Enum.all?(steps, &step_ok?(&1, steps, by_key, done, failed))
+    {done, failed, skipped_set} = classify(steps, jobs)
+    Enum.all?(steps, &step_ok?(&1, steps, by_key, done, failed, skipped_set))
   end
 
   defp classify(steps, jobs) do
@@ -262,19 +278,25 @@ defmodule WallyWest.Run do
       |> Enum.filter(&(&1.status == "failed" and &1.step_key not in continued))
       |> MapSet.new(& &1.step_key)
 
-    {done, failed}
+    skipped_set =
+      jobs
+      |> Enum.filter(&(&1.status == "skipped"))
+      |> MapSet.new(& &1.step_key)
+
+    {done, failed, skipped_set}
   end
 
-  defp step_ok?(step, steps, by_key, done, failed) do
+  defp step_ok?(step, steps, by_key, done, failed, skipped_set) do
     case Map.get(by_key, step.key) do
       %{status: "succeeded"} -> true
+      %{status: "skipped"} -> true
       %{status: "failed"} -> Map.get(step, :continue_on_error, false) == true
-      nil -> skipped?(step, steps, by_key, done, failed, MapSet.new())
+      nil -> skipped?(step, steps, by_key, done, failed, skipped_set, MapSet.new())
       _ -> false
     end
   end
 
-  defp skipped?(step, steps, by_key, done, failed, stack) do
+  defp skipped?(step, steps, by_key, done, failed, skipped_set, stack) do
     if MapSet.member?(stack, step.key) do
       false
     else
@@ -284,7 +306,7 @@ defmodule WallyWest.Run do
       resolved =
         Enum.all?(needs, fn need ->
           case Map.get(by_key, need) do
-            %{status: status} when status in ["succeeded", "failed", "cancelled"] ->
+            %{status: status} when status in ["succeeded", "failed", "cancelled", "skipped"] ->
               true
 
             %{} ->
@@ -293,12 +315,12 @@ defmodule WallyWest.Run do
             nil ->
               case Enum.find(steps, &(&1.key == need)) do
                 nil -> false
-                dep -> skipped?(dep, steps, by_key, done, failed, stack)
+                dep -> skipped?(dep, steps, by_key, done, failed, skipped_set, stack)
               end
           end
         end)
 
-      resolved and not step_ready?(step, done, failed)
+      resolved and not step_ready?(step, done, failed, skipped_set)
     end
   end
 
@@ -311,11 +333,17 @@ defmodule WallyWest.Run do
     end
   end
 
-  defp step_ready?(step, done, failed) do
+  defp step_ready?(step, done, failed, skipped_set) do
     needs = Map.get(step, :needs, [])
-    finished = MapSet.union(done, failed)
+    finished = done |> MapSet.union(failed) |> MapSet.union(skipped_set)
 
-    case Map.get(step, :if, "success") do
+    effective_if =
+      case Map.get(step, :when) do
+        %{"status" => st} when is_binary(st) -> st
+        _ -> Map.get(step, :if, "success")
+      end
+
+    case effective_if do
       "always" -> Enum.all?(needs, &MapSet.member?(finished, &1))
       "failure" -> needs != [] and Enum.any?(needs, &MapSet.member?(failed, &1))
       _ -> Enum.all?(needs, &MapSet.member?(done, &1))

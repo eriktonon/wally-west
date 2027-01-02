@@ -69,7 +69,7 @@ defmodule WallyWest.V020ClosingTest do
     assert health_resp.status == 200
     health = Jason.decode!(health_resp.resp_body)
     assert health["status"] == "ok"
-    assert health["version"] == "1.2.1"
+    assert health["version"] == "1.2.2"
     assert health["serve_ui"] == false
     assert health["ui_mode"] == "headless"
     assert Map.has_key?(health, "oci_runtime")
@@ -87,7 +87,7 @@ defmodule WallyWest.V020ClosingTest do
     spec = Jason.decode!(openapi_resp.resp_body)
     assert spec["openapi"] == "3.1.0"
     assert spec["x-wally-ui-mode"] == "headless"
-    assert spec["info"]["version"] == "1.2.1"
+    assert spec["info"]["version"] == "1.2.2"
 
     for expected_path <- [
           "/health",
@@ -402,7 +402,7 @@ defmodule WallyWest.V020ClosingTest do
     assert ct =~ "text/plain; version=0.0.4"
 
     body = open_resp.resp_body
-    assert body =~ ~s(wally_build_info{version="1.2.1",ui_mode="headless",)
+    assert body =~ ~s(wally_build_info{version="1.2.2",ui_mode="headless",)
     assert Regex.match?(~r/wally_job_events_total\{event="enqueue"\}\s+[1-9]\d*/, body)
     assert Regex.match?(~r/wally_job_events_total\{event="start"\}\s+[1-9]\d*/, body)
     assert Regex.match?(~r/wally_job_events_total\{event="finish"\}\s+[1-9]\d*/, body)
