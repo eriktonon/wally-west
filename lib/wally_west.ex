@@ -7,7 +7,7 @@ defmodule WallyWest do
     case Application.spec(:wally_west, :vsn) do
       vsn when is_list(vsn) and vsn != [] -> List.to_string(vsn)
       vsn when is_binary(vsn) and vsn != "" -> vsn
-      _ -> "1.2.0"
+      _ -> "1.2.1"
     end
   end
 

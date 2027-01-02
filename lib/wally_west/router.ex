@@ -66,6 +66,85 @@ defmodule WallyWest.Router do
     send_json(conn, 200, WallyWest.Schema.pipeline_schema())
   end
 
+  # --- Runner One-Liner Auto-Installer & Self-Hosted Binary Bundles ---
+
+  get "/install-runner.sh" do
+    send_runner_install_script(conn)
+  end
+
+  get "/api/v1/runners/install.sh" do
+    send_runner_install_script(conn)
+  end
+
+  get "/runners/dist/manifest.json" do
+    ip_str = conn.remote_ip |> :inet.ntoa() |> List.to_string()
+
+    if WallyWest.PluginHost.allow_rate?({:runner_dist_ip, ip_str}, 120, 60) do
+      base = request_base_url(conn)
+      send_json_no_store(conn, 200, WallyWest.RunnerInstaller.dist_manifest(base))
+    else
+      conn
+      |> put_resp_header("retry-after", "60")
+      |> send_error(429, :rate_limited)
+    end
+  end
+
+  get "/runners/dist/manifest.txt" do
+    ip_str = conn.remote_ip |> :inet.ntoa() |> List.to_string()
+
+    if WallyWest.PluginHost.allow_rate?({:runner_dist_ip, ip_str}, 120, 60) do
+      body = WallyWest.RunnerInstaller.dist_manifest_tsv()
+
+      conn
+      |> put_security_headers()
+      |> put_resp_header("cache-control", "no-store")
+      |> put_resp_content_type("text/plain")
+      |> send_resp(200, body)
+    else
+      conn
+      |> put_resp_header("retry-after", "60")
+      |> send_error(429, :rate_limited)
+    end
+  end
+
+  get "/runners/dist/:filename" do
+    ip_str = conn.remote_ip |> :inet.ntoa() |> List.to_string()
+
+    if WallyWest.PluginHost.allow_rate?({:runner_dist_dl_ip, ip_str}, 30, 60) do
+      case WallyWest.RunnerInstaller.resolve_bundle(filename) do
+        {:ok, bundle} ->
+          stream = File.stream!(bundle.abs_path, 65_536)
+
+          conn =
+            conn
+            |> put_security_headers()
+            |> put_resp_content_type("application/gzip", nil)
+            |> put_resp_header(
+              "content-disposition",
+              ~s(attachment; filename="#{bundle.filename}")
+            )
+            |> put_resp_header("content-length", Integer.to_string(bundle.size_bytes))
+            |> put_resp_header("cache-control", "private, no-store")
+            |> put_resp_header("x-wally-sha256", bundle.sha256)
+            |> send_chunked(200)
+
+          Enum.reduce_while(stream, conn, fn bytes, acc_conn ->
+            case chunk(acc_conn, bytes) do
+              {:ok, next_conn} -> {:cont, next_conn}
+              {:error, _} -> {:halt, acc_conn}
+            end
+          end)
+
+        :error ->
+          send_error(conn, 404, :not_found)
+      end
+    else
+      conn
+      |> put_resp_header("retry-after", "60")
+      |> send_error(429, :rate_limited)
+    end
+  end
+
   # --- Native OIDC Workload Identity Discovery, JWKS & Token Exchange (Issue #8) ---
 
   get "/.well-known/openid-configuration" do
@@ -3186,6 +3265,25 @@ defmodule WallyWest.Router do
     scheme = if https_request?(conn), do: "https", else: "http"
     host = effective_request_host(conn)
     if host == "", do: "http://127.0.0.1:8390", else: "#{scheme}://#{host}"
+  end
+
+  defp send_runner_install_script(conn) do
+    ip_str = conn.remote_ip |> :inet.ntoa() |> List.to_string()
+
+    if WallyWest.PluginHost.allow_rate?({:runner_script_ip, ip_str}, 60, 60) do
+      script = WallyWest.RunnerInstaller.render_script(request_base_url(conn))
+
+      conn
+      |> put_security_headers()
+      |> put_resp_header("cache-control", "no-store")
+      |> put_resp_header("content-disposition", ~s(inline; filename="install-runner.sh"))
+      |> put_resp_content_type("text/plain")
+      |> send_resp(200, script)
+    else
+      conn
+      |> put_resp_header("retry-after", "60")
+      |> send_error(429, :rate_limited)
+    end
   end
 
   defp metrics_allowed?(conn) do

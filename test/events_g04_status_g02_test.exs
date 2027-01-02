@@ -222,7 +222,7 @@ defmodule WallyWest.EventsG04StatusG02Test do
 
     index = File.read!("frontend/index.html")
     app = File.read!("frontend/app.js")
-    assert index =~ "app.js?v=craft53"
+    assert index =~ "app.js?v=craft54"
     assert app =~ ~S"^\/(?:jobs|runs)(?:\/[^/]+)?$"
     assert app =~ "function jobsTriggerId()"
     assert app =~ "#/jobs"

@@ -4,12 +4,12 @@ slug: "frota-runners-remotos-e-runs-on"
 sidebar_position: 3
 category: "operacao-e-deploy"
 order: 3
-version: "0.9.0"
+version: "1.2.1"
 ---
 
 # Remote Runner Fleet, WALLY_ROLE and runs_on Routing
 
-The same Wally West (`v0.9.0`) OTP binary can run as an autonomous single node or split the control plane from a horizontal fleet of remote workers. Workers talk to the controller exclusively through HTTP Pull connections initiated by the runner, which removes external brokers and inbound ports on execution nodes.
+The same Wally West (`v1.2.1`) OTP binary can run as an autonomous single node or split the control plane from a horizontal fleet of remote workers. Workers talk to the controller exclusively through HTTP Pull connections initiated by the runner, which removes external brokers and inbound ports on execution nodes.
 
 ## `WALLY_ROLE` Topology (`all`, `controller` and `runner`)
 
@@ -66,10 +66,10 @@ WALLY_RUNNER_BOOTSTRAP_TOKEN="$(openssl rand -hex 32)" \
 docker compose --profile dedicated-fleet --profile scale-pool up -d --build --scale wally-worker-pool=2
 ```
 
-For remote servers with pinned static registration:
+For remote servers with pinned static registration (`v1.2.1+`), the **Runner Registered** modal in `#/queue` (and `POST /api/v1/runners`) generates ready-to-paste `install_commands` across four tabs (**Linux (Auto-install)**, **Docker**, **Podman**, and **Local binary**):
 
 ```bash
-## 1. Register a remote runner on the controller (returns the wally_rnr_* token once)
+## 1. Register a remote runner on the controller (returns token + connect_command + install_commands once)
 curl -fsS -X POST https://wally.example.internal/api/v1/runners \
   -H "Authorization: Bearer ${WALLY_ADMIN_TOKEN}" \
   -H "Content-Type: application/json" \
@@ -79,20 +79,30 @@ curl -fsS -X POST https://wally.example.internal/api/v1/runners \
     "slots": 8
   }'
 
-## 2. Start the agent on the remote host pointing at the controller (CapBnd = 0xe1 for wally-step-helper)
-docker run -d --name wally-runner-01 \
-  --init \
-  --restart unless-stopped \
-  --security-opt no-new-privileges:false \
-  --cap-drop ALL \
-  --cap-add SETUID --cap-add SETGID --cap-add KILL --cap-add CHOWN \
-  -e WALLY_ROLE=runner \
-  -e WALLY_CONTROLLER_URL=https://wally.example.internal \
-  -e WALLY_RUNNER_TOKEN=wally_rnr_replace_with_issued_token \
-  -e WALLY_SCHEDULER_SLOTS=8 \
-  wally-west:local
+## 2A. One-command native Linux auto-install (works as root without sudo or auto-escalates via sudo env):
+##     - verifies SHA-256 against /runners/dist/manifest.txt (or GitHub Releases SHA256SUMS)
+##     - writes /etc/wally-west/runner.env (0600 root:root) and fresh COOKIE (0400, RELEASE_DISTRIBUTION=none)
+##     - runs the BEAM engine as unprivileged 'wally' and isolates steps as 'wally-step' (04750 helper)
+curl -fsSL 'https://wally.example.internal/install-runner.sh' \
+  | env WALLY_ROLE=runner WALLY_CONTROLLER_URL='https://wally.example.internal' \
+    WALLY_RUNNER_TOKEN='wally_rnr_replace_with_issued_token' \
+    bash -s -- --name 'runner-01.example.internal' --tags 'linux,oci,x86_64' --slots 8
 
-## 3. Inspect the fleet, slot occupancy, OCI runtime and last heartbeat
+## 2B. Or run containerized via /etc/wally-west/runner.env (0600, keeping the token out of ps aux)
+SUDO=""; [ "$(id -u)" -eq 0 ] || SUDO="sudo"
+$SUDO install -d -m 0700 /etc/wally-west && $SUDO install -m 0600 /dev/null /etc/wally-west/runner.env
+$SUDO tee /etc/wally-west/runner.env >/dev/null <<'EOF'
+WALLY_ROLE=runner
+WALLY_CONTROLLER_URL=https://wally.example.internal
+WALLY_RUNNER_TOKEN=wally_rnr_replace_with_issued_token
+WALLY_RUNNER_NAME=runner-01.example.internal
+WALLY_RUNNER_TAGS=linux,oci,x86_64
+WALLY_SCHEDULER_SLOTS=8
+EOF
+$SUDO docker run -d --name wally-runner-01 --restart unless-stopped \
+  --env-file /etc/wally-west/runner.env ghcr.io/eriktonon/wally-west:1.2.1
+
+## 3. Inspect the fleet, slot occupancy, OCI runtime and last heartbeat (or uninstall cleanly with /opt/wally-runner/uninstall.sh)
 curl -fsS -H "Authorization: Bearer ${WALLY_ADMIN_TOKEN}" \
   https://wally.example.internal/api/v1/runners
 ```

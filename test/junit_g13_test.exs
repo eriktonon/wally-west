@@ -210,7 +210,7 @@ defmodule WallyWest.JunitG13Test do
 
     index = File.read!("frontend/index.html")
     app = File.read!("frontend/app.js")
-    assert index =~ "app.js?v=craft53"
+    assert index =~ "app.js?v=craft54"
     assert app =~ "function runTestsHtml"
     assert app =~ "id=\"run-tests\""
   end

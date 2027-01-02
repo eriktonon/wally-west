@@ -363,7 +363,7 @@ defmodule WallyWest.AuditG19Test do
 
     index = File.read!("frontend/index.html")
     app = File.read!("frontend/app.js")
-    assert index =~ "app.js?v=craft53"
+    assert index =~ "app.js?v=craft54"
     assert app =~ "function auditView"
     assert app =~ "#/audit"
     refute app =~ "data-action=\"audit-edit\""

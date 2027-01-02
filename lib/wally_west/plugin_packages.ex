@@ -620,7 +620,7 @@ defmodule WallyWest.PluginPackages do
     do: "conteúdo inseguro ou magic bytes inválidos em asset"
 
   defp error_message(:asset_contains_secret), do: "possível segredo detectado no bundle do plugin"
-  defp error_message(:permission_reserved), do: "permissão reservada não disponível na v1.2.0"
+  defp error_message(:permission_reserved), do: "permissão reservada não disponível na v1.2.1"
   defp error_message(:permission_unknown), do: "permissão desconhecida no manifesto"
   defp error_message(:manifest_invalid), do: "wally-plugin.json inválido"
   defp error_message(:backend_url_blocked), do: "backend.url bloqueada"

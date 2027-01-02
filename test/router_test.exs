@@ -238,13 +238,13 @@ defmodule WallyWest.RouterTest do
     assert script.resp_body =~ "source_status"
   end
 
-  test "D3 + CSP: /health expõe version 1.2.0, CSP estrito, /fonts/*.woff2 seguro e 404 nas rotas antigas /api/*" do
+  test "D3 + CSP: /health expõe version 1.2.1, CSP estrito, /fonts/*.woff2 seguro e 404 nas rotas antigas /api/*" do
     expected_csp =
       "default-src 'self'; script-src 'self' 'sha256-uUdgBqmex6FS3C4gDnWBgUe2uaJnFSWSNqXwjLzkDDs='; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
 
     health = conn(:get, "/health") |> WallyWest.Router.call(@opts)
     assert health.status == 200
-    assert Jason.decode!(health.resp_body)["version"] == "1.2.0"
+    assert Jason.decode!(health.resp_body)["version"] == "1.2.1"
     assert get_resp_header(health, "content-security-policy") == [expected_csp]
 
     assert get_resp_header(health, "permissions-policy") == [
@@ -257,7 +257,7 @@ defmodule WallyWest.RouterTest do
 
     v1_health = conn(:get, "/api/v1/health") |> WallyWest.Router.call(@opts)
     assert v1_health.status == 200
-    assert Jason.decode!(v1_health.resp_body)["version"] == "1.2.0"
+    assert Jason.decode!(v1_health.resp_body)["version"] == "1.2.1"
 
     for legacy <- [
           "/api/health",

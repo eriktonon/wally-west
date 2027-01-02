@@ -1,12 +1,12 @@
 {
-  "version": "1.2.0",
+  "version": "1.2.1",
   "default_slug": "introducao-e-arquitetura",
   "categories": [
     {
       "id": "visao-geral",
       "title": "Overview & Architecture",
       "order": 1,
-      "description": "How the Elixir/OTP DAG engine works, what v1.2.0 covers, the optional web console and BEAM supervision."
+      "description": "How the Elixir/OTP DAG engine works, what v1.2.1 covers, the optional web console and BEAM supervision."
     },
     {
       "id": "operacao-e-deploy",
@@ -73,7 +73,7 @@
     {
       "slug": "frota-runners-remotos-e-runs-on",
       "title": "Remote Runner Fleet, WALLY_ROLE and runs_on Routing",
-      "summary": "Configure WALLY_ROLE=all|controller|runner, register wally_rnr_* tokens at /api/v1/runners, use HTTP Pull Lease with lease_epoch fencing and runs_on tags, and transfer $WALLY_ARTIFACTS with SHA-256 checks.",
+      "summary": "Configure WALLY_ROLE=all|controller|runner, bootstrap remote Linux/Docker/Podman hosts in one command via GET /install-runner.sh and /runners/dist/*, use HTTP Pull Lease or WebSocket with lease_epoch fencing and runs_on tags, and transfer $WALLY_ARTIFACTS with SHA-256 checks.",
       "category": "operacao-e-deploy",
       "order": 3,
       "file": "04-operacao-e-producao/frota-runners-remotos-e-runs-on.md",

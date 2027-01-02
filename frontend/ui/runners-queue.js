@@ -231,7 +231,7 @@ function queueView() {
   }).join("");
 
   const headerActions = `<div class="row-actions">
-    <button type="button" class="primary" data-action="open-runner-modal" data-focus-id="open-runner-modal">${icon("add")}<span>+ ${wwText("Conectar Runner", "Connect runner")}</span></button>
+    <button type="button" class="primary" data-action="open-runner-modal" data-focus-id="open-runner-modal">${icon("add")}<span>${wwText("Conectar Runner", "Connect runner")}</span></button>
   </div>`;
 
   return shell(
@@ -269,32 +269,49 @@ function runnerConnectModalHtml() {
   if (created && created.token) {
     const rawTok = String(created.token);
     const shownTok = rm.showToken ? rawTok : `${rawTok.slice(0, 12)}••••••••••••••••${rawTok.slice(-4)}`;
-    const cmdText = created.connect_command || `WALLY_RUNNER_TOKEN="${rawTok}" wally-runner connect --url "${window.location.origin || "http://localhost:4000"}"`;
+    const activeTab = ["linux", "docker", "podman", "binary"].includes(rm.installTab) ? rm.installTab : "linux";
+    const cmdText = resolveRunnerInstallCommand(created, activeTab);
     const copiedTok = state.runnerCopiedField === "token";
     const copiedCmd = state.runnerCopiedField === "cmd";
+    const tabItems = [
+      { id: "linux", label: wwText("Linux (Auto-Install)", "Linux (Auto-install)") },
+      { id: "docker", label: "Docker" },
+      { id: "podman", label: "Podman" },
+      { id: "binary", label: wwText("Binário Local", "Local binary") }
+    ];
+    const tabsHtml = `<div class="seg" role="tablist" aria-label="${wwText("Modo de instalação do runner", "Runner installation mode")}">${tabItems.map((t) =>
+      `<button type="button" role="tab" aria-selected="${activeTab === t.id ? "true" : "false"}" class="${activeTab === t.id ? "on" : ""}" data-action="select-runner-install-tab" data-tab="${t.id}" data-focus-id="runner-tab-${t.id}">${esc(t.label)}</button>`
+    ).join("")}</div>`;
+    const tabHint = activeTab === "linux"
+      ? wwText("Copie, cole e execute no terminal da máquina destino: baixa o pacote compatível verificando SHA-256, grava /etc/wally-west/runner.env (0600) e ativa o serviço wally-runner.service no systemd.", "Copy, paste and run on the target Linux host: downloads the matching SHA-256-verified bundle, writes /etc/wally-west/runner.env (0600) and enables wally-runner.service in systemd.")
+      : (activeTab === "docker" || activeTab === "podman")
+        ? wwText("Grava a credencial em /etc/wally-west/runner.env (0600, sem expor o token em ps aux) e sobe o container multi-arch oficial em background.", "Writes the credential to /etc/wally-west/runner.env (0600, keeping the token out of ps aux) and starts the official multi-arch container in the background.")
+        : wwText("Para máquinas onde /opt/wally-runner já foi instalado previamente.", "For hosts where /opt/wally-runner is already installed.");
 
     return `<div class="modal-backdrop" data-action="backdrop-close-runner-modal">
       <div id="runner-modal" class="modal-card user-modal-card" role="dialog" aria-modal="true" aria-labelledby="runner-modal-title">
         <header class="modal-head">
-          <h2 id="runner-modal-title">${wwText("Runner Registrado · Credencial Única", "Runner registered · one-time credential")}</h2>
+          <h2 id="runner-modal-title">${wwText("Runner Registrado · Instalação em 1 Comando", "Runner registered · 1-command install")}</h2>
           <button type="button" class="quiet" data-action="close-runner-modal" data-focus-id="close-runner-modal">${wwText("Fechar", "Close")}</button>
         </header>
         <div class="modal-body">
-          <p class="banner ok" role="status">Runner <strong>${esc((created.runner && created.runner.name) || rm.name)}</strong> ${wwText("registrado. Copie o token abaixo agora — ele não poderá ser lido novamente.", "registered. Copy the token below now — it cannot be read again.")}</p>
+          <p class="banner ok" role="status">Runner <strong>${esc((created.runner && created.runner.name) || rm.name)}</strong> ${wwText("registrado. Copie e execute o comando abaixo na máquina destino (o token só é exibido agora).", "registered. Copy and run the command below on the target machine (the token is only shown once).")}</p>
+          <div class="minted-curl-block headless-curl-box">
+            <div class="minted-curl-head" style="flex-wrap:wrap;gap:8px">
+              <span>${wwText("1. Copiar, colar e executar no host do runner", "1. Copy, paste and run on the runner host")}</span>
+              <button type="button" class="primary" data-action="copy-runner-cmd" data-focus-id="copy-runner-cmd">${typeof vaultUiIcon === "function" ? vaultUiIcon("copy") : ""}<span>${copiedCmd ? wwText("Comando Copiado!", "Command copied!") : wwText("Copiar Comando", "Copy command")}</span></button>
+            </div>
+            <div style="margin:4px 0 6px">${tabsHtml}</div>
+            <pre class="minted-curl-pre"><code>${esc(cmdText)}</code></pre>
+            <p class="gate-form-note" style="margin:4px 0 0">${esc(tabHint)}</p>
+          </div>
           <div class="minted-preview-wrap">
-            <span class="notif-field-head"><strong>${wwText("Token do Runner (One-Time)", "Runner token (one-time)")}</strong></span>
+            <span class="notif-field-head"><strong>${wwText("Token bruto (One-Time · opcional para K8s / API)", "Raw token (one-time · optional for K8s / API)")}</strong></span>
             <code class="minted-token-code">${esc(shownTok)}</code>
             <div class="minted-actions-bar">
               <button type="button" class="secondary" data-action="toggle-vault-pwd" data-target="runner-created-token" data-focus-id="toggle-runner-token">${typeof vaultUiIcon === "function" ? vaultUiIcon(rm.showToken ? "eye-off" : "eye") : ""}<span>${rm.showToken ? wwText("Mascarar Token", "Mask token") : wwText("Revelar Token", "Reveal token")}</span></button>
-              <button type="button" class="primary" data-action="copy-runner-token" data-focus-id="copy-runner-token">${typeof vaultUiIcon === "function" ? vaultUiIcon("copy") : ""}<span>${copiedTok ? wwText("Token Copiado", "Token copied") : wwText("Copiar Token", "Copy token")}</span></button>
+              <button type="button" class="secondary" data-action="copy-runner-token" data-focus-id="copy-runner-token">${typeof vaultUiIcon === "function" ? vaultUiIcon("copy") : ""}<span>${copiedTok ? wwText("Token Copiado", "Token copied") : wwText("Copiar Token", "Copy token")}</span></button>
             </div>
-          </div>
-          <div class="minted-curl-block headless-curl-box">
-            <div class="minted-curl-head">
-              <span>${wwText("Comando de conexão do runner", "Runner connect command")}</span>
-              <button type="button" class="secondary" data-action="copy-runner-cmd" data-focus-id="copy-runner-cmd">${typeof vaultUiIcon === "function" ? vaultUiIcon("copy") : ""}<span>${copiedCmd ? wwText("Comando Copiado", "Command copied") : wwText("Copiar Comando", "Copy command")}</span></button>
-            </div>
-            <pre class="minted-curl-pre"><code>${esc(cmdText)}</code></pre>
           </div>
         </div>
         <footer class="modal-foot">
@@ -386,9 +403,34 @@ function openRunnerModal(returnFocusId = "open-runner-modal") {
     error: "",
     created: null,
     showToken: false,
+    installTab: "linux",
     returnFocusId
   };
   state.focusId = "runner-modal-name";
+  render();
+}
+
+function resolveRunnerInstallCommand(created, tab) {
+  if (!created) return "";
+  const cmds = created.install_commands && typeof created.install_commands === "object" ? created.install_commands : null;
+  if (cmds && typeof cmds[tab] === "string" && cmds[tab]) return cmds[tab];
+  const origin = (window.location && window.location.origin) || "http://127.0.0.1:8390";
+  const tok = String(created.token || "");
+  const rName = String((created.runner && created.runner.name) || "runner-01").replace(/['"\\\s]/g, "");
+  const rTags = Array.isArray(created.runner && created.runner.tags) ? created.runner.tags.join(",") : "linux";
+  const rSlots = Number((created.runner && created.runner.slots) || 4) || 4;
+  if (tab === "docker" || tab === "podman") {
+    return `SUDO=""; [ "$(id -u)" -eq 0 ] || SUDO="sudo"\n$SUDO install -d -m 0700 /etc/wally-west && $SUDO install -m 0600 /dev/null /etc/wally-west/runner.env && $SUDO tee /etc/wally-west/runner.env >/dev/null <<'EOF'\nWALLY_ROLE=runner\nWALLY_CONTROLLER_URL=${origin}\nWALLY_RUNNER_TOKEN=${tok}\nWALLY_RUNNER_NAME=${rName}\nWALLY_RUNNER_TAGS=${rTags}\nWALLY_SCHEDULER_SLOTS=${rSlots}\nEOF\n$SUDO ${tab} run -d --name wally-runner-${rName.toLowerCase()} --restart unless-stopped --env-file /etc/wally-west/runner.env ghcr.io/eriktonon/wally-west:1.2.1`;
+  }
+  return created.connect_command || `curl -fsSL '${origin}/install-runner.sh' | env WALLY_ROLE=runner WALLY_CONTROLLER_URL='${origin}' WALLY_RUNNER_TOKEN='${tok}' bash -s -- --name '${rName}' --tags '${rTags}' --slots ${rSlots}`;
+}
+
+function selectRunnerInstallTab(tab) {
+  if (!state.runnerModal || !state.runnerModal.open) return;
+  const clean = ["linux", "docker", "podman", "binary"].includes(tab) ? tab : "linux";
+  state.runnerModal.installTab = clean;
+  state.runnerCopiedField = "";
+  state.focusId = `runner-tab-${clean}`;
   render();
 }
 
@@ -443,12 +485,14 @@ async function submitRunnerModal(event) {
     rm.created = {
       runner: createdRunner,
       token: (res && res.token) || "",
-      connect_command: (res && res.connect_command) || ""
+      connect_command: (res && res.connect_command) || "",
+      install_commands: (res && res.install_commands) || null
     };
+    rm.installTab = "linux";
     rm.busy = false;
     await loadRunners();
     announce(wwText(`Runner ${cleanName} registrado com sucesso.`, `Runner ${cleanName} registered.`));
-    state.focusId = "copy-runner-token";
+    state.focusId = "copy-runner-cmd";
     render();
   } catch (error) {
     rm.busy = false;
@@ -474,12 +518,14 @@ async function copyRunnerToken() {
 }
 
 async function copyRunnerCommand() {
-  const created = state.runnerModal && state.runnerModal.created;
+  const rm = state.runnerModal;
+  const created = rm && rm.created;
   if (!created) return;
-  const cmd = created.connect_command || `WALLY_RUNNER_TOKEN="${created.token || ""}" wally-runner connect --url "${window.location.origin || "http://localhost:4000"}"`;
+  const activeTab = ["linux", "docker", "podman", "binary"].includes(rm.installTab) ? rm.installTab : "linux";
+  const cmd = resolveRunnerInstallCommand(created, activeTab);
   await copyTextToClipboard(cmd);
   state.runnerCopiedField = "cmd";
-  announce(wwText("Comando de conexão do runner copiado.", "Runner connect command copied."));
+  announce(wwText("Comando de instalação do runner copiado.", "Runner installation command copied."));
   render();
   window.setTimeout(() => {
     if (state.runnerCopiedField === "cmd") {

@@ -203,6 +203,7 @@ const state = {
     error: "",
     created: null,
     showToken: false,
+    installTab: "linux",
     returnFocusId: "open-runner-modal"
   },
   runnerEditModal: {
@@ -8037,6 +8038,10 @@ document.body.addEventListener("click", (event) => {
   }
   if (action === "copy-runner-cmd") {
     if (typeof copyRunnerCommand === "function") copyRunnerCommand();
+    return;
+  }
+  if (action === "select-runner-install-tab") {
+    if (typeof selectRunnerInstallTab === "function") selectRunnerInstallTab(button.dataset.tab);
     return;
   }
   if (action === "backdrop-close-runner-edit-modal") {
