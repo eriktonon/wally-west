@@ -7,7 +7,7 @@ defmodule WallyWest do
     case Application.spec(:wally_west, :vsn) do
       vsn when is_list(vsn) and vsn != [] -> List.to_string(vsn)
       vsn when is_binary(vsn) and vsn != "" -> vsn
-      _ -> "1.2.1"
+      _ -> "1.2.2"
     end
   end
 
@@ -199,20 +199,34 @@ defmodule WallyWest do
   end
 
   defp extract_lint_candidate(raw) when is_binary(raw) do
-    case WallyWest.Jsonc.decode(raw) do
+    case WallyWest.Jsonc.decode_pipeline(raw) do
       {:ok, decoded} when is_map(decoded) -> extract_lint_candidate(decoded)
       _ -> {:error, :invalid_jsonc}
     end
   end
 
+  defp extract_lint_candidate(%{"raw" => raw} = map)
+       when is_binary(raw) and not is_map_key(map, "steps") and not is_map_key(map, "jobs") do
+    extract_lint_candidate(raw)
+  end
+
+  defp extract_lint_candidate(%{raw: raw} = map)
+       when is_binary(raw) and not is_map_key(map, :steps) and not is_map_key(map, :jobs) do
+    extract_lint_candidate(raw)
+  end
+
   defp extract_lint_candidate(%{"content" => raw} = map)
-       when is_binary(raw) and not is_map_key(map, "steps") do
+       when is_binary(raw) and not is_map_key(map, "steps") and not is_map_key(map, "jobs") do
     extract_lint_candidate(raw)
   end
 
   defp extract_lint_candidate(%{content: raw} = map)
-       when is_binary(raw) and not is_map_key(map, :steps) do
+       when is_binary(raw) and not is_map_key(map, :steps) and not is_map_key(map, :jobs) do
     extract_lint_candidate(raw)
+  end
+
+  defp extract_lint_candidate(%Jason.OrderedObject{} = ordered) do
+    {:ok, ordered}
   end
 
   defp extract_lint_candidate(decoded) when is_map(decoded) and not is_struct(decoded) do
@@ -222,8 +236,11 @@ defmodule WallyWest do
   defp extract_lint_candidate(_), do: {:error, :invalid_pipeline}
 
   defp unwrap_pipeline_envelope(decoded) when is_map(decoded) do
-    if is_map(decoded["pipeline"]) and is_list(get_in(decoded, ["pipeline", "steps"])) do
-      decoded["pipeline"]
+    inner = decoded["pipeline"]
+
+    if is_map(inner) and
+         (is_list(Map.get(inner, "steps")) or is_map(Map.get(inner, "jobs"))) do
+      inner
     else
       decoded
     end
@@ -955,11 +972,14 @@ defmodule WallyWest do
   end
 
   defp parse_git_dag_body(body) when is_binary(body) do
-    case WallyWest.Jsonc.decode(body) do
+    case WallyWest.Jsonc.decode_pipeline(body) do
       {:ok, decoded} when is_map(decoded) ->
+        inner = decoded["pipeline"]
+
         candidate =
-          if is_map(decoded["pipeline"]) and is_list(get_in(decoded, ["pipeline", "steps"])) do
-            decoded["pipeline"]
+          if is_map(inner) and
+               (is_list(Map.get(inner, "steps")) or is_map(Map.get(inner, "jobs"))) do
+            inner
           else
             decoded
           end

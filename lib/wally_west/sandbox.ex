@@ -25,8 +25,13 @@ defmodule WallyWest.Sandbox do
   def run(job, opts \\ []) do
     case Application.get_env(:wally_west, :sandbox_fun) do
       fun when is_function(fun, 1) ->
-        {code, log} = fun.(job)
-        outcome(code, log)
+        case fun.(job) do
+          {code, log, outputs} when is_map(outputs) ->
+            outcome(code, log) |> Map.put(:outputs, outputs)
+
+          {code, log} ->
+            outcome(code, log)
+        end
 
       _ ->
         step = step_of(job)
@@ -163,7 +168,14 @@ defmodule WallyWest.Sandbox do
   defp trigger_id_of(_), do: nil
 
   defp blocked(error, source_status, log) do
-    %{status: "failed", exit_code: nil, log: log, source_status: source_status, error: error}
+    %{
+      status: "failed",
+      exit_code: nil,
+      log: log,
+      source_status: source_status,
+      error: error,
+      outputs: %{}
+    }
   end
 
   defp source_state(:connector_not_configured), do: "open"
@@ -197,7 +209,8 @@ defmodule WallyWest.Sandbox do
       exit_code: nil,
       log: code,
       error: code,
-      source_status: nil
+      source_status: nil,
+      outputs: %{}
     }
   end
 
@@ -520,7 +533,8 @@ defmodule WallyWest.Sandbox do
       status: "failed",
       exit_code: nil,
       log: log,
-      error: "STEP_ISOLATION_UNAVAILABLE"
+      error: "STEP_ISOLATION_UNAVAILABLE",
+      outputs: %{}
     }
   end
 
@@ -590,112 +604,154 @@ defmodule WallyWest.Sandbox do
        ) do
     proc_opts = Keyword.take(opts, [:grace_ms, :poll_ms, :cancel_check, :timeout_ms])
 
-    case prepare_step_dirs(isolated_user, [dir, staging_artifacts]) do
-      {:error, :step_isolation_unavailable} ->
-        fail_isolation_unavailable(job_id, opts)
+    case resolve_step_workdir(dir, step) do
+      {:error, :invalid_path} ->
+        err_log = publish(job_id, "INVALID_PATH", opts)
+        %{status: "failed", exit_code: nil, log: err_log, error: "INVALID_PATH", outputs: %{}}
 
-      :ok ->
-        with_materialized_secrets(step, job_id, isolated_user, opts, fn records, session ->
-          commands = Map.get(step, :commands, [])
-          timeout = Map.get(step, :timeout_seconds, 60)
-          secrets = injection_pairs(records, session, :host)
-          {oidc_env_map, oidc_redact_tokens} = resolve_oidc_step_env(step, job_id, opts)
-          redact_with = redact_pairs(records, session) ++ oidc_redact_tokens
-          secret_names = MapSet.new(secrets, &elem(&1, 0))
+      {:ok, exec_cd_dir, _rel_workdir} ->
+        case prepare_step_dirs(isolated_user, [dir, staging_artifacts]) do
+          {:error, :step_isolation_unavailable} ->
+            fail_isolation_unavailable(job_id, opts)
 
-          effective_env =
-            resolve_effective_step_env(step, job_id, secret_names, opts, oidc_env_map)
+          :ok ->
+            with_materialized_secrets(step, job_id, isolated_user, opts, fn records, session ->
+              commands = Map.get(step, :commands, [])
+              timeout = Map.get(step, :timeout_seconds, 60)
+              secrets = injection_pairs(records, session, :host)
+              {oidc_env_map, oidc_redact_tokens} = resolve_oidc_step_env(step, job_id, opts)
+              redact_with = redact_pairs(records, session) ++ oidc_redact_tokens
+              secret_names = MapSet.new(secrets, &elem(&1, 0))
 
-          sys_env = System.get_env()
+              effective_env =
+                resolve_effective_step_env(
+                  step,
+                  job_id,
+                  secrets,
+                  secret_names,
+                  opts,
+                  oidc_env_map,
+                  dir
+                )
 
-          user_env =
-            if is_binary(isolated_user) do
-              [{"HOME", dir}, {"USER", isolated_user}, {"LOGNAME", isolated_user}]
-            else
-              []
-            end
+              output_file_host = prepare_step_output_file(dir, isolated_user, :host)
 
-          explicit_pairs =
-            user_env ++
-              effective_env ++
-              secrets ++
-              [{"WALLY_ARTIFACTS", staging_artifacts}]
+              {result, raw_outputs} =
+                try do
+                  sys_env = System.get_env()
 
-          allowed_names = MapSet.new(explicit_pairs, &elem(&1, 0))
+                  user_env =
+                    if is_binary(isolated_user) do
+                      [{"HOME", dir}, {"USER", isolated_user}, {"LOGNAME", isolated_user}]
+                    else
+                      []
+                    end
 
-          base_env =
-            sys_env
-            |> child_env()
-            |> Enum.reject(fn {k, _v} -> MapSet.member?(allowed_names, k) end)
+                  explicit_pairs =
+                    user_env ++
+                      effective_env ++
+                      secrets ++
+                      [
+                        {"WALLY_ARTIFACTS", staging_artifacts},
+                        {"WALLY_OUTPUT", output_file_host}
+                      ]
 
-          unsets =
-            for {k, _} <- sys_env,
-                k not in @host_env_allowlist and not MapSet.member?(allowed_names, k),
-                do: {k, nil}
+                  allowed_names = MapSet.new(explicit_pairs, &elem(&1, 0))
 
-          env = unsets ++ base_env ++ explicit_pairs
+                  base_env =
+                    sys_env
+                    |> child_env()
+                    |> Enum.reject(fn {k, _v} -> MapSet.member?(allowed_names, k) end)
 
-          step_line = "[step] runtime=sh timeout=#{timeout}s cmds=#{length(commands)}"
+                  unsets =
+                    for {k, _} <- sys_env,
+                        k not in @host_env_allowlist and not MapSet.member?(allowed_names, k),
+                        do: {k, nil}
 
-          initial_acc =
-            (pre_lines ++ [step_line] ++ cache_lines)
-            |> Enum.reject(&(&1 in [nil, ""]))
-            |> Enum.join("\n")
-            |> redact(redact_with)
+                  env = unsets ++ base_env ++ explicit_pairs
 
-          initial_acc = publish(job_id, initial_acc, opts)
+                  step_line = "[step] runtime=sh timeout=#{timeout}s cmds=#{length(commands)}"
 
-          raw_result =
-            run_commands(
-              commands,
-              timeout,
-              env,
-              dir,
-              job_id,
-              redact_with,
-              initial_acc,
-              proc_opts,
-              executor,
-              opts
-            )
+                  initial_acc =
+                    (pre_lines ++ [step_line] ++ cache_lines)
+                    |> Enum.reject(&(&1 in [nil, ""]))
+                    |> Enum.join("\n")
+                    |> redact(redact_with)
 
-          result =
-            if raw_result.status == "cancelled" or cancelled?(job_id, opts) do
-              %{status: "cancelled", exit_code: nil, log: raw_result.log, error: nil}
-            else
-              raw_result
-            end
+                  initial_acc = publish(job_id, initial_acc, opts)
 
-          artifact_lines =
-            if result.status == "cancelled" do
-              []
-            else
-              copy_regular_tree(staging_artifacts, canonical_artifacts)
-              archive(step, dir, canonical_artifacts, opts)
-            end
+                  raw_result =
+                    run_commands(
+                      commands,
+                      timeout,
+                      env,
+                      exec_cd_dir,
+                      job_id,
+                      redact_with,
+                      initial_acc,
+                      proc_opts,
+                      executor,
+                      opts
+                    )
 
-          cache_save_lines =
-            if result.status == "succeeded" do
-              finish_cache(cache_mode, step, dir, job_id, opts)
-            else
-              []
-            end
+                  res =
+                    if raw_result.status == "cancelled" or cancelled?(job_id, opts) do
+                      %{
+                        status: "cancelled",
+                        exit_code: nil,
+                        log: raw_result.log,
+                        error: nil,
+                        outputs: %{}
+                      }
+                    else
+                      raw_result
+                    end
 
-          result = attach_reports(result, step, dir)
-          result = maybe_attach_dynamic_child(result, step, dir, canonical_artifacts)
+                  parsed_outputs =
+                    if res.status == "cancelled" do
+                      %{}
+                    else
+                      read_step_output_pairs(output_file_host)
+                    end
 
-          total_ms = elapsed_ms(started_ms)
-          end_line = summary_line(result, total_ms)
+                  {res, parsed_outputs}
+                after
+                  _ = File.rm_rf(output_file_host)
+                end
 
-          final_log =
-            ([result.log] ++ artifact_lines ++ cache_save_lines ++ [end_line])
-            |> Enum.reject(&(&1 in [nil, ""]))
-            |> Enum.join("\n")
-            |> redact(redact_with)
+              result = Map.put(result, :outputs, raw_outputs)
 
-          publish(job_id, final_log, opts)
-          redact_outcome(%{result | log: final_log}, redact_with)
-        end)
+              artifact_lines =
+                if result.status == "cancelled" do
+                  []
+                else
+                  copy_regular_tree(staging_artifacts, canonical_artifacts)
+                  archive(step, dir, canonical_artifacts, opts, exec_cd_dir)
+                end
+
+              cache_save_lines =
+                if result.status == "succeeded" do
+                  finish_cache(cache_mode, step, dir, job_id, opts)
+                else
+                  []
+                end
+
+              result = attach_reports(result, step, dir)
+              result = maybe_attach_dynamic_child(result, step, dir, canonical_artifacts)
+
+              total_ms = elapsed_ms(started_ms)
+              end_line = summary_line(result, total_ms)
+
+              final_log =
+                ([result.log] ++ artifact_lines ++ cache_save_lines ++ [end_line])
+                |> Enum.reject(&(&1 in [nil, ""]))
+                |> Enum.join("\n")
+                |> redact(redact_with)
+
+              publish(job_id, final_log, opts)
+              redact_outcome(%{result | log: final_log}, redact_with)
+            end)
+        end
     end
   end
 
@@ -707,7 +763,8 @@ defmodule WallyWest.Sandbox do
           exit_code: nil,
           log: "IMAGE_RUNTIME_UNAVAILABLE",
           error: "IMAGE_RUNTIME_UNAVAILABLE",
-          source_status: nil
+          source_status: nil,
+          outputs: %{}
         }
 
       runtime_path ->
@@ -922,153 +979,199 @@ defmodule WallyWest.Sandbox do
     container = oci_container_name(job_id)
     script = build_unified_posix_script(step.commands)
 
-    with_materialized_secrets(step, job_id, nil, opts, fn records, session ->
-      sys_env = System.get_env()
-      secrets = injection_pairs(records, session, :oci)
-      {oidc_env_map, oidc_redact_tokens} = resolve_oidc_step_env(step, job_id, opts)
-      redact_base = redact_pairs(records, session) ++ oidc_redact_tokens
-      secret_names = MapSet.new(secrets, &elem(&1, 0))
-      effective_env = resolve_effective_step_env(step, job_id, secret_names, opts, oidc_env_map)
+    case resolve_step_workdir(dir, step) do
+      {:error, :invalid_path} ->
+        err_log = publish(job_id, "INVALID_PATH", opts)
+        %{status: "failed", exit_code: nil, log: err_log, error: "INVALID_PATH", outputs: %{}}
 
-      forward_vars =
-        (effective_env ++ secrets)
-        |> Enum.reject(fn {k, _v} -> oci_client_env_key?(k) end)
+      {:ok, exec_cd_dir, rel_workdir} ->
+        if exec_cd_dir != dir, do: chmod_tree_accessible(exec_cd_dir, 0)
 
-      secret_flags = Enum.flat_map(forward_vars, fn {k, _v} -> ["-e", k] end)
-      {network_args, env_file_args, proxy_token} = step_network_runtime(egress, services)
+        container_workdir =
+          if is_binary(rel_workdir), do: "/workspace/" <> rel_workdir, else: "/workspace"
 
-      secret_mounts = WallyWest.SecretFiles.mount_args(session)
+        with_materialized_secrets(step, job_id, nil, opts, fn records, session ->
+          sys_env = System.get_env()
+          secrets = injection_pairs(records, session, :oci)
+          {oidc_env_map, oidc_redact_tokens} = resolve_oidc_step_env(step, job_id, opts)
+          redact_base = redact_pairs(records, session) ++ oidc_redact_tokens
+          secret_names = MapSet.new(secrets, &elem(&1, 0))
 
-      oci_user_args =
-        if secret_mounts != [] and engine_euid() > 0 and engine_egid() >= 0 do
-          ["--user", "#{engine_euid()}:#{engine_egid()}"]
-        else
-          []
-        end
+          effective_env =
+            resolve_effective_step_env(
+              step,
+              job_id,
+              secrets,
+              secret_names,
+              opts,
+              oidc_env_map,
+              dir
+            )
 
-      mount =
-        [
-          "-v",
-          "#{host_bind_path(dir)}:/workspace",
-          "-v",
-          "#{host_bind_path(staging_artifacts)}:/wally-artifacts"
-        ] ++
-          secret_mounts ++
-          [
-            "-w",
-            "/workspace"
-          ]
+          output_file_host = prepare_step_output_file(dir, nil, :oci)
 
-      args =
-        [
-          "run",
-          "--rm",
-          "--name",
-          container
-        ] ++
-          network_args ++
-          oci_user_args ++
-          [
-            "--cap-drop=ALL",
-            "--security-opt=no-new-privileges",
-            "--pids-limit=128",
-            "-e",
-            "WALLY_ARTIFACTS"
-          ] ++
-          env_file_args ++
-          secret_flags ++
-          mount ++
-          [image, "sh", "-c", script]
+          {result, redact_with, raw_outputs} =
+            try do
+              forward_vars =
+                (effective_env ++ secrets)
+                |> Enum.reject(fn {k, _v} -> oci_client_env_key?(k) end)
 
-      forward_names =
-        forward_vars
-        |> MapSet.new(&elem(&1, 0))
-        |> MapSet.put("WALLY_ARTIFACTS")
+              secret_flags = Enum.flat_map(forward_vars, fn {k, _v} -> ["-e", k] end)
+              {network_args, env_file_args, proxy_token} = step_network_runtime(egress, services)
 
-      pinned_names = MapSet.new(@oci_pinned_daemon_env_keys)
-      unsets = unset_oci_stripped(sys_env, MapSet.union(forward_names, pinned_names))
+              secret_mounts = WallyWest.SecretFiles.mount_args(session)
 
-      pinned_daemon_env =
-        Enum.map(@oci_pinned_daemon_env_keys, fn k -> {k, Map.get(sys_env, k)} end)
+              oci_user_args =
+                if secret_mounts != [] and engine_euid() > 0 and engine_egid() >= 0 do
+                  ["--user", "#{engine_euid()}:#{engine_egid()}"]
+                else
+                  []
+                end
 
-      oci_env =
-        unsets ++
-          [{"PATH", Map.get(sys_env, "PATH", "/usr/bin")}] ++
-          forward_vars ++
-          [{"WALLY_ARTIFACTS", "/wally-artifacts"}] ++
-          pinned_daemon_env
+              mount =
+                [
+                  "-v",
+                  "#{host_bind_path(dir)}:/workspace",
+                  "-v",
+                  "#{host_bind_path(staging_artifacts)}:/wally-artifacts"
+                ] ++
+                  secret_mounts ++
+                  [
+                    "-w",
+                    container_workdir
+                  ]
 
-      redact_with = if is_binary(proxy_token), do: redact_base ++ [proxy_token], else: redact_base
+              args =
+                [
+                  "run",
+                  "--rm",
+                  "--name",
+                  container
+                ] ++
+                  network_args ++
+                  oci_user_args ++
+                  [
+                    "--cap-drop=ALL",
+                    "--security-opt=no-new-privileges",
+                    "--pids-limit=128",
+                    "-e",
+                    "WALLY_ARTIFACTS",
+                    "-e",
+                    "WALLY_OUTPUT"
+                  ] ++
+                  env_file_args ++
+                  secret_flags ++
+                  mount ++
+                  [image, "sh", "-c", script]
 
-      step_line =
-        "[step] runtime=oci bin=#{runtime_bin} image=#{image} #{network_label(egress, services)} timeout=#{step.timeout_seconds}s cmds=#{length(step.commands)}"
+              forward_names =
+                forward_vars
+                |> MapSet.new(&elem(&1, 0))
+                |> MapSet.put("WALLY_ARTIFACTS")
+                |> MapSet.put("WALLY_OUTPUT")
 
-      initial =
-        (pre_lines ++ [step_line] ++ cache_lines)
-        |> Enum.reject(&(&1 in [nil, ""]))
-        |> Enum.join("\n")
-        |> redact(redact_with)
+              pinned_names = MapSet.new(@oci_pinned_daemon_env_keys)
+              unsets = unset_oci_stripped(sys_env, MapSet.union(forward_names, pinned_names))
 
-      _ = publish(job_id, initial, opts)
+              pinned_daemon_env =
+                Enum.map(@oci_pinned_daemon_env_keys, fn k -> {k, Map.get(sys_env, k)} end)
 
-      cmd_started_ms = System.monotonic_time(:millisecond)
-      oci_proc_opts = stream_proc_opts(proc_opts, initial, redact_with, job_id, opts)
+              oci_env =
+                unsets ++
+                  [{"PATH", Map.get(sys_env, "PATH", "/usr/bin")}] ++
+                  forward_vars ++
+                  [
+                    {"WALLY_ARTIFACTS", "/wally-artifacts"},
+                    {"WALLY_OUTPUT", "/workspace/.wally_step_output"}
+                  ] ++
+                  pinned_daemon_env
 
-      raw =
-        run_one(
-          runtime_path,
-          args,
-          oci_env,
-          step.timeout_seconds,
-          nil,
-          job_id,
-          oci_proc_opts
-        )
+              rw = if is_binary(proxy_token), do: redact_base ++ [proxy_token], else: redact_base
 
-      step_ms = elapsed_ms(cmd_started_ms)
-      _ = stop_oci_container(runtime_path, container)
+              step_line =
+                "[step] runtime=oci bin=#{runtime_bin} image=#{image} #{network_label(egress, services)} timeout=#{step.timeout_seconds}s cmds=#{length(step.commands)}"
 
-      result =
-        finalize_unified_result(
-          raw,
-          length(step.commands),
-          step_ms,
-          initial,
-          redact_with,
-          job_id,
-          opts
-        )
+              initial =
+                (pre_lines ++ [step_line] ++ cache_lines)
+                |> Enum.reject(&(&1 in [nil, ""]))
+                |> Enum.join("\n")
+                |> redact(rw)
 
-      artifact_lines =
-        if result.status == "cancelled" do
-          []
-        else
-          copy_regular_tree(staging_artifacts, canonical_artifacts)
-          archive(step, dir, canonical_artifacts, opts)
-        end
+              _ = publish(job_id, initial, opts)
 
-      cache_save_lines =
-        if result.status == "succeeded" do
-          finish_cache(cache_mode, step, dir, job_id, opts)
-        else
-          []
-        end
+              cmd_started_ms = System.monotonic_time(:millisecond)
+              oci_proc_opts = stream_proc_opts(proc_opts, initial, rw, job_id, opts)
 
-      result = attach_reports(result, step, dir)
-      result = maybe_attach_dynamic_child(result, step, dir, canonical_artifacts)
+              raw =
+                run_one(
+                  runtime_path,
+                  args,
+                  oci_env,
+                  step.timeout_seconds,
+                  nil,
+                  job_id,
+                  oci_proc_opts
+                )
 
-      total_ms = elapsed_ms(started_ms)
-      end_line = summary_line(result, total_ms)
+              step_ms = elapsed_ms(cmd_started_ms)
+              _ = stop_oci_container(runtime_path, container)
 
-      final_log =
-        ([result.log] ++ artifact_lines ++ cache_save_lines ++ [end_line])
-        |> Enum.reject(&(&1 in [nil, ""]))
-        |> Enum.join("\n")
-        |> redact(redact_with)
+              res =
+                finalize_unified_result(
+                  raw,
+                  length(step.commands),
+                  step_ms,
+                  initial,
+                  rw,
+                  job_id,
+                  opts
+                )
 
-      _ = publish(job_id, final_log, opts)
-      redact_outcome(%{result | log: final_log}, redact_with)
-    end)
+              parsed_outputs =
+                if res.status == "cancelled" do
+                  %{}
+                else
+                  read_step_output_pairs(output_file_host)
+                end
+
+              {res, rw, parsed_outputs}
+            after
+              _ = File.rm_rf(output_file_host)
+            end
+
+          result = Map.put(result, :outputs, raw_outputs)
+
+          artifact_lines =
+            if result.status == "cancelled" do
+              []
+            else
+              copy_regular_tree(staging_artifacts, canonical_artifacts)
+              archive(step, dir, canonical_artifacts, opts, exec_cd_dir)
+            end
+
+          cache_save_lines =
+            if result.status == "succeeded" do
+              finish_cache(cache_mode, step, dir, job_id, opts)
+            else
+              []
+            end
+
+          result = attach_reports(result, step, dir)
+          result = maybe_attach_dynamic_child(result, step, dir, canonical_artifacts)
+
+          total_ms = elapsed_ms(started_ms)
+          end_line = summary_line(result, total_ms)
+
+          final_log =
+            ([result.log] ++ artifact_lines ++ cache_save_lines ++ [end_line])
+            |> Enum.reject(&(&1 in [nil, ""]))
+            |> Enum.join("\n")
+            |> redact(redact_with)
+
+          _ = publish(job_id, final_log, opts)
+          redact_outcome(%{result | log: final_log}, redact_with)
+        end)
+    end
   end
 
   defp egress_runtime(:none), do: {["--network=none"], [], nil}
@@ -1122,12 +1225,16 @@ defmodule WallyWest.Sandbox do
     _ -> :ok
   end
 
+  @self_out_cmd_regex ~r/\$\{outputs\.self\.([A-Za-z_][A-Za-z0-9_-]{0,63})\}/
+  @upstream_out_cmd_regex ~r/\$\{outputs\.([a-z0-9][a-z0-9_-]{0,63})\.([A-Za-z_][A-Za-z0-9_-]{0,63})\}/
+
   def build_unified_posix_script([]), do: ":"
 
   def build_unified_posix_script(commands) when is_list(commands) do
     total = length(commands)
 
     header = [
+      "__wally_self_out() { if [ -n \"${WALLY_OUTPUT:-}\" ] && [ -f \"$WALLY_OUTPUT\" ]; then __w_k=\"$1\"; __w_val=\"\"; while IFS= read -r __w_line || [ -n \"$__w_line\" ]; do case \"$__w_line\" in \"${__w_k}=\"*) __w_val=\"${__w_line#*=}\" ;; esac; done < \"$WALLY_OUTPUT\"; printf '%s' \"$__w_val\"; fi; }",
       "__wally_total=#{total}",
       "__wally_idx=1",
       "trap '__wally_rc=$?; if [ \"$__wally_rc\" -ne 0 ]; then printf \"%s\\n\" \"[erro] comando ${__wally_idx}/${__wally_total} falhou com exit_code=${__wally_rc}\"; fi; exit \"$__wally_rc\"' EXIT",
@@ -1139,16 +1246,35 @@ defmodule WallyWest.Sandbox do
       |> Enum.with_index(1)
       |> Enum.flat_map(fn {cmd, idx} ->
         banner = "[cmd #{idx}/#{total}] $ #{cmd}"
+        exec_cmd = rewrite_posix_command_outputs(cmd)
 
         [
           "__wally_idx=#{idx}",
           "printf '%s\\n' #{posix_single_quote(banner)}",
-          cmd,
+          exec_cmd,
           "__wally_rc=$?; if [ \"$__wally_rc\" -ne 0 ]; then exit \"$__wally_rc\"; fi"
         ]
       end)
 
     Enum.join(header ++ body, "\n") <> "\n"
+  end
+
+  defp rewrite_posix_command_outputs(cmd) when is_binary(cmd) do
+    cmd
+    |> then(fn s ->
+      Regex.replace(@self_out_cmd_regex, s, fn _full, key ->
+        "$(__wally_self_out #{key})"
+      end)
+    end)
+    |> then(fn s ->
+      Regex.replace(@upstream_out_cmd_regex, s, fn full, step_k, out_k ->
+        if step_k == "self" do
+          full
+        else
+          "${#{WallyWest.Contract.wally_out_env_name(step_k, out_k)}}"
+        end
+      end)
+    end)
   end
 
   defp posix_single_quote(text) when is_binary(text) do
@@ -1447,16 +1573,341 @@ defmodule WallyWest.Sandbox do
 
   defp normalize_branch_ref(_), do: nil
 
-  defp resolve_effective_step_env(step, job_id, secret_names, opts, oidc_env_map) do
-    pipeline_env = resolve_pipeline_env_map(step, job_id, opts)
-    step_env = normalize_string_env_map(Map.get(step, :env) || Map.get(step, "env"))
-    trigger_env = resolve_trigger_env_map(job_id, opts)
+  defp resolve_effective_step_env(
+         step,
+         job_id,
+         secret_pairs,
+         secret_names,
+         opts,
+         oidc_env_map,
+         workdir
+       ) do
+    {job, pipeline, trigger} = lookup_step_runtime_records(step, job_id, opts)
+    git_head_sha = read_git_head_sha(workdir)
 
-    pipeline_env
-    |> Map.merge(step_env)
+    builtin_opts =
+      opts
+      |> Keyword.put_new(:pipeline_id, pipeline_id_of(step, job_id, opts))
+      |> Keyword.put_new(:run_id, (job && job.trigger_id) || Keyword.get(opts, :run_id))
+      |> then(fn o ->
+        if is_binary(git_head_sha) and is_nil(trigger && Map.get(trigger, :revision)) do
+          Keyword.put(o, :git_head_sha, git_head_sha)
+        else
+          o
+        end
+      end)
+
+    builtin_env =
+      WallyWest.Contract.build_builtin_wally_env(pipeline, trigger, step, builtin_opts)
+
+    builtin_env =
+      if is_binary(git_head_sha) and
+           not Regex.match?(~r/\A[0-9a-fA-F]{7,64}\z/, Map.get(builtin_env, "WALLY_SHA", "")) do
+        builtin_env
+        |> Map.put("WALLY_SHA", git_head_sha)
+        |> Map.put("WALLY_SHORT_SHA", String.slice(git_head_sha, 0, 7))
+      else
+        builtin_env
+      end
+
+    outputs_by_step = resolve_upstream_outputs_map(job, trigger, opts)
+    outputs_env = build_outputs_env_map(outputs_by_step)
+    pipeline_env = resolve_pipeline_env_map(step, job_id, opts)
+    raw_step_env = normalize_string_env_map(Map.get(step, :env) || Map.get(step, "env"))
+    trigger_env = resolve_trigger_env_map(job_id, opts)
+    secret_env_map = Map.new(secret_pairs, fn {k, v} -> {to_string(k), to_string(v)} end)
+
+    base_lookup =
+      builtin_env
+      |> Map.merge(outputs_env)
+      |> Map.merge(pipeline_env)
+      |> Map.merge(trigger_env)
+      |> Map.merge(secret_env_map)
+
+    expanded_step_env =
+      WallyWest.Contract.expand_runtime_env_map(raw_step_env, base_lookup, outputs_by_step)
+
+    builtin_env
+    |> Map.merge(outputs_env)
+    |> Map.merge(pipeline_env)
+    |> Map.merge(expanded_step_env)
     |> Map.merge(trigger_env)
     |> Map.merge(oidc_env_map)
     |> filter_effective_env_map(secret_names)
+  end
+
+  defp lookup_step_runtime_records(step, job_id, opts) do
+    job =
+      if is_binary(job_id) and Process.whereis(WallyWest.Queue) != nil do
+        WallyWest.Queue.get_job(job_id)
+      else
+        nil
+      end
+
+    pid = (job && job.pipeline_id) || pipeline_id_of(step, job_id, opts)
+
+    pipeline =
+      if is_binary(pid) and Process.whereis(WallyWest.Queue) != nil do
+        WallyWest.Queue.get_pipeline(pid)
+      else
+        nil
+      end
+
+    tid = (job && job.trigger_id) || Keyword.get(opts, :run_id)
+
+    trigger =
+      if is_binary(tid) and tid != "" and Process.whereis(WallyWest.Queue) != nil do
+        WallyWest.Queue.get_trigger(tid)
+      else
+        nil
+      end
+
+    {job, pipeline, trigger}
+  end
+
+  defp resolve_upstream_outputs_map(job, trigger, opts) do
+    case Keyword.get(opts, :upstream_outputs) do
+      map when is_map(map) and not is_struct(map) ->
+        normalize_outputs_by_step(map)
+
+      _ ->
+        tid = (job && job.trigger_id) || (trigger && trigger.id) || Keyword.get(opts, :run_id)
+
+        if is_binary(tid) and tid != "" and Process.whereis(WallyWest.Queue) != nil do
+          tid
+          |> WallyWest.Queue.list_jobs_for_trigger()
+          |> Enum.reject(&Map.get(&1, :superseded, false))
+          |> Enum.filter(&(&1.status in ["succeeded", "failed"]))
+          |> Enum.reduce(%{}, fn j, acc ->
+            case Map.get(j, :outputs) do
+              outs when is_map(outs) and map_size(outs) > 0 ->
+                clean_outs = normalize_string_env_map(outs)
+                Map.put(acc, j.step_key, clean_outs)
+
+              _ ->
+                acc
+            end
+          end)
+        else
+          %{}
+        end
+    end
+  end
+
+  defp normalize_outputs_by_step(raw) when is_map(raw) do
+    Enum.reduce(raw, %{}, fn {sk, kv}, acc ->
+      if is_map(kv) and not is_struct(kv) do
+        Map.put(acc, to_string(sk), normalize_string_env_map(kv))
+      else
+        acc
+      end
+    end)
+  end
+
+  defp build_outputs_env_map(outputs_by_step) when is_map(outputs_by_step) do
+    Enum.reduce(outputs_by_step, %{}, fn {step_k, kv_map}, acc ->
+      Enum.reduce(kv_map, acc, fn {out_k, out_v}, inner_acc ->
+        Map.put(inner_acc, WallyWest.Contract.wally_out_env_name(step_k, out_k), out_v)
+      end)
+    end)
+  end
+
+  defp read_git_head_sha(dir) when is_binary(dir) do
+    head_path = Path.join([dir, ".git", "HEAD"])
+
+    with {:ok, %File.Stat{type: :regular, size: sz}} when sz > 0 and sz <= 512 <-
+           File.lstat(head_path),
+         {:ok, raw} <- File.read(head_path) do
+      trimmed = String.trim(raw)
+
+      cond do
+        Regex.match?(~r/\A[0-9a-fA-F]{40}\z/, trimmed) ->
+          String.downcase(trimmed)
+
+        String.starts_with?(trimmed, "ref: ") ->
+          rel_ref = String.trim_leading(trimmed, "ref: ") |> String.trim()
+
+          if WallyWest.Artifacts.relative_path?(rel_ref) do
+            ref_path = Path.join([dir, ".git", rel_ref])
+
+            with {:ok, %File.Stat{type: :regular, size: rsz}} when rsz > 0 and rsz <= 256 <-
+                   File.lstat(ref_path),
+                 {:ok, ref_sha} <- File.read(ref_path),
+                 clean_sha = String.trim(ref_sha),
+                 true <- Regex.match?(~r/\A[0-9a-fA-F]{40}\z/, clean_sha) do
+              String.downcase(clean_sha)
+            else
+              _ -> nil
+            end
+          else
+            nil
+          end
+
+        true ->
+          nil
+      end
+    else
+      _ -> nil
+    end
+  end
+
+  defp read_git_head_sha(_), do: nil
+
+  defp resolve_step_workdir(dir, step) when is_binary(dir) and is_map(step) do
+    case Map.get(step, :workdir) || Map.get(step, "workdir") do
+      nil ->
+        {:ok, dir, nil}
+
+      "" ->
+        {:ok, dir, nil}
+
+      "." ->
+        {:ok, dir, nil}
+
+      rel when is_binary(rel) ->
+        trimmed = String.trim(rel)
+
+        if WallyWest.Contract.valid_workdir?(trimmed) do
+          root = Path.expand(dir)
+          segments = trimmed |> String.split("/") |> Enum.reject(&(&1 in ["", "."]))
+
+          case ensure_safe_workdir_segments(root, root, segments) do
+            {:ok, target} -> {:ok, target, Enum.join(segments, "/")}
+            :error -> {:error, :invalid_path}
+          end
+        else
+          {:error, :invalid_path}
+        end
+
+      _ ->
+        {:error, :invalid_path}
+    end
+  end
+
+  defp ensure_safe_workdir_segments(_root, curr, []), do: {:ok, curr}
+
+  defp ensure_safe_workdir_segments(root, curr, [seg | rest]) do
+    next = Path.join(curr, seg)
+
+    if not WallyWest.Artifacts.inside_root?(next, root) do
+      :error
+    else
+      case File.lstat(next) do
+        {:ok, %File.Stat{type: :directory}} ->
+          ensure_safe_workdir_segments(root, next, rest)
+
+        {:error, :enoent} ->
+          case File.mkdir(next) do
+            :ok -> ensure_safe_workdir_segments(root, next, rest)
+            {:error, _} -> :error
+          end
+
+        _ ->
+          :error
+      end
+    end
+  end
+
+  @max_step_output_keys 64
+  @max_step_output_val_bytes 4096
+  @max_step_output_file_bytes 524_288
+
+  defp prepare_step_output_file(dir, isolated_user, mode) when is_binary(dir) do
+    out_path = Path.join(dir, ".wally_step_output")
+    _ = File.rm_rf(out_path)
+
+    case :file.open(out_path, [:write, :raw, :exclusive, :binary]) do
+      {:ok, io} ->
+        _ = :file.close(io)
+        _ = File.chmod(out_path, 0o600)
+
+        if mode == :host and is_binary(isolated_user) do
+          if engine_euid() == 0 do
+            _ = System.cmd("chown", [isolated_user, out_path], stderr_to_stdout: true)
+            _ = File.chmod(out_path, 0o600)
+          else
+            _ = File.chmod(out_path, 0o666)
+          end
+        end
+
+        out_path
+
+      {:error, _} ->
+        out_path
+    end
+  end
+
+  defp read_step_output_pairs(out_path) when is_binary(out_path) do
+    case File.lstat(out_path) do
+      {:ok, %File.Stat{type: :regular, size: size}} when size > 0 ->
+        read_len = min(size, @max_step_output_file_bytes)
+
+        case :file.open(out_path, [:read, :raw, :binary]) do
+          {:ok, io} ->
+            raw_bytes =
+              try do
+                case :file.read(io, read_len) do
+                  {:ok, bin} -> bin
+                  _ -> ""
+                end
+              after
+                _ = :file.close(io)
+              end
+
+            parse_step_output_text(raw_bytes)
+
+          {:error, _} ->
+            %{}
+        end
+
+      _ ->
+        %{}
+    end
+  end
+
+  defp parse_step_output_text(raw_bytes) when is_binary(raw_bytes) do
+    raw_bytes
+    |> WallyWest.Queue.sanitize_utf8()
+    |> String.replace(<<0>>, "")
+    |> String.split(~r/\r?\n/)
+    |> Enum.reduce(%{}, fn line, acc ->
+      case String.split(line, "=", parts: 2) do
+        [raw_k, raw_v] ->
+          key = String.trim(raw_k)
+
+          if WallyWest.Contract.valid_output_key?(key) and
+               (Map.has_key?(acc, key) or map_size(acc) < @max_step_output_keys) do
+            clean_v =
+              truncate_utf8_bytes(String.trim_trailing(raw_v, "\r"), @max_step_output_val_bytes)
+
+            Map.put(acc, key, clean_v)
+          else
+            acc
+          end
+
+        _ ->
+          acc
+      end
+    end)
+  end
+
+  defp truncate_utf8_bytes(bin, max_bytes) when byte_size(bin) <= max_bytes, do: bin
+
+  defp truncate_utf8_bytes(bin, max_bytes) do
+    cut = rewind_utf8_cut(bin, max_bytes)
+    binary_part(bin, 0, cut)
+  end
+
+  defp rewind_utf8_cut(_bin, 0), do: 0
+
+  defp rewind_utf8_cut(bin, pos) do
+    byte = :binary.at(bin, pos)
+
+    if Bitwise.band(byte, 0b1100_0000) == 0b1000_0000 do
+      rewind_utf8_cut(bin, pos - 1)
+    else
+      pos
+    end
   end
 
   defp resolve_oidc_step_env(_step, job_id, opts) do
@@ -1540,8 +1991,7 @@ defmodule WallyWest.Sandbox do
     env_map
     |> Enum.filter(fn {k, v} ->
       is_binary(k) and is_binary(v) and
-        (k in ["WALLY_EVENT", "WALLY_ID_TOKEN_REQUEST_URL", "WALLY_ID_TOKEN_REQUEST_TOKEN"] or
-           WallyWest.Contract.plugin_input_env_key?(k) or
+        (WallyWest.Contract.runtime_injected_env_key?(k) or
            WallyWest.Integrations.valid_secret_name?(k) or
            WallyWest.Contract.valid_step_env_key?(k)) and
         not MapSet.member?(secret_names, k)
@@ -1563,8 +2013,20 @@ defmodule WallyWest.Sandbox do
   defp redact_outcome(result, secrets) do
     result
     |> Map.update(:log, "", &redact(&1, secrets))
+    |> redact_outcome_outputs(secrets)
     |> redact_outcome_tests(secrets)
   end
+
+  defp redact_outcome_outputs(%{outputs: outs} = result, secrets) when is_map(outs) do
+    redacted =
+      Map.new(outs, fn {k, v} ->
+        {to_string(k), if(is_binary(v), do: redact(v, secrets), else: to_string(v))}
+      end)
+
+    Map.put(result, :outputs, redacted)
+  end
+
+  defp redact_outcome_outputs(result, _secrets), do: Map.put_new(result, :outputs, %{})
 
   defp redact_outcome_tests(%{tests: tests} = result, secrets) when is_map(tests) do
     cases = Map.get(tests, :failed_cases) || Map.get(tests, "failed_cases")
@@ -1796,7 +2258,8 @@ defmodule WallyWest.Sandbox do
       exit_code: nil,
       log: log,
       error: "CACHE_SYMLINK_REFUSED",
-      source_status: nil
+      source_status: nil,
+      outputs: %{}
     }
   end
 
@@ -1825,7 +2288,7 @@ defmodule WallyWest.Sandbox do
     end
   end
 
-  defp archive(step, dir, canonical_artifacts, opts) do
+  defp archive(step, dir, canonical_artifacts, opts, exec_cd_dir) do
     paths = Map.get(step, :paths, [])
     dest_root = Path.join(canonical_artifacts, Map.get(step, :key, "step"))
     skip_persist? = Keyword.get(opts, :skip_persist_archived, false) == true
@@ -1835,7 +2298,20 @@ defmodule WallyWest.Sandbox do
     end
 
     Enum.map(paths, fn relative ->
-      case safe_regular_source(dir, relative) do
+      resolved_source =
+        case safe_regular_source(dir, relative) do
+          {:ok, source} ->
+            {:ok, source}
+
+          :error ->
+            if is_binary(exec_cd_dir) and exec_cd_dir != dir do
+              safe_regular_source(exec_cd_dir, relative)
+            else
+              :error
+            end
+        end
+
+      case resolved_source do
         {:ok, source} ->
           dest = Path.join(dest_root, Path.basename(relative))
 
@@ -2017,7 +2493,7 @@ defmodule WallyWest.Sandbox do
         outcome(124, join_log(trimmed, "timeout"))
 
       {:cancelled, partial_log} ->
-        %{status: "cancelled", exit_code: nil, log: partial_log, error: nil}
+        %{status: "cancelled", exit_code: nil, log: partial_log, error: nil, outputs: %{}}
 
       {:error, message} ->
         outcome(1, message)
@@ -2122,8 +2598,11 @@ defmodule WallyWest.Sandbox do
 
   defp report_log_line(_), do: nil
 
-  defp outcome(0, log), do: %{status: "succeeded", exit_code: 0, log: log, error: nil}
-  defp outcome(code, log), do: %{status: "failed", exit_code: code, log: log, error: nil}
+  defp outcome(0, log),
+    do: %{status: "succeeded", exit_code: 0, log: log, error: nil, outputs: %{}}
+
+  defp outcome(code, log),
+    do: %{status: "failed", exit_code: code, log: log, error: nil, outputs: %{}}
 
   defp join_log("", log), do: log
   defp join_log(acc, log), do: acc <> "\n" <> log

@@ -492,6 +492,26 @@ defmodule WallyWest.Router do
     end)
   end
 
+  post "/api/v1/pipelines/format" do
+    with_permission(conn, :read, fn _ctx ->
+      conn = fetch_query_params(conn)
+      {input, next_conn} = extract_lint_input(conn)
+
+      case format_pipeline_request(input, next_conn.query_params["style"]) do
+        {:ok, payload} ->
+          send_json(next_conn, 200, payload)
+
+        {:error, reason} ->
+          send_json(next_conn, 422, %{
+            "valid" => false,
+            "ok" => false,
+            "error" => WallyWest.Contract.error_code(reason),
+            "detail" => WallyWest.Contract.error_detail(reason)
+          })
+      end
+    end)
+  end
+
   post "/api/v1/pipelines" do
     with_permission(conn, :pipelines_write, fn ctx ->
       body = map_body(conn)
@@ -1331,10 +1351,20 @@ defmodule WallyWest.Router do
         WallyWest.list_jobs()
         |> Enum.group_by(& &1.trigger_id)
 
-      runs =
+      visible_runs =
         WallyWest.list_runs()
         |> Enum.filter(&readable_pipeline_id?(ctx, WallyWest.Acl.pipeline_id_of(&1)))
-        |> Enum.map(&enrich_run_duration(&1, Map.get(jobs_by_trigger, &1.id, [])))
+
+      secret_cache =
+        visible_runs
+        |> Enum.map(&WallyWest.Acl.pipeline_id_of/1)
+        |> build_pipeline_secret_values_cache()
+
+      runs =
+        Enum.map(visible_runs, fn r ->
+          secrets = Map.get(secret_cache, WallyWest.Acl.pipeline_id_of(r), [])
+          enrich_run_duration(r, Map.get(jobs_by_trigger, r.id, []), secrets)
+        end)
 
       send_json(conn, 200, %{data: runs})
     end)
@@ -1373,7 +1403,8 @@ defmodule WallyWest.Router do
               WallyWest.list_jobs()
               |> Enum.filter(&(&1.trigger_id == run.id))
 
-            send_json(conn, 200, enrich_run_duration(run, run_jobs))
+            secrets = pipeline_secret_values(WallyWest.Acl.pipeline_id_of(run))
+            send_json(conn, 200, enrich_run_duration(run, run_jobs, secrets))
           else
             send_error(conn, 404, :not_found)
           end
@@ -1401,11 +1432,22 @@ defmodule WallyWest.Router do
         WallyWest.list_jobs()
         |> Enum.filter(&readable_pipeline_id?(ctx, WallyWest.Acl.pipeline_id_of(&1)))
 
+      secret_cache =
+        jobs
+        |> Enum.map(&WallyWest.Acl.pipeline_id_of/1)
+        |> build_pipeline_secret_values_cache()
+
       data =
         if conn.query_params["include_log"] == "false" do
-          Enum.map(jobs, &WallyWest.Events.job_summary/1)
+          Enum.map(jobs, fn job ->
+            secrets = Map.get(secret_cache, WallyWest.Acl.pipeline_id_of(job), [])
+            job |> WallyWest.Events.job_summary() |> redact_job_view_outputs(secrets)
+          end)
         else
-          Enum.map(jobs, &WallyWest.Events.enrich_job/1)
+          Enum.map(jobs, fn job ->
+            secrets = Map.get(secret_cache, WallyWest.Acl.pipeline_id_of(job), [])
+            job |> WallyWest.Events.enrich_job() |> redact_job_view_outputs(secrets)
+          end)
         end
 
       send_json(conn, 200, %{data: data})
@@ -1415,7 +1457,13 @@ defmodule WallyWest.Router do
   get "/api/v1/jobs/:id" do
     with_permission(conn, :read, fn ctx ->
       with_readable_job(conn, ctx, id, fn job ->
-        send_json(conn, 200, WallyWest.Events.enrich_job(job))
+        secrets = pipeline_secret_values(WallyWest.Acl.pipeline_id_of(job))
+
+        send_json(
+          conn,
+          200,
+          job |> WallyWest.Events.enrich_job() |> redact_job_view_outputs(secrets)
+        )
       end)
     end)
   end
@@ -1937,6 +1985,8 @@ defmodule WallyWest.Router do
       with true <- is_integer(epoch) and epoch >= 1,
            true <- status in ["succeeded", "failed", "cancelled"],
            {:ok, base_outcome} <- build_lease_finish_outcome(body, status) do
+        base_outcome = redact_lease_outcome_outputs(lease_id, runner.id, epoch, base_outcome)
+
         outcome =
           maybe_ingest_remote_dynamic_children(
             lease_id,
@@ -1957,7 +2007,13 @@ defmodule WallyWest.Router do
               )
             end
 
-            send_json_no_store(conn, 200, WallyWest.Events.job_summary(finished_job))
+            secrets = pipeline_secret_values(finished_job.pipeline_id)
+
+            send_json_no_store(
+              conn,
+              200,
+              finished_job |> WallyWest.Events.job_summary() |> redact_job_view_outputs(secrets)
+            )
 
           {:error, :lease_not_found} ->
             send_error(conn, 404, :lease_not_found)
@@ -3816,7 +3872,11 @@ defmodule WallyWest.Router do
       conn.method == "POST" and conn.path_info == ["api", "v1", "mcp"] ->
         decode_mcp_json_body(conn)
 
-      conn.method == "POST" and conn.path_info == ["api", "v1", "pipelines", "lint"] and
+      conn.method == "POST" and
+        conn.path_info in [
+          ["api", "v1", "pipelines", "lint"],
+          ["api", "v1", "pipelines", "format"]
+        ] and
           json_req_content_type?(conn) ->
         Plug.Conn.put_req_header(conn, "content-type", "application/jsonc")
 
@@ -3831,7 +3891,11 @@ defmodule WallyWest.Router do
   end
 
   defp pipeline_definition_route?(["api", "v1", "pipelines"]), do: true
-  defp pipeline_definition_route?(["api", "v1", "pipelines", id]) when id != "lint", do: true
+
+  defp pipeline_definition_route?(["api", "v1", "pipelines", id])
+       when id not in ["lint", "format"],
+       do: true
+
   defp pipeline_definition_route?(["api", "v1", "workspaces", _slug, "pipelines"]), do: true
   defp pipeline_definition_route?(_), do: false
 
@@ -3886,11 +3950,7 @@ defmodule WallyWest.Router do
         conn_with_parsed_body(next_conn, %{})
 
       {:ok, raw, next_conn} ->
-        decoded =
-          case Jason.decode(raw) do
-            {:ok, val} -> {:ok, val}
-            {:error, _} -> WallyWest.Jsonc.decode(raw)
-          end
+        decoded = WallyWest.Jsonc.decode_pipeline(raw)
 
         case decoded do
           {:ok, map} when is_map(map) ->
@@ -4570,6 +4630,11 @@ defmodule WallyWest.Router do
         _ -> nil
       end
 
+    outputs_by_step = collect_bundle_upstream_outputs(claimed.trigger_id)
+
+    {combined_env, bundle_pipe_env, bundle_trig_env} =
+      build_bundle_effective_env(claimed, pipeline, trigger, step, outputs_by_step)
+
     %{
       "lease_id" => claimed.lease_id,
       "lease_epoch" => claimed.lease_epoch,
@@ -4586,7 +4651,10 @@ defmodule WallyWest.Router do
         ),
       "step" => WallyWest.Contract.to_json(step),
       "scm_credentials" => resolve_bundle_scm_credentials(step),
-      "env" => build_bundle_effective_env(pipeline, trigger, step),
+      "env" => combined_env,
+      "pipeline_env" => bundle_pipe_env,
+      "trigger_env" => bundle_trig_env,
+      "upstream_outputs" => outputs_by_step,
       "oidc_env" => oidc_env,
       "scoped_secrets" => build_bundle_scoped_secrets(claimed, pipeline, trigger, step),
       "egress_allowlist" => WallyWest.EgressProxy.configured_allowlist(),
@@ -4615,34 +4683,102 @@ defmodule WallyWest.Router do
     end
   end
 
-  defp build_bundle_effective_env(pipeline, trigger, step) do
+  defp collect_bundle_upstream_outputs(trigger_id)
+       when is_binary(trigger_id) and trigger_id != "" do
+    trigger_id
+    |> WallyWest.Queue.list_jobs_for_trigger()
+    |> Enum.reject(&Map.get(&1, :superseded, false))
+    |> Enum.filter(&(&1.status in ["succeeded", "failed"]))
+    |> Enum.reduce(%{}, fn job, acc ->
+      case Map.get(job, :outputs) do
+        outs when is_map(outs) and map_size(outs) > 0 ->
+          clean =
+            Enum.reduce(outs, %{}, fn {k, v}, inner ->
+              if is_binary(v), do: Map.put(inner, to_string(k), v), else: inner
+            end)
+
+          if map_size(clean) > 0, do: Map.put(acc, job.step_key, clean), else: acc
+
+        _ ->
+          acc
+      end
+    end)
+  end
+
+  defp collect_bundle_upstream_outputs(_), do: %{}
+
+  defp build_bundle_effective_env(claimed, pipeline, trigger, step, outputs_by_step) do
+    builtins =
+      WallyWest.Contract.build_builtin_wally_env(pipeline, trigger, step,
+        run_id: claimed.trigger_id,
+        pipeline_id: claimed.pipeline_id
+      )
+
+    outputs_env =
+      Enum.reduce(outputs_by_step, %{}, fn {step_k, kv}, acc ->
+        Enum.reduce(kv, acc, fn {out_k, out_v}, inner ->
+          case WallyWest.Contract.wally_out_env_name(step_k, out_k) do
+            name when is_binary(name) -> Map.put(inner, name, out_v)
+            _ -> inner
+          end
+        end)
+      end)
+
     pipe_env =
       case pipeline && Map.get(pipeline, :env) do
-        m when is_map(m) -> m
+        m when is_map(m) -> stringify_bundle_env(m)
         _ -> %{}
       end
 
     step_env =
       case step && Map.get(step, :env) do
-        m when is_map(m) -> m
+        m when is_map(m) -> stringify_bundle_env(m)
         _ -> %{}
       end
 
     trig_env =
       case trigger && Map.get(trigger, :env) do
-        m when is_map(m) -> m
+        m when is_map(m) -> stringify_bundle_env(m)
         _ -> %{}
       end
 
-    pipe_env
-    |> Map.merge(step_env)
-    |> Map.merge(trig_env)
+    base_pipe =
+      builtins
+      |> Map.merge(outputs_env)
+      |> Map.merge(pipe_env)
+      |> filter_bundle_env_map()
+
+    base_trig = filter_bundle_env_map(trig_env)
+
+    expanded_step_env =
+      WallyWest.Contract.expand_runtime_env_map(
+        step_env,
+        Map.merge(base_pipe, base_trig),
+        outputs_by_step
+      )
+      |> filter_bundle_env_map()
+
+    combined =
+      base_pipe
+      |> Map.merge(expanded_step_env)
+      |> Map.merge(base_trig)
+
+    {combined, base_pipe, base_trig}
+  end
+
+  defp stringify_bundle_env(map) when is_map(map) do
+    Enum.reduce(map, %{}, fn {k, v}, acc ->
+      if is_binary(v), do: Map.put(acc, to_string(k), v), else: acc
+    end)
+  end
+
+  defp filter_bundle_env_map(env_map) when is_map(env_map) do
+    env_map
     |> Enum.filter(fn {k, v} ->
       key = to_string(k)
 
       is_binary(v) and
-        (key == "WALLY_EVENT" or
-           WallyWest.Contract.plugin_input_env_key?(key) or
+        (WallyWest.Contract.runtime_injected_env_key?(key) or
            WallyWest.Integrations.valid_secret_name?(key) or
            WallyWest.Contract.valid_step_env_key?(key))
     end)
@@ -4969,6 +5105,7 @@ defmodule WallyWest.Router do
     full_log = Map.get(body, "full_log")
     source_status = Map.get(body, "source_status")
     raw_tests = Map.get(body, "tests")
+    raw_outputs = Map.get(body, "outputs")
 
     with true <- is_nil(exit_code) or is_integer(exit_code),
          true <- is_nil(error) or (is_binary(error) and byte_size(error) <= 128),
@@ -4976,13 +5113,15 @@ defmodule WallyWest.Router do
          true <- is_nil(full_log) or is_binary(full_log),
          true <-
            is_nil(source_status) or source_status in ["open", "pending", "cloned", "failed"],
-         {:ok, clean_tests} <- normalize_finish_tests(raw_tests) do
+         {:ok, clean_tests} <- normalize_finish_tests(raw_tests),
+         {:ok, clean_outputs} <- normalize_finish_outputs(raw_outputs) do
       outcome =
         %{
           status: status,
           exit_code: exit_code,
           error: error,
-          log: log
+          log: log,
+          outputs: if(status == "cancelled", do: %{}, else: clean_outputs)
         }
         |> maybe_put_outcome(:full_log, full_log)
         |> maybe_put_outcome(:source_status, source_status)
@@ -4993,6 +5132,46 @@ defmodule WallyWest.Router do
       _ -> :error
     end
   end
+
+  defp normalize_finish_outputs(nil), do: {:ok, %{}}
+
+  defp normalize_finish_outputs(raw)
+       when is_map(raw) and not is_struct(raw) and map_size(raw) <= 64 do
+    Enum.reduce_while(raw, {:ok, %{}}, fn {k, v}, {:ok, acc} ->
+      key = to_string(k)
+
+      cond do
+        not WallyWest.Contract.valid_output_key?(key) ->
+          {:halt, :error}
+
+        is_binary(v) and byte_size(v) <= 4096 and String.valid?(v) and
+            not String.contains?(v, <<0>>) ->
+          {:cont, {:ok, Map.put(acc, key, v)}}
+
+        (is_integer(v) or is_float(v) or is_boolean(v)) and byte_size(to_string(v)) <= 4096 ->
+          {:cont, {:ok, Map.put(acc, key, to_string(v))}}
+
+        true ->
+          {:halt, :error}
+      end
+    end)
+  end
+
+  defp normalize_finish_outputs(_), do: :error
+
+  defp redact_lease_outcome_outputs(lease_id, runner_id, epoch, %{outputs: outs} = outcome)
+       when is_map(outs) and map_size(outs) > 0 do
+    case WallyWest.Queue.verify_lease(lease_id, runner_id, epoch) do
+      {:ok, job} ->
+        secrets = pipeline_secret_values(job.pipeline_id)
+        Map.put(outcome, :outputs, redact_outputs_map(outs, secrets))
+
+      _ ->
+        outcome
+    end
+  end
+
+  defp redact_lease_outcome_outputs(_lease_id, _runner_id, _epoch, outcome), do: outcome
 
   defp maybe_put_outcome(map, _key, nil), do: map
   defp maybe_put_outcome(map, key, val), do: Map.put(map, key, val)
@@ -5824,7 +6003,8 @@ defmodule WallyWest.Router do
     end
   end
 
-  defp enrich_run_duration(run, run_jobs) when is_map(run) and is_list(run_jobs) do
+  defp enrich_run_duration(run, run_jobs, secret_values)
+       when is_map(run) and is_list(run_jobs) and is_list(secret_values) do
     active = Enum.reject(run_jobs, &(Map.get(&1, :superseded, false) == true))
     by_id = Map.new(active, &{&1.id, &1})
 
@@ -5841,17 +6021,218 @@ defmodule WallyWest.Router do
         list when is_list(list) ->
           Enum.map(list, fn step ->
             job = Map.get(by_id, Map.get(step, :job_id))
-            Map.put(step, :duration_ms, if(job, do: WallyWest.Queue.duration_ms(job), else: nil))
+
+            step
+            |> Map.put(:duration_ms, if(job, do: WallyWest.Queue.duration_ms(job), else: nil))
+            |> Map.update(:outputs, %{}, &redact_outputs_map(&1, secret_values))
           end)
 
         other ->
           other
       end
 
+    redacted_run_outputs =
+      case Map.get(run, :outputs) do
+        m when is_map(m) ->
+          Map.new(m, fn {sk, kv} -> {to_string(sk), redact_outputs_map(kv, secret_values)} end)
+
+        _ ->
+          %{}
+      end
+
     run
     |> Map.put(:duration_ms, total_ms)
+    |> Map.put(:outputs, redacted_run_outputs)
     |> Map.put(:steps, steps)
   end
+
+  defp build_pipeline_secret_values_cache(pipeline_ids) when is_list(pipeline_ids) do
+    pipeline_ids
+    |> Enum.uniq()
+    |> Enum.reduce(%{}, fn pid, acc ->
+      if is_binary(pid) and pid != "" do
+        Map.put(acc, pid, pipeline_secret_values(pid))
+      else
+        acc
+      end
+    end)
+  end
+
+  defp pipeline_secret_values(pipeline_id) when is_binary(pipeline_id) and pipeline_id != "" do
+    pipeline = WallyWest.Queue.get_pipeline(pipeline_id)
+
+    ws_id =
+      WallyWest.Workspaces.normalize_workspace_id(pipeline && Map.get(pipeline, :workspace_id))
+
+    context = %{
+      workspace_id: ws_id,
+      pipeline_id: pipeline_id,
+      pipeline_name: pipeline && Map.get(pipeline, :name),
+      branch: nil,
+      event: nil
+    }
+
+    WallyWest.Integrations.secret_records_for(context, System.get_env())
+    |> Enum.flat_map(fn rec ->
+      val = Map.get(rec, :value) || Map.get(rec, "value")
+      if is_binary(val) and val != "", do: [val], else: []
+    end)
+    |> Enum.uniq()
+  rescue
+    _ -> []
+  end
+
+  defp pipeline_secret_values(_), do: []
+
+  defp redact_job_view_outputs(%{} = job_view, secret_values) when is_list(secret_values) do
+    case Map.get(job_view, :outputs) do
+      outs when is_map(outs) ->
+        Map.put(job_view, :outputs, redact_outputs_map(outs, secret_values))
+
+      _ ->
+        Map.put(job_view, :outputs, %{})
+    end
+  end
+
+  defp redact_outputs_map(outs, secret_values) when is_map(outs) and is_list(secret_values) do
+    if secret_values == [] or map_size(outs) == 0 do
+      outs
+    else
+      Map.new(outs, fn {k, v} ->
+        str = to_string(v)
+        {to_string(k), WallyWest.Scm.redact(str, secret_values)}
+      end)
+    end
+  end
+
+  defp redact_outputs_map(_, _), do: %{}
+
+  defp format_pipeline_request(input, query_style) do
+    with {:ok, raw_candidate, body_style} <- extract_format_candidate_and_style(input),
+         {:ok, style_atom, style_str} <- resolve_format_style(body_style || query_style),
+         {:ok, parsed} <- WallyWest.Contract.parse_pipeline(raw_candidate),
+         :ok <- WallyWest.Templates.assert_pipeline_steps(parsed.steps) do
+      clean_ordered = WallyWest.Contract.to_clean_wally_ordered(raw_candidate, style: style_atom)
+      formatted_json = Jason.encode!(clean_ordered, pretty: true)
+
+      {:ok,
+       %{
+         "valid" => true,
+         "style" => style_str,
+         "definition" => clean_ordered,
+         "formatted_json" => formatted_json
+       }}
+    end
+  end
+
+  defp extract_format_candidate_and_style(raw) when is_binary(raw) do
+    case WallyWest.Jsonc.decode_ordered(raw) do
+      {:ok, ordered} -> extract_format_candidate_and_style(ordered)
+      _ -> {:error, :invalid_jsonc}
+    end
+  end
+
+  defp extract_format_candidate_and_style(%Jason.OrderedObject{values: values}) do
+    body_style = ordered_lookup(values, "style")
+
+    stripped = %Jason.OrderedObject{
+      values: Enum.reject(values, fn {k, _} -> to_string(k) == "style" end)
+    }
+
+    has_jobs_or_steps? =
+      ordered_has_key?(stripped.values, "jobs") or ordered_has_key?(stripped.values, "steps")
+
+    cond do
+      not has_jobs_or_steps? and is_binary(ordered_lookup(stripped.values, "raw")) ->
+        case WallyWest.Jsonc.decode_ordered(ordered_lookup(stripped.values, "raw")) do
+          {:ok, inner_ord} ->
+            {:ok, unwrap_ordered_pipeline_envelope(inner_ord), body_style}
+
+          _ ->
+            {:error, :invalid_jsonc}
+        end
+
+      not has_jobs_or_steps? and is_binary(ordered_lookup(stripped.values, "content")) ->
+        case WallyWest.Jsonc.decode_ordered(ordered_lookup(stripped.values, "content")) do
+          {:ok, inner_ord} ->
+            {:ok, unwrap_ordered_pipeline_envelope(inner_ord), body_style}
+
+          _ ->
+            {:error, :invalid_jsonc}
+        end
+
+      true ->
+        {:ok, unwrap_ordered_pipeline_envelope(stripped), body_style}
+    end
+  end
+
+  defp extract_format_candidate_and_style(map) when is_map(map) and not is_struct(map) do
+    body_style = Map.get(map, "style") || Map.get(map, :style)
+    stripped = map |> Map.delete("style") |> Map.delete(:style)
+
+    has_jobs_or_steps? =
+      Map.has_key?(stripped, "jobs") or Map.has_key?(stripped, :jobs) or
+        Map.has_key?(stripped, "steps") or Map.has_key?(stripped, :steps)
+
+    raw_text =
+      Map.get(stripped, "raw") || Map.get(stripped, :raw) ||
+        Map.get(stripped, "content") || Map.get(stripped, :content)
+
+    cond do
+      not has_jobs_or_steps? and is_binary(raw_text) ->
+        case WallyWest.Jsonc.decode_ordered(raw_text) do
+          {:ok, inner_ord} -> {:ok, unwrap_ordered_pipeline_envelope(inner_ord), body_style}
+          _ -> {:error, :invalid_jsonc}
+        end
+
+      is_map(Map.get(stripped, "pipeline")) ->
+        {:ok, Map.get(stripped, "pipeline"), body_style}
+
+      true ->
+        {:ok, stripped, body_style}
+    end
+  end
+
+  defp extract_format_candidate_and_style(_), do: {:error, :invalid_pipeline}
+
+  defp unwrap_ordered_pipeline_envelope(%Jason.OrderedObject{values: values} = ord) do
+    has_name? = ordered_has_key?(values, "name")
+
+    case ordered_lookup(values, "pipeline") do
+      %Jason.OrderedObject{} = inner when not has_name? -> inner
+      inner when is_map(inner) and not has_name? -> inner
+      _ -> ord
+    end
+  end
+
+  defp unwrap_ordered_pipeline_envelope(other), do: other
+
+  defp ordered_lookup(values, target_key) when is_list(values) do
+    case Enum.find(values, fn {k, _} -> to_string(k) == target_key end) do
+      {_, val} -> val
+      nil -> nil
+    end
+  end
+
+  defp ordered_has_key?(values, target_key) when is_list(values) do
+    Enum.any?(values, fn {k, _} -> to_string(k) == target_key end)
+  end
+
+  defp resolve_format_style(nil), do: {:ok, :jobs, "jobs"}
+  defp resolve_format_style(""), do: {:ok, :jobs, "jobs"}
+  defp resolve_format_style(:jobs), do: {:ok, :jobs, "jobs"}
+  defp resolve_format_style(:steps), do: {:ok, :steps, "steps"}
+
+  defp resolve_format_style(raw) when is_binary(raw) do
+    case raw |> String.trim() |> String.downcase() do
+      "" -> {:ok, :jobs, "jobs"}
+      "jobs" -> {:ok, :jobs, "jobs"}
+      "steps" -> {:ok, :steps, "steps"}
+      _ -> {:error, :invalid_format_style}
+    end
+  end
+
+  defp resolve_format_style(_), do: {:error, :invalid_format_style}
 
   defp send_sdk_asset(conn, file) when file in ["wally-plugin-sdk.js", "wally-plugin-ui.css"] do
     dir = WallyWest.ui_dir()

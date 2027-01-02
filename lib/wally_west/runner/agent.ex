@@ -929,7 +929,20 @@ defmodule WallyWest.Runner.Agent do
            {:ok, step} <- deserialize_bundle_step(bundle["step"]) do
         scm_env = build_scm_env(bundle["scm_credentials"])
         scoped_secrets = bundle["scoped_secrets"] || []
-        raw_trigger_env = if is_map(bundle["env"]), do: bundle["env"], else: %{}
+
+        raw_trigger_env =
+          cond do
+            is_map(bundle["trigger_env"]) -> bundle["trigger_env"]
+            is_map(bundle["env"]) -> bundle["env"]
+            true -> %{}
+          end
+
+        raw_pipeline_env =
+          if is_map(bundle["pipeline_env"]), do: bundle["pipeline_env"], else: nil
+
+        upstream_outputs =
+          if is_map(bundle["upstream_outputs"]), do: bundle["upstream_outputs"], else: %{}
+
         oidc_env = sanitize_oidc_env(bundle["oidc_env"])
         trigger_env = Map.merge(raw_trigger_env, oidc_env)
         egress_allowlist = bundle["egress_allowlist"]
@@ -951,6 +964,7 @@ defmodule WallyWest.Runner.Agent do
             env: scm_env,
             secret_records: scoped_secrets,
             trigger_env: trigger_env,
+            upstream_outputs: upstream_outputs,
             egress_allowlist: egress_allowlist,
             artifact_root: ephemeral_art_root,
             skip_persist_archived: true,
@@ -960,6 +974,7 @@ defmodule WallyWest.Runner.Agent do
             log_sink: log_sink,
             cancel_check: fn -> :atomics.get(cancel_flag, 1) == 1 end
           ]
+          |> maybe_put_pipeline_env_opt(raw_pipeline_env)
           |> maybe_put_oidc_env_opt(oidc_env)
 
         outcome = WallyWest.Sandbox.run(step, sandbox_opts)
@@ -992,6 +1007,7 @@ defmodule WallyWest.Runner.Agent do
                 "error" => Map.get(outcome, :error),
                 "source_status" => Map.get(outcome, :source_status),
                 "tests" => Map.get(outcome, :tests),
+                "outputs" => Map.get(outcome, :outputs) || %{},
                 "log" => if(trailing == "", do: nil, else: trailing),
                 "full_log" => if(is_binary(full_log) and full_log != "", do: full_log, else: nil)
               }
@@ -1174,7 +1190,9 @@ defmodule WallyWest.Runner.Agent do
       raw_env
       |> Enum.map(fn {k, v} -> {to_string(k), v} end)
       |> Enum.split_with(fn {k, v} ->
-        WallyWest.Contract.plugin_input_env_key?(k) and valid_bundle_plugin_env_val?(v)
+        (WallyWest.Contract.plugin_input_env_key?(k) or
+           WallyWest.Contract.runtime_injected_env_key?(k)) and
+          valid_bundle_plugin_env_val?(v)
       end)
 
     next_step =
@@ -1801,6 +1819,12 @@ defmodule WallyWest.Runner.Agent do
   end
 
   defp sanitize_oidc_env(_), do: %{}
+
+  defp maybe_put_pipeline_env_opt(opts, pipe_env) when is_map(pipe_env) do
+    Keyword.put(opts, :pipeline_env, pipe_env)
+  end
+
+  defp maybe_put_pipeline_env_opt(opts, _), do: opts
 
   defp maybe_put_oidc_env_opt(opts, oidc_env) when is_map(oidc_env) and map_size(oidc_env) > 0 do
     Keyword.put(opts, :oidc_env, oidc_env)

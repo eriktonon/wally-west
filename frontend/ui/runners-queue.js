@@ -420,7 +420,7 @@ function resolveRunnerInstallCommand(created, tab) {
   const rTags = Array.isArray(created.runner && created.runner.tags) ? created.runner.tags.join(",") : "linux";
   const rSlots = Number((created.runner && created.runner.slots) || 4) || 4;
   if (tab === "docker" || tab === "podman") {
-    return `SUDO=""; [ "$(id -u)" -eq 0 ] || SUDO="sudo"\n$SUDO install -d -m 0700 /etc/wally-west && $SUDO install -m 0600 /dev/null /etc/wally-west/runner.env && $SUDO tee /etc/wally-west/runner.env >/dev/null <<'EOF'\nWALLY_ROLE=runner\nWALLY_CONTROLLER_URL=${origin}\nWALLY_RUNNER_TOKEN=${tok}\nWALLY_RUNNER_NAME=${rName}\nWALLY_RUNNER_TAGS=${rTags}\nWALLY_SCHEDULER_SLOTS=${rSlots}\nEOF\n$SUDO ${tab} run -d --name wally-runner-${rName.toLowerCase()} --restart unless-stopped --env-file /etc/wally-west/runner.env ghcr.io/eriktonon/wally-west:1.2.1`;
+    return `SUDO=""; [ "$(id -u)" -eq 0 ] || SUDO="sudo"\n$SUDO install -d -m 0700 /etc/wally-west && $SUDO install -m 0600 /dev/null /etc/wally-west/runner.env && $SUDO tee /etc/wally-west/runner.env >/dev/null <<'EOF'\nWALLY_ROLE=runner\nWALLY_CONTROLLER_URL=${origin}\nWALLY_RUNNER_TOKEN=${tok}\nWALLY_RUNNER_NAME=${rName}\nWALLY_RUNNER_TAGS=${rTags}\nWALLY_SCHEDULER_SLOTS=${rSlots}\nEOF\n$SUDO ${tab} run -d --name wally-runner-${rName.toLowerCase()} --restart unless-stopped --env-file /etc/wally-west/runner.env ghcr.io/eriktonon/wally-west:1.2.2`;
   }
   return created.connect_command || `curl -fsSL '${origin}/install-runner.sh' | env WALLY_ROLE=runner WALLY_CONTROLLER_URL='${origin}' WALLY_RUNNER_TOKEN='${tok}' bash -s -- --name '${rName}' --tags '${rTags}' --slots ${rSlots}`;
 }

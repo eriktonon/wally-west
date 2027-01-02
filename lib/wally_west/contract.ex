@@ -48,18 +48,30 @@ defmodule WallyWest.Contract do
   @environment_slug ~r/\A[a-z0-9][a-z0-9._-]{0,63}\z/
   @step_secret_name ~r/\A[A-Z][A-Z0-9_]{0,63}\z/
   @max_step_secrets 64
+  @input_key_regex ~r/\A[A-Za-z][A-Za-z0-9_-]{0,63}\z/
+  @output_key_regex ~r/\A[A-Za-z_][A-Za-z0-9_-]{0,63}\z/
+  @wally_out_env_key ~r/\AWALLY_OUT_[A-Z0-9_]{1,128}\z/
+  @builtin_wally_context_keys ~w(
+    WALLY_PIPELINE WALLY_RUN_ID WALLY_STEP_KEY WALLY_EVENT WALLY_REPO
+    WALLY_SHA WALLY_SHORT_SHA WALLY_BRANCH WALLY_BASE_BRANCH
+    WALLY_PR_MERGED WALLY_TAG
+  )
+  @when_allowed_keys ~w(status event branch tag env outputs)
+  @when_allowed_events ~w(
+    push merge_request pull_request tag manual workflow_dispatch schedule pipeline
+  )
   @known_pipeline_keys MapSet.new(~w(
-    $schema name env steps branches every_seconds schedule concurrency on
-    parameters keep_runs keep_days acl runs_on workspace_id priority id inserted_at
+    $schema name env steps jobs branches every_seconds schedule concurrency on
+    parameters inputs keep_runs keep_days acl runs_on workspace_id priority id inserted_at
     created_at updated_at schema_version definition_hash origin provider repo
     file_path last_run next_fire_at action
   ))
   @known_step_keys MapSet.new(~w(
-    key name commands uses with approval needs timeout_seconds max_log_bytes
-    image network services if continue_on_error paths cache retry reports
-    runs_on env source strategy allow_dynamic_steps id_token permissions
-    environment secrets matrix_group matrix_index matrix_total matrix_values
-    matrix_fail_fast matrix_max_parallel dynamic_depth parent_step_key
+    key name commands run workdir when script args run_spec uses with approval needs
+    timeout_seconds max_log_bytes image network services if continue_on_error paths
+    cache retry reports runs_on env source strategy allow_dynamic_steps id_token
+    permissions environment secrets matrix_group matrix_index matrix_total
+    matrix_values matrix_fail_fast matrix_max_parallel dynamic_depth parent_step_key
     allowed_secrets
   ))
 
@@ -143,66 +155,291 @@ defmodule WallyWest.Contract do
 
   defp raw_steps_contain_interpolation?(steps) when is_list(steps) do
     Enum.any?(steps, fn
-      %{"commands" => cmds} when is_list(cmds) ->
-        Enum.any?(cmds, &(is_binary(&1) and String.contains?(&1, "${{")))
+      %{} = step ->
+        cmds = Map.get(step, "commands", [])
+        run_val = Map.get(step, "run")
+
+        cmds_bad? =
+          is_list(cmds) and Enum.any?(cmds, &(is_binary(&1) and String.contains?(&1, "${{")))
+
+        run_bad? = term_contains_raw_interpolation?(run_val)
+        cmds_bad? or run_bad?
 
       _ ->
         false
     end)
   end
 
-  def parse_pipeline(%{"name" => name, "steps" => steps} = attrs)
-      when is_binary(name) and is_list(steps) do
-    with :ok <- pipeline_fields_ok(attrs),
-         :ok <- schema_ref_ok(Map.get(attrs, "$schema")),
-         :ok <- name_ok(name),
-         {:ok, env} <- step_env_ok(raw_env(attrs)),
-         {:ok, normalized} <- normalize_steps(steps),
-         :ok <- WallyWest.Dag.validate(normalized),
-         {:ok, branches} <- branches_ok(Map.get(attrs, "branches") || []),
-         {:ok, every} <- every_ok(Map.get(attrs, "every_seconds")),
-         {:ok, schedule} <- WallyWest.Cron.parse_schedule(raw_schedule(attrs)),
-         :ok <- exclusive_agenda(every, schedule),
-         {:ok, concurrency} <- concurrency_ok(raw_concurrency(attrs)),
-         {:ok, on} <- on_ok(raw_on(attrs)),
-         {:ok, parameters} <- parameters_ok(raw_parameters(attrs)),
-         {:ok, keep_runs} <- keep_runs_ok(raw_keep(attrs, "keep_runs", :keep_runs)),
-         {:ok, keep_days} <- keep_days_ok(raw_keep(attrs, "keep_days", :keep_days)),
-         {:ok, acl} <- acl_ok(raw_acl(attrs)),
-         {:ok, runs_on} <- runs_on_ok(raw_runs_on(attrs)),
-         {:ok, workspace_id} <- parse_optional_workspace_id(attrs),
-         {:ok, priority} <- parse_optional_priority(attrs) do
-      base_pipeline = %{
-        name: String.trim(name),
-        env: env,
-        steps: normalized,
-        branches: branches,
-        every_seconds: every,
-        schedule: schedule,
-        concurrency: concurrency,
-        on: on,
-        parameters: parameters,
-        keep_runs: keep_runs,
-        keep_days: keep_days,
-        acl: acl,
-        runs_on: runs_on
-      }
+  defp term_contains_raw_interpolation?(bin) when is_binary(bin),
+    do: String.contains?(bin, "${{")
 
-      base_pipeline =
-        if workspace_id != "default",
-          do: Map.put(base_pipeline, :workspace_id, workspace_id),
-          else: base_pipeline
+  defp term_contains_raw_interpolation?(list) when is_list(list),
+    do: Enum.any?(list, &term_contains_raw_interpolation?/1)
 
-      base_pipeline =
-        if priority != "normal",
-          do: Map.put(base_pipeline, :priority, priority),
-          else: base_pipeline
+  defp term_contains_raw_interpolation?(map) when is_map(map) and not is_struct(map),
+    do: Enum.any?(map, fn {_k, v} -> term_contains_raw_interpolation?(v) end)
 
-      {:ok, base_pipeline}
+  defp term_contains_raw_interpolation?(_), do: false
+
+  def parse_pipeline(%Jason.OrderedObject{} = ordered) do
+    ordered
+    |> ordered_root_to_pipeline_map(:root)
+    |> parse_pipeline()
+  end
+
+  def parse_pipeline(raw_attrs) when is_map(raw_attrs) and not is_struct(raw_attrs) do
+    attrs = maybe_unwrap_pipeline_envelope(raw_attrs)
+    name = Map.get(attrs, "name", Map.get(attrs, :name))
+
+    if is_binary(name) do
+      with :ok <- pipeline_fields_ok(attrs),
+           :ok <- schema_ref_ok(Map.get(attrs, "$schema", Map.get(attrs, :"$schema"))),
+           :ok <- name_ok(name),
+           {:ok, env} <- step_env_ok(raw_env(attrs)),
+           {:ok, raw_steps} <- extract_pipeline_steps(attrs),
+           {:ok, normalized} <- normalize_steps(raw_steps),
+           :ok <- WallyWest.Dag.validate(normalized),
+           {:ok, branches} <-
+             branches_ok(Map.get(attrs, "branches", Map.get(attrs, :branches)) || []),
+           {:ok, every} <-
+             every_ok(Map.get(attrs, "every_seconds", Map.get(attrs, :every_seconds))),
+           {:ok, schedule} <- WallyWest.Cron.parse_schedule(raw_schedule(attrs)),
+           :ok <- exclusive_agenda(every, schedule),
+           {:ok, concurrency} <- concurrency_ok(raw_concurrency(attrs)),
+           {:ok, on} <- on_ok(raw_on(attrs)),
+           {:ok, parameters} <- extract_pipeline_parameters(attrs),
+           {:ok, keep_runs} <- keep_runs_ok(raw_keep(attrs, "keep_runs", :keep_runs)),
+           {:ok, keep_days} <- keep_days_ok(raw_keep(attrs, "keep_days", :keep_days)),
+           {:ok, acl} <- acl_ok(raw_acl(attrs)),
+           {:ok, runs_on} <- runs_on_ok(raw_runs_on(attrs)),
+           {:ok, workspace_id} <- parse_optional_workspace_id(attrs),
+           {:ok, priority} <- parse_optional_priority(attrs) do
+        base_pipeline = %{
+          name: String.trim(name),
+          env: env,
+          steps: normalized,
+          branches: branches,
+          every_seconds: every,
+          schedule: schedule,
+          concurrency: concurrency,
+          on: on,
+          parameters: parameters,
+          keep_runs: keep_runs,
+          keep_days: keep_days,
+          acl: acl,
+          runs_on: runs_on
+        }
+
+        base_pipeline =
+          if workspace_id != "default",
+            do: Map.put(base_pipeline, :workspace_id, workspace_id),
+            else: base_pipeline
+
+        base_pipeline =
+          if priority != "normal",
+            do: Map.put(base_pipeline, :priority, priority),
+            else: base_pipeline
+
+        {:ok, base_pipeline}
+      end
+    else
+      {:error, :invalid_pipeline}
     end
   end
 
   def parse_pipeline(_), do: {:error, :invalid_pipeline}
+
+  defp ordered_root_to_pipeline_map(%Jason.OrderedObject{values: values}, scope)
+       when scope in [:root, :pipeline] do
+    Enum.reduce(values, %{}, fn {k, v}, acc ->
+      key = to_string(k)
+
+      converted =
+        cond do
+          scope == :root and key == "pipeline" and match?(%Jason.OrderedObject{}, v) ->
+            ordered_root_to_pipeline_map(v, :pipeline)
+
+          key in ["jobs", "inputs"] and match?(%Jason.OrderedObject{}, v) ->
+            %Jason.OrderedObject{values: inner_pairs} = v
+
+            %Jason.OrderedObject{
+              values:
+                Enum.map(inner_pairs, fn {ik, iv} ->
+                  {to_string(ik), WallyWest.Jsonc.ordered_to_plain(iv)}
+                end)
+            }
+
+          true ->
+            WallyWest.Jsonc.ordered_to_plain(v)
+        end
+
+      Map.put(acc, key, converted)
+    end)
+  end
+
+  defp ordered_root_to_pipeline_map(other, _scope), do: WallyWest.Jsonc.ordered_to_plain(other)
+
+  defp maybe_unwrap_pipeline_envelope(attrs) when is_map(attrs) and not is_struct(attrs) do
+    has_name? = Map.has_key?(attrs, "name") or Map.has_key?(attrs, :name)
+    inner = Map.get(attrs, "pipeline", Map.get(attrs, :pipeline))
+    keys = attrs |> Map.keys() |> Enum.map(&to_string/1)
+
+    if not has_name? and (is_map(inner) or match?(%Jason.OrderedObject{}, inner)) and
+         Enum.all?(keys, &(&1 in ["$schema", "pipeline"] or String.starts_with?(&1, "x_"))) do
+      plain_inner =
+        case inner do
+          %Jason.OrderedObject{} = ord -> ordered_root_to_pipeline_map(ord, :pipeline)
+          m when is_map(m) -> m
+        end
+
+      outer_schema = Map.get(attrs, "$schema", Map.get(attrs, :"$schema"))
+
+      if is_binary(outer_schema) and not Map.has_key?(plain_inner, "$schema") do
+        Map.put(plain_inner, "$schema", outer_schema)
+      else
+        plain_inner
+      end
+    else
+      attrs
+    end
+  end
+
+  defp extract_pipeline_steps(attrs) when is_map(attrs) do
+    raw_jobs = Map.get(attrs, "jobs", Map.get(attrs, :jobs))
+    raw_steps = Map.get(attrs, "steps", Map.get(attrs, :steps))
+
+    cond do
+      not is_nil(raw_jobs) and not is_nil(raw_steps) ->
+        {:error, :conflicting_jobs_and_steps}
+
+      not is_nil(raw_jobs) ->
+        desugar_jobs_to_steps(raw_jobs)
+
+      is_list(raw_steps) ->
+        {:ok, raw_steps}
+
+      true ->
+        {:error, :invalid_pipeline}
+    end
+  end
+
+  defp desugar_jobs_to_steps(%Jason.OrderedObject{values: pairs}) when is_list(pairs) do
+    if pairs == [] do
+      {:error, :empty_steps}
+    else
+      Enum.reduce_while(pairs, {:ok, {[], MapSet.new()}}, fn {raw_k, raw_job},
+                                                             {:ok, {acc, seen}} ->
+        job_key = to_string(raw_k)
+
+        if MapSet.member?(seen, job_key) do
+          {:halt, {:error, :duplicate_step_key}}
+        else
+          case desugar_single_job(job_key, raw_job) do
+            {:ok, step_map} ->
+              {:cont, {:ok, {[step_map | acc], MapSet.put(seen, job_key)}}}
+
+            {:error, _} = err ->
+              {:halt, err}
+          end
+        end
+      end)
+      |> case do
+        {:ok, {rev, _seen}} -> {:ok, Enum.reverse(rev)}
+        {:error, _} = err -> err
+      end
+    end
+  end
+
+  defp desugar_jobs_to_steps(jobs_map) when is_map(jobs_map) and not is_struct(jobs_map) do
+    if map_size(jobs_map) == 0 do
+      {:error, :empty_steps}
+    else
+      entries =
+        Map.new(jobs_map, fn {k, v} -> {to_string(k), WallyWest.Jsonc.ordered_to_plain(v)} end)
+
+      ordered_keys = topological_job_keys(entries)
+
+      Enum.reduce_while(ordered_keys, {:ok, []}, fn job_key, {:ok, acc} ->
+        case desugar_single_job(job_key, Map.fetch!(entries, job_key)) do
+          {:ok, step_map} -> {:cont, {:ok, [step_map | acc]}}
+          {:error, _} = err -> {:halt, err}
+        end
+      end)
+      |> case do
+        {:ok, rev} -> {:ok, Enum.reverse(rev)}
+        {:error, _} = err -> err
+      end
+    end
+  end
+
+  defp desugar_jobs_to_steps(_), do: {:error, :invalid_pipeline}
+
+  defp desugar_single_job(job_key, raw_job) do
+    plain = WallyWest.Jsonc.ordered_to_plain(raw_job)
+
+    if is_map(plain) and not is_struct(plain) do
+      stringified = Map.new(plain, fn {k, v} -> {to_string(k), v} end)
+      explicit_key = Map.get(stringified, "key")
+
+      cond do
+        not is_nil(explicit_key) and to_string(explicit_key) != job_key ->
+          {:error, :invalid_step_key}
+
+        true ->
+          {:ok, Map.put(stringified, "key", job_key)}
+      end
+    else
+      {:error, :invalid_pipeline}
+    end
+  end
+
+  defp topological_job_keys(entries) when is_map(entries) do
+    all_keys = entries |> Map.keys() |> MapSet.new()
+
+    deps_by_key =
+      Map.new(entries, fn {k, v} ->
+        raw_needs =
+          if is_map(v) and not is_struct(v) do
+            Map.get(v, "needs", Map.get(v, :needs, []))
+          else
+            []
+          end
+
+        valid_deps =
+          if is_list(raw_needs) do
+            raw_needs
+            |> Enum.filter(&(is_binary(&1) and &1 != k and MapSet.member?(all_keys, &1)))
+            |> MapSet.new()
+          else
+            MapSet.new()
+          end
+
+        {k, valid_deps}
+      end)
+
+    do_kahn_waves(all_keys, deps_by_key, [])
+  end
+
+  defp do_kahn_waves(remaining, deps_by_key, acc) do
+    if MapSet.size(remaining) == 0 do
+      acc
+    else
+      ready =
+        remaining
+        |> Enum.filter(fn k ->
+          deps = Map.get(deps_by_key, k, MapSet.new())
+          Enum.all?(deps, fn dep -> not MapSet.member?(remaining, dep) end)
+        end)
+        |> Enum.sort()
+
+      if ready == [] do
+        acc ++ Enum.sort(MapSet.to_list(remaining))
+      else
+        next_remaining = Enum.reduce(ready, remaining, &MapSet.delete(&2, &1))
+        do_kahn_waves(next_remaining, deps_by_key, acc ++ ready)
+      end
+    end
+  end
 
   @doc """
   Valida o corpo de `POST /api/v1/pipelines/:id/bind`.
@@ -438,21 +675,36 @@ defmodule WallyWest.Contract do
   end
 
   defp do_parse_trigger("manual", attrs) do
-    with {:ok, revision} <-
-           parse_manual_revision(Map.get(attrs, "revision") || Map.get(attrs, :revision)),
+    raw_rev = Map.get(attrs, "revision") || Map.get(attrs, :revision)
+    raw_branch = Map.get(attrs, "branch") || Map.get(attrs, :branch)
+    raw_tag = Map.get(attrs, "tag") || Map.get(attrs, :tag)
+
+    with {:ok, revision} <- parse_manual_revision(raw_rev || raw_branch),
+         {:ok, explicit_branch} <- parse_manual_revision(raw_branch),
+         {:ok, explicit_tag} <- parse_manual_revision(raw_tag),
          {:ok, env_map} <- parse_manual_env(attrs),
-         {:ok, parameters} <- parse_trigger_parameters(attrs) do
-      {:ok,
-       %{
-         kind: "manual",
-         provider: nil,
-         every_seconds: nil,
-         repo: nil,
-         revision: revision,
-         branch: revision,
-         env: env_map,
-         parameters: parameters
-       }}
+         {:ok, parameters} <- parse_trigger_parameters(attrs),
+         {:ok, raw_inputs} <- parse_trigger_inputs(attrs) do
+      base = %{
+        kind: "manual",
+        provider: nil,
+        every_seconds: nil,
+        repo: nil,
+        revision: revision,
+        branch: explicit_branch || revision,
+        tag: explicit_tag,
+        env: env_map,
+        parameters: parameters
+      }
+
+      base =
+        if map_size(raw_inputs) > 0 do
+          Map.put(base, :inputs, raw_inputs)
+        else
+          base
+        end
+
+      {:ok, base}
     end
   end
 
@@ -493,10 +745,16 @@ defmodule WallyWest.Contract do
 
       event = classified.event || "push"
       author = WallyWest.Scm.webhook_author(provider, payload)
+      base_branch = extract_webhook_base_branch(classified, payload, event)
+      pr_merged = extract_webhook_pr_merged(payload, event)
+      tag_val = if event == "tag", do: clean_branch, else: nil
 
       {:ok,
        classified
        |> Map.put(:branch, clean_branch)
+       |> Map.put(:tag, tag_val)
+       |> Map.put(:base_branch, base_branch)
+       |> Map.put(:pr_merged, pr_merged)
        |> Map.put(:event, event)
        |> Map.put(:project_id, classified.project_id)
        |> Map.put(:triggered_by, author)
@@ -509,6 +767,32 @@ defmodule WallyWest.Contract do
   end
 
   defp do_parse_trigger(_, _), do: {:error, :invalid_trigger}
+
+  defp extract_webhook_base_branch(classified, payload, "merge_request") do
+    raw =
+      Map.get(classified, :target_branch) ||
+        get_in(payload, ["pull_request", "base", "ref"]) ||
+        get_in(payload, ["object_attributes", "target_branch"])
+
+    case raw do
+      b when is_binary(b) ->
+        trimmed = b |> String.trim() |> String.replace_prefix("refs/heads/", "")
+        if trimmed == "", do: nil, else: trimmed
+
+      _ ->
+        nil
+    end
+  end
+
+  defp extract_webhook_base_branch(_, _, _), do: nil
+
+  defp extract_webhook_pr_merged(payload, "merge_request") when is_map(payload) do
+    get_in(payload, ["pull_request", "merged"]) == true or
+      get_in(payload, ["object_attributes", "state"]) == "merged" or
+      get_in(payload, ["object_attributes", "action"]) == "merge"
+  end
+
+  defp extract_webhook_pr_merged(_, _), do: false
 
   def error_code(:cycle), do: "DAG_CYCLE_DETECTED"
   def error_code(:unknown_dependency), do: "DAG_UNKNOWN_DEPENDENCY"
@@ -714,6 +998,11 @@ defmodule WallyWest.Contract do
   def error_code(:storage_value_too_large), do: "STORAGE_VALUE_TOO_LARGE"
   def error_code(:plugin_storage_quota_exceeded), do: "PLUGIN_STORAGE_QUOTA_EXCEEDED"
   def error_code(:etag_mismatch), do: "ETAG_MISMATCH"
+  def error_code(:conflicting_jobs_and_steps), do: "CONFLICTING_JOBS_AND_STEPS"
+  def error_code(:conflicting_inputs_and_parameters), do: "CONFLICTING_INPUTS_AND_PARAMETERS"
+  def error_code(:conflicting_run_and_commands), do: "CONFLICTING_RUN_AND_COMMANDS"
+  def error_code(:invalid_when), do: "INVALID_WHEN"
+  def error_code(:invalid_format_style), do: "INVALID_FORMAT_STYLE"
   def error_code({:unknown_pipeline_field, _}), do: "UNKNOWN_PIPELINE_FIELD"
   def error_code({:unknown_step_field, _, _}), do: "UNKNOWN_STEP_FIELD"
   def error_code(other), do: "INVALID_#{other |> to_string() |> String.upcase()}"
@@ -1053,6 +1342,24 @@ defmodule WallyWest.Contract do
   def error_detail(:oidc_keys_unavailable),
     do: "Chaves de assinatura OIDC temporariamente indisponíveis."
 
+  def error_detail(:conflicting_jobs_and_steps),
+    do: "A pipeline deve declarar 'jobs' (mapa) OU 'steps' (lista), nunca ambos simultaneamente."
+
+  def error_detail(:conflicting_inputs_and_parameters),
+    do:
+      "A pipeline deve declarar 'inputs' (mapa) OU 'parameters' (lista), nunca ambos simultaneamente."
+
+  def error_detail(:conflicting_run_and_commands),
+    do:
+      "O step/job deve declarar 'run', 'commands' ou 'script', nunca mais de um simultaneamente."
+
+  def error_detail(:invalid_when),
+    do:
+      "Bloco 'when' inválido no step/job (chaves aceitas: status, event, branch, tag, env e outputs)."
+
+  def error_detail(:invalid_format_style),
+    do: "Parâmetro 'style' inválido (esperado 'jobs' ou 'steps')."
+
   def error_detail({:unknown_pipeline_field, field}) do
     hint = pipeline_field_typo_hint(field)
 
@@ -1088,21 +1395,31 @@ defmodule WallyWest.Contract do
   def apply_pipeline_parameters(pipeline, parsed)
       when is_map(pipeline) and is_map(parsed) do
     defs = stored_parameters(pipeline)
-    submitted = trigger_parameters(parsed)
+    submitted_params = trigger_parameters(parsed)
+    submitted_inputs = trigger_inputs(parsed)
     env = trigger_env(parsed)
 
     cond do
-      defs == [] and submitted == %{} ->
+      submitted_params == :invalid or submitted_inputs == :invalid ->
+        {:error, :invalid_parameters}
+
+      defs == [] and submitted_params == %{} and submitted_inputs == %{} ->
         {:ok, env}
+
+      defs == [] and submitted_params == %{} ->
+        case parse_manual_env_map(submitted_inputs) do
+          {:ok, legacy_inputs_env} -> {:ok, Map.merge(legacy_inputs_env, env)}
+          {:error, reason} -> {:error, reason}
+        end
 
       defs == [] ->
         {:error, :invalid_parameters}
 
-      not is_map(submitted) or is_struct(submitted) ->
-        {:error, :invalid_parameters}
-
       true ->
-        bind_parameter_values(defs, submitted, env, pipeline, parsed)
+        with {:ok, normalized_submitted} <-
+               normalize_submitted_trigger_inputs(submitted_params, submitted_inputs) do
+          bind_parameter_values(defs, normalized_submitted, env, pipeline, parsed)
+        end
     end
   end
 
@@ -1217,7 +1534,11 @@ defmodule WallyWest.Contract do
     else
       Enum.reduce_while(env, {:ok, %{}}, fn {key, value}, {:ok, acc} ->
         clean_key = to_string(key)
-        allowed_runtime_input? = allow_plugin_inputs? and plugin_input_env_key?(clean_key)
+
+        allowed_runtime_input? =
+          allow_plugin_inputs? and
+            (plugin_input_env_key?(clean_key) or wally_out_env_key?(clean_key) or
+               builtin_wally_context_key?(clean_key))
 
         cond do
           not Regex.match?(@step_env_key, clean_key) or
@@ -1297,6 +1618,457 @@ defmodule WallyWest.Contract do
 
   def plugin_input_env_key?(_), do: false
 
+  def builtin_wally_context_key?(key) when is_binary(key) do
+    key in @builtin_wally_context_keys
+  end
+
+  def builtin_wally_context_key?(_), do: false
+
+  def wally_out_env_key?(key) when is_binary(key) do
+    byte_size(key) <= 140 and Regex.match?(@wally_out_env_key, key)
+  end
+
+  def wally_out_env_key?(_), do: false
+
+  def runtime_injected_env_key?(key) when is_binary(key) do
+    builtin_wally_context_key?(key) or
+      wally_out_env_key?(key) or
+      plugin_input_env_key?(key) or
+      key in ["WALLY_ID_TOKEN_REQUEST_URL", "WALLY_ID_TOKEN_REQUEST_TOKEN"]
+  end
+
+  def runtime_injected_env_key?(_), do: false
+
+  def valid_output_key?(key) when is_binary(key) do
+    Regex.match?(@output_key_regex, key)
+  end
+
+  def valid_output_key?(_), do: false
+
+  def wally_out_env_name(step_key, output_key)
+      when is_binary(step_key) and is_binary(output_key) do
+    step_norm = normalize_env_ident_segment(step_key)
+    key_norm = normalize_env_ident_segment(output_key)
+    "WALLY_OUT_#{step_norm}_#{key_norm}"
+  end
+
+  defp normalize_env_ident_segment(raw) when is_binary(raw) do
+    raw
+    |> String.trim()
+    |> String.upcase()
+    |> String.replace(~r/[^A-Z0-9_]/, "_")
+  end
+
+  def valid_workdir?(path) when is_binary(path) do
+    match?({:ok, wd} when is_binary(wd), workdir_ok(path))
+  end
+
+  def valid_workdir?(_), do: false
+
+  @doc """
+  Constrói o mapa das 11 variáveis built-in `WALLY_*` de contexto de execução
+  (sempre com menor precedência que `pipeline.env`, `step.env`, `trigger.env` e segredos).
+  """
+  def build_builtin_wally_env(pipeline, trigger, step, opts \\ []) do
+    pipeline_name =
+      cond do
+        is_map(pipeline) and is_binary(Map.get(pipeline, :name)) -> Map.get(pipeline, :name)
+        is_map(pipeline) and is_binary(Map.get(pipeline, "name")) -> Map.get(pipeline, "name")
+        is_binary(Keyword.get(opts, :pipeline_id)) -> Keyword.get(opts, :pipeline_id)
+        is_map(pipeline) and is_binary(Map.get(pipeline, :id)) -> Map.get(pipeline, :id)
+        true -> ""
+      end
+
+    run_id =
+      cond do
+        is_binary(Keyword.get(opts, :run_id)) and Keyword.get(opts, :run_id) != "" ->
+          Keyword.get(opts, :run_id)
+
+        is_map(trigger) and is_binary(Map.get(trigger, :id)) ->
+          Map.get(trigger, :id)
+
+        is_map(trigger) and is_binary(Map.get(trigger, "id")) ->
+          Map.get(trigger, "id")
+
+        true ->
+          ""
+      end
+
+    step_key =
+      cond do
+        is_map(step) and is_binary(Map.get(step, :key)) -> Map.get(step, :key)
+        is_map(step) and is_binary(Map.get(step, "key")) -> Map.get(step, "key")
+        true -> ""
+      end
+
+    event = resolve_context_event(trigger, step, opts)
+    step_src = if is_map(step), do: Map.get(step, :source) || Map.get(step, "source"), else: nil
+
+    repo =
+      first_non_blank([
+        trigger && (Map.get(trigger, :repo) || Map.get(trigger, "repo")),
+        pipeline && (Map.get(pipeline, :repo) || Map.get(pipeline, "repo")),
+        is_map(step_src) && (Map.get(step_src, :repo) || Map.get(step_src, "repo"))
+      ]) || ""
+
+    raw_rev =
+      first_non_blank([
+        Keyword.get(opts, :git_head_sha),
+        trigger && (Map.get(trigger, :revision) || Map.get(trigger, "revision")),
+        is_map(step_src) && (Map.get(step_src, :revision) || Map.get(step_src, "revision"))
+      ]) || ""
+
+    clean_rev =
+      raw_rev
+      |> String.trim()
+      |> String.replace_prefix("refs/heads/", "")
+      |> String.replace_prefix("refs/tags/", "")
+
+    tag = resolve_context_tag(trigger, event, raw_rev, opts)
+    branch = resolve_context_branch(trigger, step, event, raw_rev, tag, opts)
+
+    base_branch =
+      first_non_blank([
+        trigger &&
+          (Map.get(trigger, :base_branch) || Map.get(trigger, "base_branch") ||
+             Map.get(trigger, :target_branch) || Map.get(trigger, "target_branch"))
+      ]) || ""
+
+    pr_merged =
+      if is_map(trigger) and
+           (Map.get(trigger, :pr_merged) == true or Map.get(trigger, "pr_merged") == true) do
+        "true"
+      else
+        "false"
+      end
+
+    short_sha = if clean_rev != "", do: String.slice(clean_rev, 0, 7), else: ""
+
+    %{
+      "WALLY_PIPELINE" => pipeline_name,
+      "WALLY_RUN_ID" => run_id,
+      "WALLY_STEP_KEY" => step_key,
+      "WALLY_EVENT" => event,
+      "WALLY_REPO" => repo,
+      "WALLY_SHA" => clean_rev,
+      "WALLY_SHORT_SHA" => short_sha,
+      "WALLY_BRANCH" => branch,
+      "WALLY_BASE_BRANCH" => base_branch,
+      "WALLY_PR_MERGED" => pr_merged,
+      "WALLY_TAG" => tag
+    }
+  end
+
+  defp resolve_context_event(trigger, step, opts) do
+    trig_env =
+      if is_map(trigger) do
+        Map.get(trigger, :env) || Map.get(trigger, "env")
+      else
+        nil
+      end
+
+    opt_trig_env = Keyword.get(opts, :trigger_env)
+
+    first_non_blank([
+      Keyword.get(opts, :cache_event),
+      trigger && (Map.get(trigger, :event) || Map.get(trigger, "event")),
+      is_map(trig_env) && Map.get(trig_env, "WALLY_EVENT"),
+      is_map(opt_trig_env) && Map.get(opt_trig_env, "WALLY_EVENT"),
+      trigger && (Map.get(trigger, :kind) || Map.get(trigger, "kind")),
+      is_map(step) && (Map.get(step, :event) || Map.get(step, "event"))
+    ]) || "manual"
+  end
+
+  defp resolve_context_tag(trigger, event, raw_rev, opts) do
+    explicit_tag =
+      first_non_blank([
+        Keyword.get(opts, :tag),
+        trigger && (Map.get(trigger, :tag) || Map.get(trigger, "tag"))
+      ])
+
+    cond do
+      is_binary(explicit_tag) ->
+        String.replace_prefix(explicit_tag, "refs/tags/", "")
+
+      event == "tag" ->
+        raw_branch =
+          first_non_blank([
+            Keyword.get(opts, :cache_branch),
+            trigger && (Map.get(trigger, :branch) || Map.get(trigger, "branch")),
+            raw_rev
+          ]) || ""
+
+        raw_branch
+        |> String.trim()
+        |> String.replace_prefix("refs/tags/", "")
+        |> String.replace_prefix("refs/heads/", "")
+
+      is_binary(raw_rev) and String.starts_with?(String.trim(raw_rev), "refs/tags/") ->
+        raw_rev |> String.trim() |> String.replace_prefix("refs/tags/", "")
+
+      true ->
+        ""
+    end
+  end
+
+  defp resolve_context_branch(trigger, step, event, raw_rev, tag, opts) do
+    if event == "tag" do
+      ""
+    else
+      step_src = if is_map(step), do: Map.get(step, :source) || Map.get(step, "source"), else: nil
+
+      candidate =
+        first_non_blank([
+          Keyword.get(opts, :cache_branch),
+          trigger && (Map.get(trigger, :branch) || Map.get(trigger, "branch")),
+          raw_rev,
+          is_map(step_src) && (Map.get(step_src, :revision) || Map.get(step_src, "revision"))
+        ]) || ""
+
+      cleaned =
+        candidate
+        |> String.trim()
+        |> String.replace_prefix("refs/heads/", "")
+
+      if String.starts_with?(cleaned, "refs/tags/") or (tag != "" and cleaned == tag) do
+        ""
+      else
+        cleaned
+      end
+    end
+  end
+
+  defp first_non_blank(candidates) when is_list(candidates) do
+    Enum.find_value(candidates, fn
+      val when is_binary(val) ->
+        trimmed = String.trim(val)
+        if trimmed == "", do: nil, else: trimmed
+
+      _ ->
+        nil
+    end)
+  end
+
+  @output_placeholder_regex ~r/\$\{outputs\.([a-z0-9][a-z0-9_-]{0,63})\.([A-Za-z_][A-Za-z0-9_-]{0,63})\}/
+  @var_placeholder_regex ~r/\$\{([A-Za-z_][A-Za-z0-9_]{0,127})\}/
+
+  @doc """
+  Expande `${outputs.<step>.<key>}` e `${<VAR>}` em um valor string usando
+  o mapa `lookup_env` e `outputs_by_step` (`%{"build" => %{"tag" => "1.0"}}`).
+  Preserva `${outputs.self.<key>}` intacto para resolução durante o próprio step.
+  """
+  def expand_runtime_string(value, lookup_env, outputs_by_step \\ %{})
+
+  def expand_runtime_string(value, lookup_env, outputs_by_step)
+      when is_binary(value) and is_map(lookup_env) and is_map(outputs_by_step) do
+    pass1 =
+      Regex.replace(@output_placeholder_regex, value, fn full, step_k, out_k ->
+        if step_k == "self" do
+          full
+        else
+          case get_in(outputs_by_step, [step_k, out_k]) do
+            v when is_binary(v) ->
+              v
+
+            _ ->
+              Map.get(lookup_env, wally_out_env_name(step_k, out_k), "")
+          end
+        end
+      end)
+
+    Regex.replace(@var_placeholder_regex, pass1, fn _full, var_name ->
+      case Map.fetch(lookup_env, var_name) do
+        {:ok, v} when is_binary(v) -> v
+        {:ok, v} -> to_string(v)
+        :error -> ""
+      end
+    end)
+  end
+
+  def expand_runtime_string(other, _lookup_env, _outputs_by_step), do: other
+
+  @doc """
+  Expande `${outputs.<step>.<key>}` e `${<VAR>}` em todos os valores de `step_env`
+  (incluindo `WALLY_INPUT_*` gerados por `uses`/`with`), em duas passagens determinísticas
+  para permitir que `WALLY_INPUT_*` referencie chaves definidas em `step.env`.
+  """
+  def expand_runtime_env_map(step_env, base_lookup_env, outputs_by_step \\ %{})
+
+  def expand_runtime_env_map(step_env, base_lookup_env, outputs_by_step)
+      when is_map(step_env) and is_map(base_lookup_env) and is_map(outputs_by_step) do
+    {plugin_entries, regular_entries} =
+      step_env
+      |> Enum.map(fn {k, v} -> {to_string(k), v} end)
+      |> Enum.split_with(fn {k, _v} -> String.starts_with?(k, "WALLY_INPUT_") end)
+
+    {expanded_regular, lookup_with_regular} =
+      Enum.reduce(regular_entries, {%{}, base_lookup_env}, fn {k, v}, {acc, lkp} ->
+        expanded_v =
+          if is_binary(v), do: expand_runtime_string(v, lkp, outputs_by_step), else: v
+
+        next_lkp = if is_binary(expanded_v), do: Map.put(lkp, k, expanded_v), else: lkp
+        {Map.put(acc, k, expanded_v), next_lkp}
+      end)
+
+    expanded_plugins =
+      Map.new(plugin_entries, fn {k, v} ->
+        expanded_v =
+          if is_binary(v),
+            do: expand_runtime_string(v, lookup_with_regular, outputs_by_step),
+            else: v
+
+        {k, expanded_v}
+      end)
+
+    Map.merge(expanded_regular, expanded_plugins)
+  end
+
+  def expand_runtime_env_map(_, _, _), do: %{}
+
+  @doc """
+  Avalia declarativamente o bloco `when` de um step contra o contexto da run
+  (`event`, `branch`, `tag`, `env` efetivo e `outputs` dos steps anteriores).
+  Retorna `true` para executar ou `false` para marcar o job como `"skipped"`.
+  """
+  def evaluate_when(nil, _ctx), do: true
+  def evaluate_when(when_map, _ctx) when when_map == %{}, do: true
+
+  def evaluate_when(when_map, ctx) when is_map(when_map) and is_map(ctx) do
+    actual_event = to_string(Map.get(ctx, :event, ""))
+    actual_branch = to_string(Map.get(ctx, :branch, ""))
+    actual_tag = to_string(Map.get(ctx, :tag, ""))
+    env_map = Map.get(ctx, :env) || %{}
+    outputs_by_step = Map.get(ctx, :outputs) || %{}
+
+    event_ok? =
+      case Map.get(when_map, "event", Map.get(when_map, :event)) do
+        nil ->
+          true
+
+        expected ->
+          expected
+          |> List.wrap()
+          |> Enum.any?(&when_event_matches?(to_string(&1), actual_event))
+      end
+
+    branch_ok? =
+      case Map.get(when_map, "branch", Map.get(when_map, :branch)) do
+        nil ->
+          true
+
+        patterns ->
+          actual_branch != "" and when_ref_patterns_match?(List.wrap(patterns), actual_branch)
+      end
+
+    tag_ok? =
+      case Map.get(when_map, "tag", Map.get(when_map, :tag)) do
+        nil ->
+          true
+
+        patterns ->
+          actual_tag != "" and when_ref_patterns_match?(List.wrap(patterns), actual_tag)
+      end
+
+    env_ok? =
+      case Map.get(when_map, "env", Map.get(when_map, :env)) do
+        m when is_map(m) and map_size(m) > 0 ->
+          Enum.all?(m, fn {k, expected} ->
+            actual_val = to_string(Map.get(env_map, to_string(k), ""))
+            when_value_matches?(actual_val, expected)
+          end)
+
+        _ ->
+          true
+      end
+
+    outputs_ok? =
+      case Map.get(when_map, "outputs", Map.get(when_map, :outputs)) do
+        m when is_map(m) and map_size(m) > 0 ->
+          Enum.all?(m, fn {ref, expected} ->
+            case String.split(to_string(ref), ".", parts: 2) do
+              [sk, ok] ->
+                actual_val =
+                  case get_in(outputs_by_step, [sk, ok]) do
+                    v when is_binary(v) -> v
+                    _ -> to_string(Map.get(env_map, wally_out_env_name(sk, ok), ""))
+                  end
+
+                when_value_matches?(actual_val, expected)
+
+              _ ->
+                false
+            end
+          end)
+
+        _ ->
+          true
+      end
+
+    event_ok? and branch_ok? and tag_ok? and env_ok? and outputs_ok?
+  end
+
+  defp when_event_matches?(expected, actual) do
+    norm_exp = canonical_when_event(expected)
+    norm_act = canonical_when_event(actual)
+    norm_exp != "" and norm_exp == norm_act
+  end
+
+  defp canonical_when_event("pull_request"), do: "merge_request"
+  defp canonical_when_event("workflow_dispatch"), do: "manual"
+  defp canonical_when_event(ev) when is_binary(ev), do: String.trim(ev)
+  defp canonical_when_event(_), do: ""
+
+  defp when_ref_patterns_match?(patterns, actual) when is_list(patterns) and is_binary(actual) do
+    {negated, positive} =
+      patterns
+      |> Enum.map(&String.trim(to_string(&1)))
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.split_with(&String.starts_with?(&1, "!"))
+
+    neg_blocked? =
+      Enum.any?(negated, fn "!" <> pat ->
+        WallyWest.Scm.glob_match?(String.trim(pat), actual)
+      end)
+
+    pos_matched? =
+      if positive == [] do
+        negated != []
+      else
+        Enum.any?(positive, &WallyWest.Scm.glob_match?(&1, actual))
+      end
+
+    pos_matched? and not neg_blocked?
+  end
+
+  defp when_value_matches?(actual_str, expected) when is_boolean(expected) do
+    String.downcase(String.trim(actual_str)) == to_string(expected)
+  end
+
+  defp when_value_matches?(actual_str, expected) when is_binary(expected) do
+    cond do
+      String.starts_with?(expected, "!") ->
+        target = String.replace_prefix(expected, "!", "")
+
+        if String.contains?(target, ["*", "?"]) do
+          not WallyWest.Scm.glob_match?(target, actual_str)
+        else
+          actual_str != target
+        end
+
+      String.contains?(expected, ["*", "?"]) ->
+        WallyWest.Scm.glob_match?(expected, actual_str)
+
+      true ->
+        actual_str == expected
+    end
+  end
+
+  defp when_value_matches?(actual_str, expected) when is_list(expected) do
+    Enum.any?(expected, &when_value_matches?(actual_str, &1))
+  end
+
+  defp when_value_matches?(_actual_str, _expected), do: false
+
   defp env_canonical(map) when is_map(map) do
     case raw_env(map) do
       env when is_map(env) and not is_struct(env) and map_size(env) > 0 ->
@@ -1347,25 +2119,31 @@ defmodule WallyWest.Contract do
 
   def hydrate_persisted_step(_), do: {:error, :invalid_step_key}
 
-  defp normalize_step(%{key: key, name: name} = raw) when is_binary(key) and is_binary(name) do
-    normalize_step(stringify_template_value(raw), has_persisted_runtime_meta?(raw))
-  end
+  defp normalize_step(raw) when is_map(raw) and not is_struct(raw) do
+    has_atom_keys? = Enum.any?(Map.keys(raw), &is_atom/1)
+    stringified = if has_atom_keys?, do: stringify_template_value(raw), else: raw
 
-  defp normalize_step(%{"key" => key, "name" => _name} = raw) when is_binary(key) do
-    normalize_step(raw, has_persisted_runtime_meta?(raw))
+    case Map.get(stringified, "key") do
+      key when is_binary(key) ->
+        normalize_step(stringified, has_persisted_runtime_meta?(raw))
+
+      _ ->
+        {:error, :invalid_step_key}
+    end
   end
 
   defp normalize_step(_), do: {:error, :invalid_step_key}
 
-  defp normalize_step(%{"key" => key, "name" => name} = raw, persisted_runtime?)
-       when is_binary(key) do
-    commands = Map.get(raw, "commands", [])
+  defp normalize_step(%{"key" => key} = raw, persisted_runtime?) when is_binary(key) do
+    raw_name =
+      if Map.has_key?(raw, "name") and not is_nil(raw["name"]), do: raw["name"], else: key
+
     raw_uses = step_field(raw, "uses") || Map.get(raw, "uses")
     raw_with = step_field(raw, "with") || Map.get(raw, "with")
 
     with :ok <- key_ok(key),
          :ok <- step_fields_ok(raw, key),
-         :ok <- text_ok(name),
+         :ok <- text_ok(raw_name),
          {:ok, uses} <- uses_ok(raw_uses),
          {:ok, with_map} <- with_ok(uses, raw_with),
          {:ok, strategy} <- WallyWest.Matrix.parse_strategy(step_field(raw, "strategy")),
@@ -1376,7 +2154,10 @@ defmodule WallyWest.Contract do
          {:ok, secrets} <- step_secrets_ok(step_field(raw, "secrets")),
          {:ok, runtime_meta} <- persisted_runtime_meta_ok(raw),
          {:ok, approval} <- approval_ok(Map.get(raw, "approval", false)),
-         {:ok, cmds} <- commands_ok(commands, gate?(approval) or is_binary(uses)),
+         {:ok, cmds, run_spec} <-
+           extract_step_commands_and_run_spec(raw, gate?(approval) or is_binary(uses)),
+         {:ok, workdir} <- workdir_ok(step_field(raw, "workdir") || Map.get(raw, "workdir")),
+         {:ok, when_map} <- when_ok(step_field(raw, "when") || Map.get(raw, "when")),
          {:ok, needs} <- needs_ok(raw["needs"] || []),
          {:ok, timeout} <- timeout_ok(raw["timeout_seconds"] || 60),
          {:ok, max_log_bytes} <- max_log_bytes_ok(step_field(raw, "max_log_bytes")),
@@ -1395,7 +2176,7 @@ defmodule WallyWest.Contract do
          {:ok, source} <- source_ok(raw["source"]) do
       step = %{
         key: key,
-        name: String.trim(name),
+        name: String.trim(raw_name),
         image: image,
         commands: cmds,
         needs: needs,
@@ -1411,6 +2192,9 @@ defmodule WallyWest.Contract do
       {:ok,
        step
        |> maybe_put_env(step_env)
+       |> maybe_put_workdir(workdir)
+       |> maybe_put_when(when_map)
+       |> maybe_put_run_spec(run_spec)
        |> maybe_put_network(network)
        |> maybe_put_services(services)
        |> maybe_put_cache(cache)
@@ -1465,8 +2249,10 @@ defmodule WallyWest.Contract do
   Retorna avisos informativos para chaves de extensão `x_*` presentes no documento.
   """
   def extension_warnings(attrs) when is_map(attrs) do
+    unwrapped = maybe_unwrap_pipeline_envelope(WallyWest.Jsonc.ordered_to_plain(attrs))
+
     pipe_warns =
-      attrs
+      unwrapped
       |> Map.keys()
       |> Enum.map(&to_string/1)
       |> Enum.sort()
@@ -1474,24 +2260,32 @@ defmodule WallyWest.Contract do
       |> Enum.map(&"Campo de extensão '#{&1}' na raiz da pipeline é ignorado pelo motor.")
 
     step_warns =
-      case Map.get(attrs, "steps") || Map.get(attrs, :steps) do
-        steps when is_list(steps) ->
+      cond do
+        is_list(Map.get(unwrapped, "steps") || Map.get(unwrapped, :steps)) ->
+          steps = Map.get(unwrapped, "steps") || Map.get(unwrapped, :steps)
+
           Enum.flat_map(steps, fn
             step when is_map(step) ->
               sk = to_string(Map.get(step, "key") || Map.get(step, :key) || "?")
-
-              step
-              |> Map.keys()
-              |> Enum.map(&to_string/1)
-              |> Enum.sort()
-              |> Enum.filter(&String.starts_with?(&1, "x_"))
-              |> Enum.map(&"Campo de extensão '#{&1}' no step '#{sk}' é ignorado pelo motor.")
+              step_extension_warnings_for(sk, step)
 
             _ ->
               []
           end)
 
-        _ ->
+        is_map(Map.get(unwrapped, "jobs") || Map.get(unwrapped, :jobs)) ->
+          jobs =
+            WallyWest.Jsonc.ordered_to_plain(
+              Map.get(unwrapped, "jobs") || Map.get(unwrapped, :jobs)
+            )
+
+          jobs
+          |> Enum.sort_by(fn {k, _} -> to_string(k) end)
+          |> Enum.flat_map(fn {jk, job} ->
+            if is_map(job), do: step_extension_warnings_for(to_string(jk), job), else: []
+          end)
+
+        true ->
           []
       end
 
@@ -1500,11 +2294,20 @@ defmodule WallyWest.Contract do
 
   def extension_warnings(_), do: []
 
+  defp step_extension_warnings_for(sk, step) when is_map(step) do
+    step
+    |> Map.keys()
+    |> Enum.map(&to_string/1)
+    |> Enum.sort()
+    |> Enum.filter(&String.starts_with?(&1, "x_"))
+    |> Enum.map(&"Campo de extensão '#{&1}' no step '#{sk}' é ignorado pelo motor.")
+  end
+
   defp pipeline_field_typo_hint(field) when field in ["variables", "environment"],
     do: "Para variáveis da pipeline, use 'env': {\"CHAVE\": \"valor\"}."
 
-  defp pipeline_field_typo_hint(field) when field in ["jobs", "stages", "tasks"],
-    do: "No Wally West, os nós da DAG são declarados em 'steps': [...]."
+  defp pipeline_field_typo_hint(field) when field in ["stages", "tasks"],
+    do: "No Wally West, os nós da DAG são declarados em 'jobs': {...} ou 'steps': [...]."
 
   defp pipeline_field_typo_hint(field) when field in ["trigger", "triggers", "events"],
     do: "Para gatilhos automáticos, use 'on', 'schedule' ou 'every_seconds'."
@@ -1521,8 +2324,8 @@ defmodule WallyWest.Contract do
        when field in ["artifacts", "artifact", "artifact_paths", "outputs"],
        do: "Para arquivar artefatos entre steps, use 'paths': [\"caminho/relativo\"]."
 
-  defp step_field_typo_hint(field) when field in ["script", "run", "cmd", "command"],
-    do: "Para declarar comandos shell do step, use 'commands': [\"...\"]."
+  defp step_field_typo_hint(field) when field in ["cmd", "command"],
+    do: "Para declarar comandos do step, use 'run' ou 'commands'."
 
   defp step_field_typo_hint(field)
        when field in ["depends_on", "requires", "after", "dependencies"],
@@ -1536,9 +2339,6 @@ defmodule WallyWest.Contract do
 
   defp step_field_typo_hint("allow_failure"),
     do: "Para não interromper a pipeline em falha, use 'continue_on_error': true."
-
-  defp step_field_typo_hint("when"),
-    do: "Para condição de execução do step, use 'if': \"success\" | \"always\" | \"failure\"."
 
   defp step_field_typo_hint(field) when field in ["tags", "runner", "runners"],
     do: "Para rotear o step por tags de runner, use 'runs_on': [\"tag\"]."
@@ -1584,14 +2384,596 @@ defmodule WallyWest.Contract do
 
   def approval_policy(_), do: default_approval_policy()
 
-  defp commands_ok(_commands, true), do: {:ok, []}
+  defp maybe_put_workdir(step, nil), do: step
+  defp maybe_put_workdir(step, wd) when is_binary(wd), do: Map.put(step, :workdir, wd)
 
-  defp commands_ok(commands, false) when is_list(commands) do
-    cmds = Enum.filter(commands, &(is_binary(&1) and String.trim(&1) != ""))
-    if cmds == [], do: {:error, :empty_commands}, else: {:ok, Enum.map(cmds, &String.trim/1)}
+  defp maybe_put_when(step, nil), do: step
+
+  defp maybe_put_when(step, when_map) when is_map(when_map) and map_size(when_map) > 0,
+    do: Map.put(step, :when, when_map)
+
+  defp maybe_put_when(step, _), do: step
+
+  defp maybe_put_run_spec(step, nil), do: step
+  defp maybe_put_run_spec(step, spec), do: Map.put(step, :run_spec, spec)
+
+  defp workdir_ok(nil), do: {:ok, nil}
+
+  defp workdir_ok(raw) when is_binary(raw) do
+    trimmed = String.trim(raw)
+
+    cond do
+      trimmed in ["", "."] ->
+        {:ok, nil}
+
+      byte_size(trimmed) > 255 or
+        String.starts_with?(trimmed, ["/", "\\", "-"]) or
+          String.contains?(trimmed, ["\\", <<0>>, "\r", "\n"]) ->
+        {:error, :invalid_path}
+
+      true ->
+        segments =
+          trimmed
+          |> String.split("/")
+          |> Enum.reject(&(&1 == "."))
+
+        if segments == [] or
+             Enum.any?(segments, fn seg ->
+               seg in ["", ".."] or not Regex.match?(~r/\A[A-Za-z0-9._-]+\z/, seg)
+             end) do
+          {:error, :invalid_path}
+        else
+          {:ok, Enum.join(segments, "/")}
+        end
+    end
   end
 
-  defp commands_ok(_, _), do: {:error, :empty_commands}
+  defp workdir_ok(_), do: {:error, :invalid_path}
+
+  defp when_ok(nil), do: {:ok, nil}
+
+  defp when_ok(raw) when is_map(raw) and not is_struct(raw) do
+    stringified = Map.new(raw, fn {k, v} -> {to_string(k), v} end)
+
+    if map_size(stringified) == 0 do
+      {:ok, nil}
+    else
+      unknown? = Enum.any?(Map.keys(stringified), &(&1 not in @when_allowed_keys))
+
+      if unknown? do
+        {:error, :invalid_when}
+      else
+        with {:ok, acc0} <- validate_when_status(%{}, Map.get(stringified, "status")),
+             {:ok, acc1} <- validate_when_events(acc0, Map.get(stringified, "event")),
+             {:ok, acc2} <-
+               validate_when_ref_filter(acc1, "branch", Map.get(stringified, "branch")),
+             {:ok, acc3} <- validate_when_ref_filter(acc2, "tag", Map.get(stringified, "tag")),
+             {:ok, acc4} <- validate_when_env_map(acc3, Map.get(stringified, "env")),
+             {:ok, acc5} <- validate_when_outputs_map(acc4, Map.get(stringified, "outputs")) do
+          if map_size(acc5) == 0, do: {:ok, nil}, else: {:ok, acc5}
+        end
+      end
+    end
+  end
+
+  defp when_ok(_), do: {:error, :invalid_when}
+
+  defp validate_when_status(acc, nil), do: {:ok, acc}
+
+  defp validate_when_status(acc, st) when st in ["success", "failure", "always"] do
+    {:ok, Map.put(acc, "status", st)}
+  end
+
+  defp validate_when_status(_acc, _), do: {:error, :invalid_when}
+
+  defp validate_when_events(acc, nil), do: {:ok, acc}
+
+  defp validate_when_events(acc, ev) when is_binary(ev) do
+    trimmed = String.trim(ev)
+
+    if trimmed in @when_allowed_events do
+      {:ok, Map.put(acc, "event", trimmed)}
+    else
+      {:error, :invalid_when}
+    end
+  end
+
+  defp validate_when_events(acc, list) when is_list(list) and list != [] and length(list) <= 32 do
+    cleaned =
+      Enum.map(list, fn
+        item when is_binary(item) -> String.trim(item)
+        _ -> :invalid
+      end)
+
+    if Enum.all?(cleaned, &(is_binary(&1) and &1 in @when_allowed_events)) do
+      {:ok, Map.put(acc, "event", Enum.uniq(cleaned))}
+    else
+      {:error, :invalid_when}
+    end
+  end
+
+  defp validate_when_events(_acc, _), do: {:error, :invalid_when}
+
+  defp validate_when_ref_filter(acc, _field, nil), do: {:ok, acc}
+
+  defp validate_when_ref_filter(acc, field, pat) when is_binary(pat) do
+    case clean_when_ref_pattern(pat) do
+      {:ok, clean} -> {:ok, Map.put(acc, field, clean)}
+      :error -> {:error, :invalid_when}
+    end
+  end
+
+  defp validate_when_ref_filter(acc, field, list)
+       when is_list(list) and list != [] and length(list) <= 32 do
+    Enum.reduce_while(list, {:ok, []}, fn item, {:ok, items} ->
+      case clean_when_ref_pattern(item) do
+        {:ok, clean} -> {:cont, {:ok, items ++ [clean]}}
+        :error -> {:halt, {:error, :invalid_when}}
+      end
+    end)
+    |> case do
+      {:ok, cleaned} -> {:ok, Map.put(acc, field, Enum.uniq(cleaned))}
+      err -> err
+    end
+  end
+
+  defp validate_when_ref_filter(_acc, _field, _), do: {:error, :invalid_when}
+
+  defp clean_when_ref_pattern(raw) when is_binary(raw) do
+    trimmed = String.trim(raw)
+    body = String.trim_leading(trimmed, "!")
+
+    if body != "" and byte_size(trimmed) <= 128 and String.valid?(trimmed) and
+         not String.contains?(trimmed, [<<0>>, "\r", "\n"]) do
+      {:ok, trimmed}
+    else
+      :error
+    end
+  end
+
+  defp clean_when_ref_pattern(_), do: :error
+
+  defp validate_when_env_map(acc, nil), do: {:ok, acc}
+  defp validate_when_env_map(acc, m) when m == %{}, do: {:ok, acc}
+
+  defp validate_when_env_map(acc, m)
+       when is_map(m) and not is_struct(m) and map_size(m) <= 32 do
+    Enum.reduce_while(m, {:ok, %{}}, fn {k, v}, {:ok, inner} ->
+      ks = to_string(k)
+
+      with true <- Regex.match?(@step_env_key, ks),
+           {:ok, clean_v} <- clean_when_match_value(v) do
+        {:cont, {:ok, Map.put(inner, ks, clean_v)}}
+      else
+        _ -> {:halt, {:error, :invalid_when}}
+      end
+    end)
+    |> case do
+      {:ok, inner} -> {:ok, Map.put(acc, "env", inner)}
+      err -> err
+    end
+  end
+
+  defp validate_when_env_map(_acc, _), do: {:error, :invalid_when}
+
+  defp validate_when_outputs_map(acc, nil), do: {:ok, acc}
+  defp validate_when_outputs_map(acc, m) when m == %{}, do: {:ok, acc}
+
+  defp validate_when_outputs_map(acc, m)
+       when is_map(m) and not is_struct(m) and map_size(m) <= 32 do
+    out_ref_regex = ~r/\A[a-z0-9][a-z0-9_-]{0,63}\.[A-Za-z_][A-Za-z0-9_-]{0,63}\z/
+
+    Enum.reduce_while(m, {:ok, %{}}, fn {k, v}, {:ok, inner} ->
+      ks = to_string(k)
+
+      with true <- Regex.match?(out_ref_regex, ks),
+           {:ok, clean_v} <- clean_when_match_value(v) do
+        {:cont, {:ok, Map.put(inner, ks, clean_v)}}
+      else
+        _ -> {:halt, {:error, :invalid_when}}
+      end
+    end)
+    |> case do
+      {:ok, inner} -> {:ok, Map.put(acc, "outputs", inner)}
+      err -> err
+    end
+  end
+
+  defp validate_when_outputs_map(_acc, _), do: {:error, :invalid_when}
+
+  defp clean_when_match_value(v) when is_boolean(v), do: {:ok, v}
+
+  defp clean_when_match_value(v) when is_binary(v) do
+    if byte_size(v) <= @max_trigger_env_val_bytes and String.valid?(v) and
+         not String.contains?(v, <<0>>) do
+      {:ok, v}
+    else
+      :error
+    end
+  end
+
+  defp clean_when_match_value(list)
+       when is_list(list) and list != [] and length(list) <= 32 do
+    if Enum.all?(list, fn item ->
+         is_binary(item) and byte_size(item) <= @max_trigger_env_val_bytes and
+           String.valid?(item) and not String.contains?(item, <<0>>)
+       end) do
+      {:ok, list}
+    else
+      :error
+    end
+  end
+
+  defp clean_when_match_value(_), do: :error
+
+  defp extract_step_commands_and_run_spec(raw, exempt?) when is_map(raw) do
+    has_run? = Map.has_key?(raw, "run") and not is_nil(raw["run"])
+
+    raw_cmds = Map.get(raw, "commands")
+
+    has_nonempty_cmds? =
+      cond do
+        is_nil(raw_cmds) or raw_cmds == [] -> false
+        true -> true
+      end
+
+    has_script? = Map.has_key?(raw, "script") and not is_nil(raw["script"])
+    has_args? = Map.has_key?(raw, "args") and not is_nil(raw["args"])
+    persisted_run_spec = Map.get(raw, "run_spec")
+
+    sources_count =
+      Enum.count([has_run?, has_nonempty_cmds?, has_script?], &(&1 == true))
+
+    cond do
+      sources_count > 1 ->
+        {:error, :conflicting_run_and_commands}
+
+      has_args? and not has_script? ->
+        {:error, :invalid_pipeline}
+
+      exempt? and sources_count == 0 ->
+        {:ok, [], nil}
+
+      has_script? ->
+        script_obj = %{"script" => raw["script"]}
+
+        script_obj =
+          if has_args?, do: Map.put(script_obj, "args", raw["args"]), else: script_obj
+
+        compile_run_spec(script_obj)
+
+      has_run? ->
+        compile_run_spec(raw["run"])
+
+      not is_nil(raw_cmds) ->
+        with {:ok, cmds, compiled_spec} <- compile_commands_list(raw_cmds, exempt?) do
+          effective_spec =
+            cond do
+              not is_nil(compiled_spec) ->
+                compiled_spec
+
+              not is_nil(persisted_run_spec) ->
+                case validate_persisted_run_spec(persisted_run_spec) do
+                  {:ok, valid_spec} -> valid_spec
+                  :error -> nil
+                end
+
+              true ->
+                nil
+            end
+
+          {:ok, cmds, effective_spec}
+        end
+
+      exempt? ->
+        {:ok, [], nil}
+
+      true ->
+        {:error, :empty_commands}
+    end
+  end
+
+  defp validate_persisted_run_spec(spec) do
+    case compile_run_spec(spec) do
+      {:ok, _cmds, clean_spec} when not is_nil(clean_spec) -> {:ok, clean_spec}
+      _ -> :error
+    end
+  end
+
+  defp compile_commands_list(_commands, true) do
+    {:ok, [], nil}
+  end
+
+  defp compile_commands_list(commands, false) when is_list(commands) do
+    filtered =
+      Enum.reject(commands, fn
+        s when is_binary(s) -> String.trim(s) == ""
+        _ -> false
+      end)
+
+    if filtered == [] do
+      {:error, :empty_commands}
+    else
+      compile_run_items_list(filtered)
+    end
+  end
+
+  defp compile_commands_list(_, _), do: {:error, :empty_commands}
+
+  defp compile_run_spec(str) when is_binary(str) do
+    trimmed = String.trim(str)
+
+    if trimmed == "" or not String.valid?(trimmed) or String.contains?(trimmed, <<0>>) do
+      {:error, :empty_commands}
+    else
+      {:ok, [trimmed], nil}
+    end
+  end
+
+  defp compile_run_spec(map) when is_map(map) and not is_struct(map) do
+    with {:ok, compiled_cmd, clean_item, true} <- compile_single_run_item(map) do
+      {:ok, [compiled_cmd], clean_item}
+    end
+  end
+
+  defp compile_run_spec(list) when is_list(list) do
+    if list == [] do
+      {:error, :empty_commands}
+    else
+      # Distinguish an argv vector `["docker", "build", "."]` vs a list of commands!
+      # Wait: in `"run": ["npm ci", "npm test"]`, each string is a POSIX shell command line!
+      # Whereas in `"run": [["docker", "build", "-t", "tag", "."], "docker push tag"]`,
+      # the inner list is an argv vector!
+      # What if someone wrote `"run": ["docker", "build", "-t", "${TAG}", "."]` directly as a single argv?
+      # Look at Schema `RunSpec` vs `RunItem`:
+      # In `RunSpec`, `oneOf` is `string | array<RunItem> | {script} | {cmd}`.
+      # In `array<RunItem>`, strings are POSIX shell commands (like `["npm ci", "npm test"]`),
+      # and inner arrays `[["docker", "build", ...]]` are zero-escape argv vectors!
+      compile_run_items_list(list)
+    end
+  end
+
+  defp compile_run_spec(_), do: {:error, :empty_commands}
+
+  defp compile_run_items_list(items) when is_list(items) do
+    Enum.reduce_while(items, {:ok, {[], [], false}}, fn item,
+                                                        {:ok, {cmds_acc, spec_acc, structured?}} ->
+      case compile_single_run_item(item) do
+        {:ok, cmd_str, clean_spec_item, item_structured?} ->
+          {:cont,
+           {:ok,
+            {cmds_acc ++ [cmd_str], spec_acc ++ [clean_spec_item],
+             structured? or item_structured?}}}
+
+        {:error, _} = err ->
+          {:halt, err}
+      end
+    end)
+    |> case do
+      {:ok, {[], _spec, _}} ->
+        {:error, :empty_commands}
+
+      {:ok, {cmds, spec_items, true}} ->
+        {:ok, cmds, spec_items}
+
+      {:ok, {cmds, _spec_items, false}} ->
+        {:ok, cmds, nil}
+
+      {:error, _} = err ->
+        err
+    end
+  end
+
+  defp compile_single_run_item(str) when is_binary(str) do
+    trimmed = String.trim(str)
+
+    if trimmed == "" or not String.valid?(trimmed) or String.contains?(trimmed, <<0>>) do
+      {:error, :empty_commands}
+    else
+      {:ok, trimmed, trimmed, false}
+    end
+  end
+
+  defp compile_single_run_item(argv) when is_list(argv) do
+    with {:ok, clean_argv, compiled} <- compile_argv_vector(argv) do
+      {:ok, compiled, clean_argv, true}
+    end
+  end
+
+  defp compile_single_run_item(map) when is_map(map) and not is_struct(map) do
+    stringified = Map.new(map, fn {k, v} -> {to_string(k), v} end)
+    keys = Map.keys(stringified)
+
+    cond do
+      Map.has_key?(stringified, "script") and Enum.all?(keys, &(&1 in ["script", "args"])) ->
+        compile_script_run_item(stringified["script"], Map.get(stringified, "args"))
+
+      Map.has_key?(stringified, "cmd") and Enum.all?(keys, &(&1 in ["cmd", "args"])) ->
+        compile_cmd_run_item(stringified["cmd"], Map.get(stringified, "args"))
+
+      true ->
+        {:error, :invalid_pipeline}
+    end
+  end
+
+  defp compile_single_run_item(_), do: {:error, :empty_commands}
+
+  defp compile_script_run_item(raw_script, raw_args) when is_binary(raw_script) do
+    with {:ok, rel_script} <- validate_relative_script_path(raw_script),
+         {:ok, clean_args} <- validate_argv_tail(raw_args) do
+      exec_target = "./" <> rel_script
+      quoted_script = posix_single_quote_literal(exec_target)
+
+      args_suffix =
+        case clean_args do
+          [] -> ""
+          list -> " " <> Enum.map_join(list, " ", &compile_argv_token/1)
+        end
+
+      compiled =
+        "if [ -x #{quoted_script} ]; then #{quoted_script}#{args_suffix}; " <>
+          "elif [ -f #{quoted_script} ]; then sh #{quoted_script}#{args_suffix}; " <>
+          "else #{quoted_script}#{args_suffix}; fi"
+
+      clean_obj =
+        if clean_args == [] do
+          %{"script" => rel_script}
+        else
+          %{"script" => rel_script, "args" => clean_args}
+        end
+
+      {:ok, compiled, clean_obj, true}
+    end
+  end
+
+  defp compile_script_run_item(_, _), do: {:error, :invalid_path}
+
+  defp validate_relative_script_path(raw) when is_binary(raw) do
+    trimmed = String.trim(raw)
+
+    cond do
+      trimmed == "" or byte_size(trimmed) > 255 or
+        String.starts_with?(trimmed, ["/", "\\", "-"]) or
+          String.contains?(trimmed, ["\\", <<0>>, "\r", "\n"]) ->
+        {:error, :invalid_path}
+
+      true ->
+        segments =
+          trimmed
+          |> String.split("/")
+          |> Enum.reject(&(&1 == "."))
+
+        if segments == [] or
+             Enum.any?(segments, fn seg ->
+               seg in ["", ".."] or not Regex.match?(~r/\A[A-Za-z0-9._-]+\z/, seg)
+             end) do
+          {:error, :invalid_path}
+        else
+          {:ok, Enum.join(segments, "/")}
+        end
+    end
+  end
+
+  defp compile_cmd_run_item(raw_cmd, raw_args) when is_binary(raw_cmd) do
+    trimmed_cmd = String.trim(raw_cmd)
+
+    with true <- trimmed_cmd != "" and valid_argv_element?(trimmed_cmd),
+         {:ok, clean_args} <- validate_argv_tail(raw_args),
+         {:ok, _argv, compiled} <- compile_argv_vector([trimmed_cmd | clean_args]) do
+      clean_obj =
+        if clean_args == [] do
+          %{"cmd" => trimmed_cmd}
+        else
+          %{"cmd" => trimmed_cmd, "args" => clean_args}
+        end
+
+      {:ok, compiled, clean_obj, true}
+    else
+      {:error, _} = err -> err
+      _ -> {:error, :empty_commands}
+    end
+  end
+
+  defp compile_cmd_run_item(_, _), do: {:error, :empty_commands}
+
+  defp validate_argv_tail(nil), do: {:ok, []}
+  defp validate_argv_tail([]), do: {:ok, []}
+
+  defp validate_argv_tail(args) when is_list(args) and length(args) <= 256 do
+    if Enum.all?(args, &valid_argv_element?/1) do
+      {:ok, args}
+    else
+      {:error, :invalid_pipeline}
+    end
+  end
+
+  defp validate_argv_tail(_), do: {:error, :invalid_pipeline}
+
+  defp compile_argv_vector([bin | rest]) when is_binary(bin) and length(rest) <= 256 do
+    trimmed_bin = String.trim(bin)
+
+    if trimmed_bin != "" and valid_argv_element?(trimmed_bin) and
+         Enum.all?(rest, &valid_argv_element?/1) do
+      clean_argv = [trimmed_bin | rest]
+      compiled = Enum.map_join(clean_argv, " ", &compile_argv_token/1)
+      {:ok, clean_argv, compiled}
+    else
+      {:error, :empty_commands}
+    end
+  end
+
+  defp compile_argv_vector(_), do: {:error, :empty_commands}
+
+  defp valid_argv_element?(val) when is_binary(val) do
+    byte_size(val) <= @max_trigger_env_val_bytes and String.valid?(val) and
+      not String.contains?(val, <<0>>)
+  end
+
+  defp valid_argv_element?(_), do: false
+
+  @argv_expr_regex ~r/\$\{(?:outputs\.(?:self|[a-z0-9][a-z0-9_-]{0,63})\.[A-Za-z_][A-Za-z0-9_-]{0,63}|matrix\.[A-Za-z_][A-Za-z0-9_]{0,47}|[A-Za-z_][A-Za-z0-9_]{0,127})\}/
+
+  @doc false
+  def compile_argv_token(""), do: "''"
+
+  def compile_argv_token(token) when is_binary(token) do
+    matches = Regex.scan(@argv_expr_regex, token, return: :index)
+
+    if matches == [] do
+      posix_single_quote_literal(token)
+    else
+      {parts, last_pos} =
+        Enum.reduce(matches, {[], 0}, fn [{start, len}], {acc, pos} ->
+          acc =
+            if start > pos do
+              lit = binary_part(token, pos, start - pos)
+              [posix_single_quote_literal(lit) | acc]
+            else
+              acc
+            end
+
+          expr = binary_part(token, start, len)
+
+          [compile_argv_expr(expr) | acc]
+          |> then(&{&1, start + len})
+        end)
+
+      parts =
+        if last_pos < byte_size(token) do
+          tail = binary_part(token, last_pos, byte_size(token) - last_pos)
+          [posix_single_quote_literal(tail) | parts]
+        else
+          parts
+        end
+
+      parts |> Enum.reverse() |> IO.iodata_to_binary()
+    end
+  end
+
+  defp compile_argv_expr("${outputs.self." <> rest) do
+    key = String.trim_trailing(rest, "}")
+    "\"$(__wally_self_out #{key})\""
+  end
+
+  defp compile_argv_expr("${outputs." <> rest) do
+    inner = String.trim_trailing(rest, "}")
+    [step_k, out_k] = String.split(inner, ".", parts: 2)
+    "\"${#{wally_out_env_name(step_k, out_k)}}\""
+  end
+
+  defp compile_argv_expr("${matrix." <> rest) do
+    axis = rest |> String.trim_trailing("}") |> String.upcase()
+    "\"${WALLY_MATRIX_#{axis}}\""
+  end
+
+  defp compile_argv_expr("${" <> rest) do
+    var = String.trim_trailing(rest, "}")
+    "\"${#{var}}\""
+  end
+
+  defp posix_single_quote_literal(text) when is_binary(text) do
+    "'" <> String.replace(text, "'", "'\\''") <> "'"
+  end
 
   defp needs_ok(needs) when is_list(needs) do
     if Enum.all?(needs, &is_binary/1), do: {:ok, needs}, else: {:error, :unknown_dependency}
@@ -1645,6 +3027,12 @@ defmodule WallyWest.Contract do
         "reports" -> :reports
         "uses" -> :uses
         "with" -> :with
+        "workdir" -> :workdir
+        "when" -> :when
+        "run" -> :run
+        "run_spec" -> :run_spec
+        "script" -> :script
+        "args" -> :args
         "services" -> :services
         "strategy" -> :strategy
         "allow_dynamic_steps" -> :allow_dynamic_steps
@@ -2719,32 +4107,48 @@ defmodule WallyWest.Contract do
     raw_env =
       cond do
         Map.has_key?(attrs, "env") -> Map.get(attrs, "env")
+        Map.has_key?(attrs, :env) -> Map.get(attrs, :env)
+        true -> nil
+      end
+
+    parse_manual_env_map(raw_env)
+  end
+
+  defp parse_manual_env_map(nil), do: {:ok, %{}}
+
+  defp parse_manual_env_map(raw_env)
+       when is_map(raw_env) and not is_struct(raw_env) and
+              map_size(raw_env) <= @max_trigger_env_entries do
+    Enum.reduce_while(raw_env, {:ok, %{}}, fn {k, v}, {:ok, acc} ->
+      case WallyWest.Integrations.normalize_secret_name(k) do
+        {:ok, clean_key} ->
+          if is_binary(v) and byte_size(v) <= @max_trigger_env_val_bytes and
+               String.valid?(v) and not String.contains?(v, <<0>>) do
+            {:cont, {:ok, Map.put(acc, clean_key, v)}}
+          else
+            {:halt, {:error, :invalid_trigger_env}}
+          end
+
+        {:error, reason} ->
+          {:halt, {:error, reason}}
+      end
+    end)
+  end
+
+  defp parse_manual_env_map(_), do: {:error, :invalid_trigger_env}
+
+  defp parse_trigger_inputs(attrs) when is_map(attrs) do
+    raw =
+      cond do
         Map.has_key?(attrs, "inputs") -> Map.get(attrs, "inputs")
+        Map.has_key?(attrs, :inputs) -> Map.get(attrs, :inputs)
         true -> nil
       end
 
     cond do
-      is_nil(raw_env) ->
-        {:ok, %{}}
-
-      is_map(raw_env) and not is_struct(raw_env) and map_size(raw_env) <= @max_trigger_env_entries ->
-        Enum.reduce_while(raw_env, {:ok, %{}}, fn {k, v}, {:ok, acc} ->
-          case WallyWest.Integrations.normalize_secret_name(k) do
-            {:ok, clean_key} ->
-              if is_binary(v) and byte_size(v) <= @max_trigger_env_val_bytes and
-                   String.valid?(v) and not String.contains?(v, <<0>>) do
-                {:cont, {:ok, Map.put(acc, clean_key, v)}}
-              else
-                {:halt, {:error, :invalid_trigger_env}}
-              end
-
-            {:error, reason} ->
-              {:halt, {:error, reason}}
-          end
-        end)
-
-      true ->
-        {:error, :invalid_trigger_env}
+      is_nil(raw) -> {:ok, %{}}
+      is_map(raw) and not is_struct(raw) -> {:ok, stringify_parameter_keys(raw)}
+      true -> {:error, :invalid_parameters}
     end
   end
 
@@ -2950,6 +4354,176 @@ defmodule WallyWest.Contract do
 
   defp steps_canonical(_), do: []
 
+  defp extract_pipeline_parameters(attrs) when is_map(attrs) do
+    raw_inputs = Map.get(attrs, "inputs", Map.get(attrs, :inputs))
+    raw_params = raw_parameters(attrs)
+
+    cond do
+      not is_nil(raw_inputs) and not is_nil(raw_params) ->
+        {:error, :conflicting_inputs_and_parameters}
+
+      not is_nil(raw_inputs) ->
+        desugar_inputs_to_parameters(raw_inputs)
+
+      true ->
+        parameters_ok(raw_params)
+    end
+  end
+
+  defp desugar_inputs_to_parameters(%Jason.OrderedObject{values: pairs}) when is_list(pairs) do
+    desugar_input_pairs(pairs)
+  end
+
+  defp desugar_inputs_to_parameters(inputs_map)
+       when is_map(inputs_map) and not is_struct(inputs_map) do
+    pairs =
+      inputs_map
+      |> Enum.map(fn {k, v} -> {to_string(k), v} end)
+      |> Enum.sort_by(&elem(&1, 0))
+
+    desugar_input_pairs(pairs)
+  end
+
+  defp desugar_inputs_to_parameters(_), do: {:error, :invalid_parameters}
+
+  defp desugar_input_pairs([]), do: {:ok, []}
+
+  defp desugar_input_pairs(pairs) when length(pairs) > @max_parameters,
+    do: {:error, :invalid_parameters}
+
+  defp desugar_input_pairs(pairs) do
+    Enum.reduce_while(pairs, {:ok, {[], MapSet.new()}}, fn {raw_key, raw_spec},
+                                                           {:ok, {acc, seen_raw}} ->
+      key_str = String.trim(to_string(raw_key))
+
+      cond do
+        MapSet.member?(seen_raw, key_str) ->
+          {:halt, {:error, :invalid_parameters}}
+
+        not Regex.match?(@input_key_regex, key_str) ->
+          {:halt, {:error, :invalid_parameters}}
+
+        true ->
+          norm_name = normalize_input_param_name(key_str)
+
+          case desugar_single_input_spec(norm_name, raw_spec) do
+            {:ok, param_map} ->
+              {:cont, {:ok, {[param_map | acc], MapSet.put(seen_raw, key_str)}}}
+
+            {:error, _} = err ->
+              {:halt, err}
+          end
+      end
+    end)
+    |> case do
+      {:ok, {rev, _}} -> parameters_ok(Enum.reverse(rev))
+      {:error, _} = err -> err
+    end
+  end
+
+  defp normalize_input_param_name(key_str) when is_binary(key_str) do
+    key_str
+    |> String.trim()
+    |> String.upcase()
+    |> String.replace("-", "_")
+  end
+
+  defp desugar_single_input_spec(norm_name, val) when is_boolean(val) do
+    {:ok,
+     %{
+       "name" => norm_name,
+       "type" => "boolean",
+       "default" => val,
+       "required" => false
+     }}
+  end
+
+  defp desugar_single_input_spec(norm_name, val) when is_binary(val) do
+    {:ok,
+     %{
+       "name" => norm_name,
+       "type" => "string",
+       "default" => val,
+       "required" => false
+     }}
+  end
+
+  defp desugar_single_input_spec(norm_name, raw_spec)
+       when is_map(raw_spec) and not is_struct(raw_spec) do
+    plain = WallyWest.Jsonc.ordered_to_plain(raw_spec)
+    stringified = Map.new(plain, fn {k, v} -> {to_string(k), v} end)
+    allowed = ~w(type options choices default required description)
+
+    unknown? =
+      stringified
+      |> Map.keys()
+      |> Enum.any?(fn k -> k not in allowed and not String.starts_with?(k, "x_") end)
+
+    has_options? = Map.has_key?(stringified, "options") and not is_nil(stringified["options"])
+    has_choices? = Map.has_key?(stringified, "choices") and not is_nil(stringified["choices"])
+
+    cond do
+      unknown? ->
+        {:error, :invalid_parameters}
+
+      has_options? and has_choices? and stringified["options"] != stringified["choices"] ->
+        {:error, :invalid_parameters}
+
+      true ->
+        effective_choices =
+          cond do
+            has_options? -> stringified["options"]
+            has_choices? -> stringified["choices"]
+            true -> nil
+          end
+
+        inferred_type =
+          case Map.get(stringified, "type") do
+            t when is_binary(t) and t != "" -> String.trim(t)
+            nil -> infer_input_spec_type(effective_choices, Map.get(stringified, "default"))
+            _ -> :invalid
+          end
+
+        if inferred_type == :invalid do
+          {:error, :invalid_parameters}
+        else
+          param_map =
+            %{"name" => norm_name, "type" => inferred_type}
+            |> maybe_put_raw_param_field(
+              "choices",
+              effective_choices,
+              not is_nil(effective_choices)
+            )
+            |> maybe_put_raw_param_field(
+              "default",
+              Map.get(stringified, "default"),
+              Map.has_key?(stringified, "default") and not is_nil(stringified["default"])
+            )
+            |> maybe_put_raw_param_field(
+              "required",
+              Map.get(stringified, "required"),
+              Map.has_key?(stringified, "required") and not is_nil(stringified["required"])
+            )
+            |> maybe_put_raw_param_field(
+              "description",
+              Map.get(stringified, "description"),
+              Map.has_key?(stringified, "description") and not is_nil(stringified["description"])
+            )
+
+          {:ok, param_map}
+        end
+    end
+  end
+
+  defp desugar_single_input_spec(_norm_name, _), do: {:error, :invalid_parameters}
+
+  defp infer_input_spec_type(choices, _default) when is_list(choices), do: "choice"
+  defp infer_input_spec_type(_choices, default) when is_boolean(default), do: "boolean"
+  defp infer_input_spec_type(_choices, _default), do: "string"
+
+  defp maybe_put_raw_param_field(map, key, val, true), do: Map.put(map, key, val)
+  defp maybe_put_raw_param_field(map, _key, _val, false), do: map
+
   defp raw_parameters(attrs) when is_map(attrs) do
     cond do
       Map.has_key?(attrs, "parameters") -> Map.get(attrs, "parameters")
@@ -2990,13 +4564,16 @@ defmodule WallyWest.Contract do
   defp normalize_parameter(raw) when is_map(raw) and not is_struct(raw) do
     name = parameter_field(raw, "name")
     type = parameter_field(raw, "type")
+    raw_choices = resolve_raw_parameter_choices(raw)
 
     with {:ok, name} <- parameter_name_ok(name),
          {:ok, type} <- parameter_type_ok(type),
-         {:ok, choices} <- parameter_choices_ok(type, parameter_field(raw, "choices")),
+         {:ok, choices_val} <- raw_choices,
+         {:ok, choices} <- parameter_choices_ok(type, choices_val),
          {:ok, default, has_default} <-
            parameter_default_ok(type, choices, raw),
-         {:ok, required} <- parameter_required_ok(parameter_field(raw, "required"), has_default) do
+         {:ok, required} <- parameter_required_ok(parameter_field(raw, "required"), has_default),
+         {:ok, desc} <- parameter_description_ok(parameter_field(raw, "description")) do
       parsed = %{name: name, type: type, required: required}
 
       parsed =
@@ -3013,11 +4590,45 @@ defmodule WallyWest.Contract do
           parsed
         end
 
+      parsed =
+        if is_binary(desc) and desc != "" do
+          Map.put(parsed, :description, desc)
+        else
+          parsed
+        end
+
       {:ok, parsed}
     end
   end
 
   defp normalize_parameter(_), do: {:error, :invalid_parameters}
+
+  defp resolve_raw_parameter_choices(raw) when is_map(raw) do
+    c = parameter_field(raw, "choices")
+    o = parameter_field(raw, "options")
+
+    cond do
+      not is_nil(c) and not is_nil(o) and c != o -> {:error, :invalid_parameters}
+      not is_nil(c) -> {:ok, c}
+      not is_nil(o) -> {:ok, o}
+      true -> {:ok, nil}
+    end
+  end
+
+  defp parameter_description_ok(nil), do: {:ok, nil}
+
+  defp parameter_description_ok(desc) when is_binary(desc) do
+    trimmed = String.trim(desc)
+
+    if String.length(trimmed) <= 256 and String.valid?(trimmed) and
+         not String.contains?(trimmed, <<0>>) do
+      {:ok, if(trimmed == "", do: nil, else: trimmed)}
+    else
+      {:error, :invalid_parameters}
+    end
+  end
+
+  defp parameter_description_ok(_), do: {:error, :invalid_parameters}
 
   defp parameter_name_ok(name) when is_binary(name) do
     trimmed = String.trim(name)
@@ -3086,8 +4697,10 @@ defmodule WallyWest.Contract do
         "name" -> :name
         "type" -> :type
         "choices" -> :choices
+        "options" -> :options
         "default" -> :default
         "required" -> :required
+        "description" -> :description
         _ -> nil
       end
 
@@ -3158,8 +4771,14 @@ defmodule WallyWest.Contract do
       parsed = %{name: name, type: type, required: required}
 
       parsed =
-        case parameter_field(item, "choices") do
+        case parameter_field(item, "choices") || parameter_field(item, "options") do
           choices when is_list(choices) -> Map.put(parsed, :choices, choices)
+          _ -> parsed
+        end
+
+      parsed =
+        case parameter_field(item, "description") do
+          desc when is_binary(desc) and desc != "" -> Map.put(parsed, :description, desc)
           _ -> parsed
         end
 
@@ -3200,6 +4819,49 @@ defmodule WallyWest.Contract do
       nil -> %{}
       _ -> :invalid
     end
+  end
+
+  defp trigger_inputs(parsed) when is_map(parsed) do
+    case Map.get(parsed, :inputs) || Map.get(parsed, "inputs") do
+      map when is_map(map) and not is_struct(map) -> stringify_parameter_keys(map)
+      nil -> %{}
+      _ -> :invalid
+    end
+  end
+
+  defp normalize_submitted_trigger_inputs(submitted_params, submitted_inputs)
+       when is_map(submitted_params) and is_map(submitted_inputs) do
+    with {:ok, norm_p} <- normalize_one_submitted_map(submitted_params),
+         {:ok, norm_i} <- normalize_one_submitted_map(submitted_inputs) do
+      conflict? =
+        Enum.any?(norm_i, fn {k, v} ->
+          Map.has_key?(norm_p, k) and Map.get(norm_p, k) != v
+        end)
+
+      if conflict? do
+        {:error, :invalid_parameters}
+      else
+        {:ok, Map.merge(norm_i, norm_p)}
+      end
+    end
+  end
+
+  defp normalize_one_submitted_map(raw_map) when is_map(raw_map) do
+    Enum.reduce_while(raw_map, {:ok, %{}}, fn {raw_k, v}, {:ok, acc} ->
+      trimmed = String.trim(to_string(raw_k))
+
+      if Regex.match?(@input_key_regex, trimmed) do
+        norm_k = normalize_input_param_name(trimmed)
+
+        if Map.has_key?(acc, norm_k) do
+          {:halt, {:error, :invalid_parameters}}
+        else
+          {:cont, {:ok, Map.put(acc, norm_k, v)}}
+        end
+      else
+        {:halt, {:error, :invalid_parameters}}
+      end
+    end)
   end
 
   defp trigger_env(parsed) when is_map(parsed) do
@@ -3446,7 +5108,1064 @@ defmodule WallyWest.Contract do
   defp canonical_key(key) when is_atom(key), do: Atom.to_string(key)
   defp canonical_key(key), do: to_string(key)
 
+  @clean_readonly_pipeline_keys MapSet.new(~w(
+    id inserted_at created_at updated_at schema_version definition_hash
+    origin provider repo file_path last_run next_fire_at action
+  ))
+
+  @clean_root_known_keys MapSet.new(~w(
+    $schema name on schedule every_seconds branches inputs parameters
+    concurrency runs_on priority workspace_id keep_runs keep_days acl env
+    jobs steps
+  ))
+
+  @clean_step_runtime_drop_keys MapSet.new(~w(
+    run_spec matrix_group matrix_index matrix_total matrix_values
+    matrix_fail_fast matrix_max_parallel dynamic_depth parent_step_key
+    allowed_secrets
+  ))
+
+  @clean_step_known_keys MapSet.new(~w(
+    key name needs when if runs_on image network services workdir source
+    env uses with approval run commands paths cache reports retry strategy
+    timeout_seconds max_log_bytes continue_on_error allow_dynamic_steps
+    id_token permissions environment secrets
+  ))
+
+  @doc """
+  Normaliza um pipeline ou documento `.wally.json` para um mapa Elixir limpo (`%{}`),
+  omitindo todos os `null`, `[]`, `%{}` e defaults redundantes (`style: :jobs | :steps`,
+  padrão `:jobs`).
+  """
+  def to_clean_wally_map(pipeline_or_attrs, opts \\ []) do
+    pipeline_or_attrs
+    |> to_clean_wally_ordered(opts)
+    |> WallyWest.Jsonc.ordered_to_plain()
+  end
+
+  @doc """
+  Formata um pipeline ou documento `.wally.json` em JSON indentado canônico (`pretty: true`)
+  usando `%Jason.OrderedObject{}` para ordem top-down determinística das chaves
+  (`style: :jobs | :steps`, padrão `:jobs`).
+  """
+  def format_clean_wally_json(pipeline_or_attrs, opts \\ []) do
+    pipeline_or_attrs
+    |> to_clean_wally_ordered(opts)
+    |> Jason.encode!(pretty: true)
+  end
+
+  @doc false
+  def to_clean_wally_ordered(pipeline_or_attrs, opts \\ []) do
+    style =
+      case Keyword.get(opts, :style, :jobs) do
+        :steps -> :steps
+        "steps" -> :steps
+        _ -> :jobs
+      end
+
+    raw_doc =
+      cond do
+        is_binary(pipeline_or_attrs) ->
+          case WallyWest.Jsonc.decode_ordered(pipeline_or_attrs) do
+            {:ok, ord} -> ord
+            _ -> %{}
+          end
+
+        true ->
+          pipeline_or_attrs
+      end
+
+    root = unwrap_clean_root(raw_doc)
+    raw_steps = extract_clean_raw_steps(root)
+    param_entries = extract_clean_param_entries(root)
+    every = clean_fetch(root, "every_seconds", :every_seconds)
+    has_every? = is_integer(every) and every >= 1
+
+    pairs =
+      []
+      |> maybe_append_clean_str("$schema", clean_fetch(root, "$schema", :"$schema"))
+      |> maybe_append_clean_str("name", clean_fetch(root, "name", :name))
+      |> maybe_append_clean_ordered("on", clean_ordered_on(clean_fetch(root, "on", :on)))
+      |> then(fn acc ->
+        if has_every? do
+          acc ++ [{"every_seconds", every}]
+        else
+          maybe_append_clean_ordered(
+            acc,
+            "schedule",
+            clean_ordered_schedule(clean_fetch(root, "schedule", :schedule))
+          )
+        end
+      end)
+      |> maybe_append_clean_str_list("branches", clean_fetch(root, "branches", :branches))
+      |> maybe_append_clean_params(param_entries, style)
+      |> maybe_append_clean_ordered(
+        "concurrency",
+        clean_ordered_concurrency(clean_fetch(root, "concurrency", :concurrency))
+      )
+      |> maybe_append_clean_str_list("runs_on", clean_fetch(root, "runs_on", :runs_on))
+      |> maybe_append_clean_nondefault_str(
+        "priority",
+        clean_fetch(root, "priority", :priority),
+        "normal"
+      )
+      |> maybe_append_clean_pos_int("keep_runs", clean_fetch(root, "keep_runs", :keep_runs))
+      |> maybe_append_clean_pos_int("keep_days", clean_fetch(root, "keep_days", :keep_days))
+      |> maybe_append_clean_ordered("acl", clean_ordered_acl(clean_fetch(root, "acl", :acl)))
+      |> maybe_append_clean_ordered(
+        "env",
+        clean_ordered_generic_map(clean_fetch(root, "env", :env))
+      )
+      |> maybe_append_clean_nondefault_str(
+        "workspace_id",
+        clean_fetch(root, "workspace_id", :workspace_id),
+        "default"
+      )
+      |> append_clean_extra_pairs(root, @clean_root_known_keys, @clean_readonly_pipeline_keys)
+      |> append_clean_jobs_or_steps(raw_steps, style)
+
+    %Jason.OrderedObject{values: pairs}
+  end
+
+  defp unwrap_clean_root(%Jason.OrderedObject{values: values} = ord) do
+    has_name? = Enum.any?(values, fn {k, _} -> to_string(k) == "name" end)
+    inner = Enum.find_value(values, fn {k, v} -> if to_string(k) == "pipeline", do: v end)
+
+    if not has_name? and (is_map(inner) or match?(%Jason.OrderedObject{}, inner)) do
+      outer_schema =
+        Enum.find_value(values, fn {k, v} ->
+          if to_string(k) == "$schema" and is_binary(v) and String.trim(v) != "",
+            do: String.trim(v)
+        end)
+
+      attach_outer_schema(inner, outer_schema)
+    else
+      ord
+    end
+  end
+
+  defp unwrap_clean_root(map) when is_map(map) and not is_struct(map) do
+    maybe_unwrap_pipeline_envelope(map)
+  end
+
+  defp unwrap_clean_root(_), do: %{}
+
+  defp attach_outer_schema(inner, nil), do: inner
+
+  defp attach_outer_schema(%Jason.OrderedObject{values: values} = ord, schema) do
+    if Enum.any?(values, fn {k, _} -> to_string(k) == "$schema" end) do
+      ord
+    else
+      %Jason.OrderedObject{values: [{"$schema", schema} | values]}
+    end
+  end
+
+  defp attach_outer_schema(map, schema) when is_map(map) do
+    if Map.has_key?(map, "$schema") or Map.has_key?(map, :"$schema") do
+      map
+    else
+      Map.put(map, "$schema", schema)
+    end
+  end
+
+  defp clean_fetch(%Jason.OrderedObject{values: values}, str_key, _atom_key) do
+    Enum.find_value(values, fn {k, v} ->
+      if to_string(k) == str_key, do: v, else: nil
+    end)
+  end
+
+  defp clean_fetch(map, str_key, atom_key) when is_map(map) and not is_struct(map) do
+    cond do
+      Map.has_key?(map, str_key) -> Map.get(map, str_key)
+      not is_nil(atom_key) and Map.has_key?(map, atom_key) -> Map.get(map, atom_key)
+      true -> nil
+    end
+  end
+
+  defp clean_fetch(_, _, _), do: nil
+
+  defp clean_has_key?(%Jason.OrderedObject{values: values}, str_key, _atom_key) do
+    Enum.any?(values, fn {k, _v} -> to_string(k) == str_key end)
+  end
+
+  defp clean_has_key?(map, str_key, atom_key) when is_map(map) and not is_struct(map) do
+    Map.has_key?(map, str_key) or (not is_nil(atom_key) and Map.has_key?(map, atom_key))
+  end
+
+  defp clean_has_key?(_, _, _), do: false
+
+  defp clean_entries(%Jason.OrderedObject{values: values}) do
+    Enum.map(values, fn {k, v} -> {to_string(k), v} end)
+  end
+
+  defp clean_entries(map) when is_map(map) and not is_struct(map) do
+    map
+    |> Enum.map(fn {k, v} -> {to_string(k), v} end)
+    |> Enum.sort_by(&elem(&1, 0))
+  end
+
+  defp clean_entries(_), do: []
+
+  defp extract_clean_raw_steps(root) do
+    raw_jobs = clean_fetch(root, "jobs", :jobs)
+    raw_steps = clean_fetch(root, "steps", :steps)
+
+    cond do
+      match?(%Jason.OrderedObject{}, raw_jobs) ->
+        %Jason.OrderedObject{values: pairs} = raw_jobs
+
+        Enum.flat_map(pairs, fn {jk, jv} ->
+          plain_j = WallyWest.Jsonc.ordered_to_plain(jv)
+
+          if is_map(plain_j) and not is_struct(plain_j) do
+            key_str = String.trim(to_string(jk))
+            name_val = Map.get(plain_j, "name") || key_str
+            [plain_j |> Map.put("key", key_str) |> Map.put("name", name_val)]
+          else
+            []
+          end
+        end)
+
+      is_map(raw_jobs) and not is_struct(raw_jobs) and map_size(raw_jobs) > 0 ->
+        entries =
+          Map.new(raw_jobs, fn {k, v} ->
+            {String.trim(to_string(k)), WallyWest.Jsonc.ordered_to_plain(v)}
+          end)
+
+        ordered_keys = topological_job_keys(entries)
+
+        Enum.flat_map(ordered_keys, fn jk ->
+          plain_j = Map.get(entries, jk)
+
+          if is_map(plain_j) and not is_struct(plain_j) do
+            name_val = Map.get(plain_j, "name") || jk
+            [plain_j |> Map.put("key", jk) |> Map.put("name", name_val)]
+          else
+            []
+          end
+        end)
+
+      is_list(raw_steps) ->
+        Enum.flat_map(raw_steps, fn item ->
+          plain_s = WallyWest.Jsonc.ordered_to_plain(item)
+          if is_map(plain_s) and not is_struct(plain_s), do: [plain_s], else: []
+        end)
+
+      true ->
+        []
+    end
+  end
+
+  defp extract_clean_param_entries(root) do
+    raw_inputs = clean_fetch(root, "inputs", :inputs)
+    raw_params = clean_fetch(root, "parameters", :parameters)
+
+    cond do
+      match?(%Jason.OrderedObject{}, raw_inputs) or
+          (is_map(raw_inputs) and not is_struct(raw_inputs) and map_size(raw_inputs) > 0) ->
+        raw_inputs
+        |> clean_entries()
+        |> Enum.flat_map(&clean_param_entry_from_input/1)
+
+      is_list(raw_params) and raw_params != [] ->
+        Enum.flat_map(raw_params, &clean_param_entry_from_parameter/1)
+
+      true ->
+        []
+    end
+  end
+
+  defp clean_param_entry_from_input({raw_k, raw_spec}) do
+    ik = String.trim(to_string(raw_k))
+
+    if ik == "" do
+      []
+    else
+      pname = normalize_input_param_name(ik)
+      plain_spec = WallyWest.Jsonc.ordered_to_plain(raw_spec)
+
+      cond do
+        is_boolean(plain_spec) ->
+          [
+            %{
+              input_key: ik,
+              param_name: pname,
+              type: "boolean",
+              options: nil,
+              has_default: true,
+              default_val: plain_spec,
+              required: false,
+              description: nil,
+              extra: []
+            }
+          ]
+
+        is_binary(plain_spec) or is_number(plain_spec) ->
+          sv = to_string(plain_spec)
+          hd? = String.trim(sv) != ""
+
+          [
+            %{
+              input_key: ik,
+              param_name: pname,
+              type: "string",
+              options: nil,
+              has_default: hd?,
+              default_val: if(hd?, do: sv, else: nil),
+              required: false,
+              description: nil,
+              extra: []
+            }
+          ]
+
+        is_map(plain_spec) and not is_struct(plain_spec) ->
+          opts =
+            clean_str_list(Map.get(plain_spec, "options") || Map.get(plain_spec, "choices"))
+
+          def_val = Map.get(plain_spec, "default")
+          has_def? = Map.has_key?(plain_spec, "default") and not is_nil(def_val) and def_val != ""
+
+          ptype =
+            case Map.get(plain_spec, "type") do
+              t when is_binary(t) and t != "" -> String.trim(t)
+              _ -> infer_input_spec_type(if(opts != [], do: opts, else: nil), def_val)
+            end
+
+          req =
+            case Map.get(plain_spec, "required") do
+              b when is_boolean(b) -> b
+              _ -> nil
+            end
+
+          desc =
+            case Map.get(plain_spec, "description") do
+              d when is_binary(d) ->
+                td = String.trim(d)
+                if td == "", do: nil, else: td
+
+              _ ->
+                nil
+            end
+
+          extra =
+            plain_spec
+            |> clean_entries()
+            |> Enum.reject(fn {ek, _} ->
+              ek in ~w(name type options choices default required description)
+            end)
+            |> Enum.flat_map(fn {ek, ev} ->
+              case prune_clean_value(ev) do
+                :omit -> []
+                cv -> [{ek, cv}]
+              end
+            end)
+
+          [
+            %{
+              input_key: ik,
+              param_name: pname,
+              type: ptype,
+              options: if(opts != [], do: opts, else: nil),
+              has_default: has_def?,
+              default_val: if(has_def?, do: def_val, else: nil),
+              required: req,
+              description: desc,
+              extra: extra
+            }
+          ]
+
+        true ->
+          []
+      end
+    end
+  end
+
+  defp clean_param_entry_from_parameter(raw_param) do
+    plain = WallyWest.Jsonc.ordered_to_plain(raw_param)
+
+    if is_map(plain) and not is_struct(plain) do
+      nm =
+        (Map.get(plain, "name") || Map.get(plain, :name) || "")
+        |> to_string()
+        |> String.trim()
+
+      if nm == "" do
+        []
+      else
+        opts =
+          clean_str_list(
+            Map.get(plain, "choices") || Map.get(plain, :choices) ||
+              Map.get(plain, "options") || Map.get(plain, :options)
+          )
+
+        has_def_key? = Map.has_key?(plain, "default") or Map.has_key?(plain, :default)
+        def_val = Map.get(plain, "default", Map.get(plain, :default))
+        has_def? = has_def_key? and not is_nil(def_val) and def_val != ""
+
+        ptype =
+          case Map.get(plain, "type") || Map.get(plain, :type) do
+            t when is_binary(t) and t != "" -> String.trim(t)
+            _ -> infer_input_spec_type(if(opts != [], do: opts, else: nil), def_val)
+          end
+
+        req =
+          case Map.get(plain, "required", Map.get(plain, :required)) do
+            b when is_boolean(b) -> b
+            _ -> nil
+          end
+
+        desc =
+          case Map.get(plain, "description") || Map.get(plain, :description) do
+            d when is_binary(d) ->
+              td = String.trim(d)
+              if td == "", do: nil, else: td
+
+            _ ->
+              nil
+          end
+
+        extra =
+          plain
+          |> clean_entries()
+          |> Enum.reject(fn {ek, _} ->
+            ek in ~w(name type options choices default required description)
+          end)
+          |> Enum.flat_map(fn {ek, ev} ->
+            case prune_clean_value(ev) do
+              :omit -> []
+              cv -> [{ek, cv}]
+            end
+          end)
+
+        [
+          %{
+            input_key: nm,
+            param_name: normalize_input_param_name(nm),
+            type: ptype,
+            options: if(opts != [], do: opts, else: nil),
+            has_default: has_def?,
+            default_val: if(has_def?, do: def_val, else: nil),
+            required: req,
+            description: desc,
+            extra: extra
+          }
+        ]
+      end
+    else
+      []
+    end
+  end
+
+  defp maybe_append_clean_params(acc, [], _style), do: acc
+
+  defp maybe_append_clean_params(acc, entries, :steps) do
+    items =
+      Enum.map(entries, fn pe ->
+        pairs =
+          [{"name", pe.param_name}, {"type", pe.type}]
+          |> then(&if(is_list(pe.options), do: &1 ++ [{"choices", pe.options}], else: &1))
+          |> then(&if(pe.has_default, do: &1 ++ [{"default", pe.default_val}], else: &1))
+          |> then(fn p ->
+            if pe.required == true or (pe.required == false and not pe.has_default) do
+              p ++ [{"required", pe.required}]
+            else
+              p
+            end
+          end)
+          |> then(
+            &if(is_binary(pe.description), do: &1 ++ [{"description", pe.description}], else: &1)
+          )
+          |> Kernel.++(pe.extra)
+
+        %Jason.OrderedObject{values: pairs}
+      end)
+
+    acc ++ [{"parameters", items}]
+  end
+
+  defp maybe_append_clean_params(acc, entries, :jobs) do
+    input_pairs =
+      Enum.map(entries, fn pe ->
+        spec_pairs =
+          [{"type", pe.type}]
+          |> then(&if(is_list(pe.options), do: &1 ++ [{"options", pe.options}], else: &1))
+          |> then(&if(pe.has_default, do: &1 ++ [{"default", pe.default_val}], else: &1))
+          |> then(fn p ->
+            if pe.required == true or (pe.required == false and not pe.has_default) do
+              p ++ [{"required", pe.required}]
+            else
+              p
+            end
+          end)
+          |> then(
+            &if(is_binary(pe.description), do: &1 ++ [{"description", pe.description}], else: &1)
+          )
+          |> Kernel.++(pe.extra)
+
+        {pe.input_key, %Jason.OrderedObject{values: spec_pairs}}
+      end)
+
+    acc ++ [{"inputs", %Jason.OrderedObject{values: input_pairs}}]
+  end
+
+  defp append_clean_jobs_or_steps(acc, raw_steps, :steps) do
+    formatted = Enum.map(raw_steps, &format_clean_step(&1, :steps))
+    acc ++ [{"steps", formatted}]
+  end
+
+  defp append_clean_jobs_or_steps(acc, raw_steps, :jobs) do
+    job_pairs =
+      raw_steps
+      |> Enum.with_index(1)
+      |> Enum.flat_map(fn {step, idx} ->
+        jk =
+          (clean_fetch(step, "key", :key) || "step-#{idx}")
+          |> to_string()
+          |> String.trim()
+
+        if jk == "" do
+          []
+        else
+          [{jk, format_clean_step(Map.put(step, "key", jk), :jobs)}]
+        end
+      end)
+
+    acc ++ [{"jobs", %Jason.OrderedObject{values: job_pairs}}]
+  end
+
+  defp format_clean_step(step, style) when is_map(step) do
+    k = (clean_fetch(step, "key", :key) || "") |> to_string() |> String.trim()
+    raw_name = (clean_fetch(step, "name", :name) || "") |> to_string() |> String.trim()
+    nm = if raw_name != "", do: raw_name, else: k
+    approval_val = clean_fetch(step, "approval", :approval)
+    is_gate? = gate?(approval_val)
+
+    pairs =
+      case style do
+        :steps ->
+          []
+          |> maybe_append_clean_str("key", k)
+          |> maybe_append_clean_str("name", nm)
+
+        :jobs ->
+          if nm != "" and nm != k, do: [{"name", nm}], else: []
+      end
+
+    pairs =
+      pairs
+      |> maybe_append_clean_str_list("needs", clean_fetch(step, "needs", :needs))
+      |> maybe_append_clean_ordered(
+        "when",
+        clean_ordered_when(clean_fetch(step, "when", :when))
+      )
+      |> maybe_append_clean_nondefault_str("if", clean_fetch(step, "if", :if), "success")
+      |> maybe_append_clean_str_list("runs_on", clean_fetch(step, "runs_on", :runs_on))
+      |> then(fn acc ->
+        if is_gate? do
+          acc
+        else
+          acc
+          |> maybe_append_clean_str("image", clean_fetch(step, "image", :image))
+          |> maybe_append_clean_nondefault_str(
+            "network",
+            clean_fetch(step, "network", :network),
+            "none"
+          )
+        end
+      end)
+      |> maybe_append_clean_services(clean_fetch(step, "services", :services))
+      |> then(fn acc ->
+        if is_gate? do
+          acc
+        else
+          maybe_append_clean_str(acc, "workdir", clean_fetch(step, "workdir", :workdir))
+        end
+      end)
+      |> maybe_append_clean_ordered(
+        "source",
+        clean_ordered_source(clean_fetch(step, "source", :source))
+      )
+      |> maybe_append_clean_ordered(
+        "env",
+        clean_ordered_generic_map(clean_fetch(step, "env", :env))
+      )
+      |> maybe_append_clean_str("uses", clean_fetch(step, "uses", :uses))
+      |> maybe_append_clean_ordered(
+        "with",
+        clean_ordered_generic_map(clean_fetch(step, "with", :with))
+      )
+      |> maybe_append_clean_approval(approval_val, is_gate?)
+      |> maybe_append_clean_run_or_commands(step, style, is_gate?)
+      |> maybe_append_clean_str_list("paths", clean_fetch(step, "paths", :paths))
+      |> maybe_append_clean_ordered(
+        "cache",
+        clean_ordered_generic_map(clean_fetch(step, "cache", :cache))
+      )
+      |> maybe_append_clean_ordered(
+        "reports",
+        clean_ordered_generic_map(clean_fetch(step, "reports", :reports))
+      )
+      |> maybe_append_clean_ordered(
+        "retry",
+        clean_ordered_generic_map(clean_fetch(step, "retry", :retry))
+      )
+      |> maybe_append_clean_ordered(
+        "strategy",
+        clean_ordered_generic_map(clean_fetch(step, "strategy", :strategy))
+      )
+      |> maybe_append_clean_timeout(clean_fetch(step, "timeout_seconds", :timeout_seconds))
+      |> maybe_append_clean_pos_int(
+        "max_log_bytes",
+        clean_fetch(step, "max_log_bytes", :max_log_bytes)
+      )
+      |> maybe_append_clean_true_flag(
+        "continue_on_error",
+        clean_fetch(step, "continue_on_error", :continue_on_error)
+      )
+      |> maybe_append_clean_true_flag(
+        "allow_dynamic_steps",
+        clean_fetch(step, "allow_dynamic_steps", :allow_dynamic_steps)
+      )
+      |> maybe_append_clean_nondefault_str(
+        "id_token",
+        clean_fetch(step, "id_token", :id_token),
+        "none"
+      )
+      |> maybe_append_clean_ordered(
+        "permissions",
+        clean_ordered_generic_map(clean_fetch(step, "permissions", :permissions))
+      )
+      |> maybe_append_clean_str("environment", clean_fetch(step, "environment", :environment))
+      |> maybe_append_clean_secrets(clean_fetch(step, "secrets", :secrets))
+      |> append_clean_extra_pairs(step, @clean_step_known_keys, @clean_step_runtime_drop_keys)
+
+    %Jason.OrderedObject{values: pairs}
+  end
+
+  defp maybe_append_clean_approval(acc, _val, false), do: acc
+
+  defp maybe_append_clean_approval(acc, val, true) when is_map(val) and not is_struct(val) do
+    pairs =
+      []
+      |> maybe_append_clean_str_list("roles", clean_fetch(val, "roles", :roles))
+      |> maybe_append_clean_true_flag(
+        "forbid_trigger_author",
+        clean_fetch(val, "forbid_trigger_author", :forbid_trigger_author)
+      )
+      |> maybe_append_clean_pos_int(
+        "timeout_minutes",
+        clean_fetch(val, "timeout_minutes", :timeout_minutes)
+      )
+
+    if pairs == [] do
+      acc ++ [{"approval", true}]
+    else
+      acc ++ [{"approval", %Jason.OrderedObject{values: pairs}}]
+    end
+  end
+
+  defp maybe_append_clean_approval(acc, _val, true), do: acc ++ [{"approval", true}]
+
+  defp maybe_append_clean_run_or_commands(acc, _step, _style, true), do: acc
+
+  defp maybe_append_clean_run_or_commands(acc, step, style, false) do
+    has_run? = clean_has_key?(step, "run", :run) and not is_nil(clean_fetch(step, "run", :run))
+    raw_run = clean_fetch(step, "run", :run)
+    run_spec = clean_fetch(step, "run_spec", :run_spec)
+    raw_script = clean_fetch(step, "script", :script)
+    raw_args = clean_fetch(step, "args", :args)
+    raw_cmds = clean_fetch(step, "commands", :commands)
+
+    effective_run =
+      cond do
+        has_run? ->
+          raw_run
+
+        is_binary(raw_script) and String.trim(raw_script) != "" ->
+          if is_list(raw_args) and raw_args != [] do
+            %{"script" => String.trim(raw_script), "args" => Enum.map(raw_args, &to_string/1)}
+          else
+            %{"script" => String.trim(raw_script)}
+          end
+
+        not is_nil(run_spec) ->
+          run_spec
+
+        true ->
+          nil
+      end
+
+    case style do
+      :jobs ->
+        if not is_nil(effective_run) do
+          case prune_clean_run_value(effective_run) do
+            :omit -> acc
+            cleaned -> acc ++ [{"run", cleaned}]
+          end
+        else
+          cmds = clean_str_list(raw_cmds)
+          if cmds != [], do: acc ++ [{"run", cmds}], else: acc
+        end
+
+      :steps ->
+        cond do
+          not is_nil(effective_run) and structured_run_value?(effective_run) ->
+            case prune_clean_run_value(effective_run) do
+              :omit -> acc
+              cleaned -> acc ++ [{"run", cleaned}]
+            end
+
+          not is_nil(effective_run) ->
+            cmds = clean_str_list(List.wrap(effective_run))
+            if cmds != [], do: acc ++ [{"commands", cmds}], else: acc
+
+          true ->
+            cmds = clean_str_list(raw_cmds)
+            if cmds != [], do: acc ++ [{"commands", cmds}], else: acc
+        end
+    end
+  end
+
+  defp structured_run_value?(val) when is_map(val), do: true
+
+  defp structured_run_value?(list) when is_list(list) do
+    Enum.any?(list, &(is_list(&1) or is_map(&1)))
+  end
+
+  defp structured_run_value?(_), do: false
+
+  defp prune_clean_run_value(nil), do: :omit
+
+  defp prune_clean_run_value(str) when is_binary(str) do
+    if String.trim(str) == "", do: :omit, else: str
+  end
+
+  defp prune_clean_run_value(map) when is_map(map) do
+    clean_ordered_run_item_map(map) || :omit
+  end
+
+  defp prune_clean_run_value(list) when is_list(list) do
+    cleaned =
+      Enum.flat_map(list, fn
+        s when is_binary(s) ->
+          if String.trim(s) == "", do: [], else: [s]
+
+        argv when is_list(argv) ->
+          if argv == [], do: [], else: [Enum.map(argv, &to_string/1)]
+
+        m when is_map(m) ->
+          case clean_ordered_run_item_map(m) do
+            nil -> []
+            ord -> [ord]
+          end
+
+        _ ->
+          []
+      end)
+
+    if cleaned == [], do: :omit, else: cleaned
+  end
+
+  defp prune_clean_run_value(_), do: :omit
+
+  defp clean_ordered_run_item_map(map) do
+    plain = WallyWest.Jsonc.ordered_to_plain(map)
+
+    if is_map(plain) do
+      pairs =
+        []
+        |> maybe_append_clean_str("script", Map.get(plain, "script"))
+        |> maybe_append_clean_str("cmd", Map.get(plain, "cmd"))
+        |> then(fn acc ->
+          case Map.get(plain, "args") do
+            args when is_list(args) and args != [] ->
+              acc ++ [{"args", Enum.map(args, &to_string/1)}]
+
+            _ ->
+              acc
+          end
+        end)
+
+      if pairs == [], do: nil, else: %Jason.OrderedObject{values: pairs}
+    else
+      nil
+    end
+  end
+
+  defp clean_ordered_on(nil), do: nil
+
+  defp clean_ordered_on(on) when is_map(on) do
+    pairs =
+      []
+      |> maybe_append_clean_str_list("push", clean_fetch(on, "push", :push))
+      |> maybe_append_clean_str_list(
+        "merge_request",
+        clean_fetch(on, "merge_request", :merge_request)
+      )
+      |> maybe_append_clean_str_list("tag", clean_fetch(on, "tag", :tag))
+      |> maybe_append_clean_str_list("paths", clean_fetch(on, "paths", :paths))
+      |> maybe_append_clean_ordered(
+        "pipeline",
+        clean_ordered_generic_map(clean_fetch(on, "pipeline", :pipeline))
+      )
+
+    if pairs == [], do: nil, else: %Jason.OrderedObject{values: pairs}
+  end
+
+  defp clean_ordered_on(_), do: nil
+
+  defp clean_ordered_schedule(nil), do: nil
+
+  defp clean_ordered_schedule(sched) when is_map(sched) do
+    pairs =
+      []
+      |> maybe_append_clean_str("cron", clean_fetch(sched, "cron", :cron))
+      |> maybe_append_clean_str("timezone", clean_fetch(sched, "timezone", :timezone))
+
+    if pairs == [], do: nil, else: %Jason.OrderedObject{values: pairs}
+  end
+
+  defp clean_ordered_schedule(_), do: nil
+
+  defp clean_ordered_concurrency(nil), do: nil
+
+  defp clean_ordered_concurrency(conc) when is_map(conc) do
+    group = clean_fetch(conc, "group", :group)
+    cancel = clean_fetch(conc, "cancel_in_progress", :cancel_in_progress)
+
+    pairs =
+      []
+      |> maybe_append_clean_str("group", group)
+      |> then(fn acc ->
+        if is_boolean(cancel), do: acc ++ [{"cancel_in_progress", cancel}], else: acc
+      end)
+
+    if pairs == [], do: nil, else: %Jason.OrderedObject{values: pairs}
+  end
+
+  defp clean_ordered_concurrency(_), do: nil
+
+  defp clean_ordered_acl(nil), do: nil
+
+  defp clean_ordered_acl(acl) when is_map(acl) do
+    pairs =
+      []
+      |> maybe_append_clean_str_list("read", clean_fetch(acl, "read", :read))
+      |> maybe_append_clean_str_list("operate", clean_fetch(acl, "operate", :operate))
+
+    if pairs == [], do: nil, else: %Jason.OrderedObject{values: pairs}
+  end
+
+  defp clean_ordered_acl(_), do: nil
+
+  defp clean_ordered_source(nil), do: nil
+
+  defp clean_ordered_source(src) when is_map(src) do
+    pairs =
+      []
+      |> maybe_append_clean_str("provider", clean_fetch(src, "provider", :provider))
+      |> maybe_append_clean_str("repo", clean_fetch(src, "repo", :repo))
+      |> maybe_append_clean_str("revision", clean_fetch(src, "revision", :revision))
+
+    if pairs == [], do: nil, else: %Jason.OrderedObject{values: pairs}
+  end
+
+  defp clean_ordered_source(_), do: nil
+
+  defp clean_ordered_when(nil), do: nil
+
+  defp clean_ordered_when(w) when is_map(w) do
+    pairs =
+      Enum.flat_map(@when_allowed_keys, fn wk ->
+        val = clean_fetch(w, wk, nil)
+
+        cond do
+          wk == "status" and val == "success" ->
+            []
+
+          true ->
+            case prune_clean_value(val) do
+              :omit -> []
+              cv -> [{wk, cv}]
+            end
+        end
+      end)
+
+    if pairs == [], do: nil, else: %Jason.OrderedObject{values: pairs}
+  end
+
+  defp clean_ordered_when(_), do: nil
+
+  defp clean_ordered_generic_map(nil), do: nil
+
+  defp clean_ordered_generic_map(map) when is_map(map) do
+    pairs =
+      map
+      |> clean_entries()
+      |> Enum.flat_map(fn {k, v} ->
+        case prune_clean_value(v) do
+          :omit -> []
+          cv -> [{k, cv}]
+        end
+      end)
+
+    if pairs == [], do: nil, else: %Jason.OrderedObject{values: pairs}
+  end
+
+  defp clean_ordered_generic_map(_), do: nil
+
+  defp maybe_append_clean_services(acc, list) when is_list(list) and list != [] do
+    cleaned =
+      Enum.flat_map(list, fn svc ->
+        if is_map(svc) or match?(%Jason.OrderedObject{}, svc) do
+          pairs =
+            []
+            |> maybe_append_clean_str("alias", clean_fetch(svc, "alias", :alias))
+            |> maybe_append_clean_str("image", clean_fetch(svc, "image", :image))
+            |> maybe_append_clean_ordered(
+              "env",
+              clean_ordered_generic_map(clean_fetch(svc, "env", :env))
+            )
+
+          if pairs == [], do: [], else: [%Jason.OrderedObject{values: pairs}]
+        else
+          []
+        end
+      end)
+
+    if cleaned == [], do: acc, else: acc ++ [{"services", cleaned}]
+  end
+
+  defp maybe_append_clean_services(acc, _), do: acc
+
+  defp maybe_append_clean_secrets(acc, "inherit"), do: acc ++ [{"secrets", "inherit"}]
+  defp maybe_append_clean_secrets(acc, :inherit), do: acc ++ [{"secrets", "inherit"}]
+
+  defp maybe_append_clean_secrets(acc, list) when is_list(list) do
+    maybe_append_clean_str_list(acc, "secrets", list)
+  end
+
+  defp maybe_append_clean_secrets(acc, _), do: acc
+
+  defp maybe_append_clean_timeout(acc, n) when is_integer(n) and n > 0 and n != 60 do
+    acc ++ [{"timeout_seconds", n}]
+  end
+
+  defp maybe_append_clean_timeout(acc, _), do: acc
+
+  defp maybe_append_clean_pos_int(acc, key, n) when is_integer(n) and n > 0 do
+    acc ++ [{key, n}]
+  end
+
+  defp maybe_append_clean_pos_int(acc, _key, _), do: acc
+
+  defp maybe_append_clean_true_flag(acc, key, true), do: acc ++ [{key, true}]
+  defp maybe_append_clean_true_flag(acc, _key, _), do: acc
+
+  defp maybe_append_clean_str(acc, key, val) when is_binary(val) do
+    trimmed = String.trim(val)
+    if trimmed == "", do: acc, else: acc ++ [{key, trimmed}]
+  end
+
+  defp maybe_append_clean_str(acc, _key, _), do: acc
+
+  defp maybe_append_clean_nondefault_str(acc, key, val, default_val) when is_binary(val) do
+    trimmed = String.trim(val)
+    if trimmed == "" or trimmed == default_val, do: acc, else: acc ++ [{key, trimmed}]
+  end
+
+  defp maybe_append_clean_nondefault_str(acc, _key, _val, _default_val), do: acc
+
+  defp maybe_append_clean_str_list(acc, key, list) do
+    cleaned = clean_str_list(list)
+    if cleaned == [], do: acc, else: acc ++ [{key, cleaned}]
+  end
+
+  defp clean_str_list(list) when is_list(list) do
+    list
+    |> Enum.flat_map(fn
+      v when is_binary(v) ->
+        t = String.trim(v)
+        if t == "", do: [], else: [t]
+
+      v when is_atom(v) and not is_nil(v) ->
+        [Atom.to_string(v)]
+
+      v when is_number(v) ->
+        [to_string(v)]
+
+      _ ->
+        []
+    end)
+  end
+
+  defp clean_str_list(_), do: []
+
+  defp maybe_append_clean_ordered(acc, _key, nil), do: acc
+
+  defp maybe_append_clean_ordered(acc, key, %Jason.OrderedObject{values: pairs} = ord)
+       when pairs != [] do
+    acc ++ [{key, ord}]
+  end
+
+  defp maybe_append_clean_ordered(acc, _key, _), do: acc
+
+  defp append_clean_extra_pairs(acc, container, known_set, drop_set) do
+    container
+    |> clean_entries()
+    |> Enum.flat_map(fn {k, v} ->
+      if MapSet.member?(known_set, k) or MapSet.member?(drop_set, k) do
+        []
+      else
+        case prune_clean_value(v) do
+          :omit -> []
+          cv -> [{k, cv}]
+        end
+      end
+    end)
+    |> then(&(acc ++ &1))
+  end
+
+  defp prune_clean_value(nil), do: :omit
+
+  defp prune_clean_value(str) when is_binary(str) do
+    if String.trim(str) == "", do: :omit, else: str
+  end
+
+  defp prune_clean_value(atom) when is_atom(atom) and atom not in [true, false, nil] do
+    Atom.to_string(atom)
+  end
+
+  defp prune_clean_value(list) when is_list(list) do
+    cleaned =
+      Enum.flat_map(list, fn item ->
+        case prune_clean_value(item) do
+          :omit -> []
+          cv -> [cv]
+        end
+      end)
+
+    if cleaned == [], do: :omit, else: cleaned
+  end
+
+  defp prune_clean_value(%Jason.OrderedObject{} = ord) do
+    clean_ordered_generic_map(ord) || :omit
+  end
+
+  defp prune_clean_value(map) when is_map(map) and not is_struct(map) do
+    clean_ordered_generic_map(map) || :omit
+  end
+
+  defp prune_clean_value(other), do: other
+
   defp json(%DateTime{} = value), do: DateTime.to_iso8601(value)
+
+  defp json(%Jason.OrderedObject{values: values}) when is_list(values) do
+    %Jason.OrderedObject{
+      values: Enum.map(values, fn {k, v} -> {to_string(k), json(v)} end)
+    }
+  end
+
   defp json(value) when is_struct(value), do: json(Map.from_struct(value))
 
   defp json(value) when is_map(value) do

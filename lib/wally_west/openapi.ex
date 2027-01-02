@@ -1122,6 +1122,21 @@ defmodule WallyWest.OpenApi do
                 "additionalProperties" => %{"type" => "string"}
               },
               "scoped_secrets" => %{"type" => "array", "items" => %{"type" => "object"}},
+              "pipeline_env" => %{
+                "type" => "object",
+                "additionalProperties" => %{"type" => "string"}
+              },
+              "trigger_env" => %{
+                "type" => "object",
+                "additionalProperties" => %{"type" => "string"}
+              },
+              "upstream_outputs" => %{
+                "type" => "object",
+                "additionalProperties" => %{
+                  "type" => "object",
+                  "additionalProperties" => %{"type" => "string"}
+                }
+              },
               "upstream_artifacts" => %{"type" => "array", "items" => %{"type" => "object"}}
             }
           },
@@ -1145,7 +1160,11 @@ defmodule WallyWest.OpenApi do
               "exit_code" => %{"type" => ["integer", "null"]},
               "error" => %{"type" => ["string", "null"]},
               "log" => %{"type" => ["string", "null"]},
-              "tests" => %{"type" => ["object", "null"]}
+              "tests" => %{"type" => ["object", "null"]},
+              "outputs" => %{
+                "type" => ["object", "null"],
+                "additionalProperties" => %{"type" => "string"}
+              }
             }
           },
           "PluginManifest" => %{
@@ -1316,6 +1335,15 @@ defmodule WallyWest.OpenApi do
             "pipelines",
             "lintPipeline",
             "Valida definição de pipeline em JSON ou JSONC sem persistir e devolve definition_hash",
+            nil
+          )
+      },
+      "/api/v1/pipelines/format" => %{
+        "post" =>
+          json_write_op(
+            "pipelines",
+            "formatPipeline",
+            "Valida e formata definição .wally.json (JSON ou JSONC) em JSON canônico limpo (style=jobs|steps)",
             nil
           )
       },

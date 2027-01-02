@@ -75,7 +75,8 @@ defmodule WallyWest.Job do
       exit_code: nil,
       log: inspect(reason),
       error: "JOB_CRASHED",
-      source_status: "failed"
+      source_status: "failed",
+      outputs: %{}
     }
 
     outcome = reconcile_cancellation(state.job.id, raw_outcome)
@@ -102,7 +103,8 @@ defmodule WallyWest.Job do
       status: "failed",
       exit_code: nil,
       log: "interrompido: #{inspect(reason)}",
-      error: "INTERRUPTED"
+      error: "INTERRUPTED",
+      outputs: %{}
     }
 
     outcome = reconcile_cancellation(state.job.id, fallback_outcome)
@@ -124,7 +126,8 @@ defmodule WallyWest.Job do
         exit_code: nil,
         log: Exception.message(error),
         error: "JOB_CRASHED",
-        source_status: "failed"
+        source_status: "failed",
+        outputs: %{}
       }
   after
     WallyWest.SecretFiles.cleanup_job(job.id)
@@ -139,14 +142,15 @@ defmodule WallyWest.Job do
           Map.merge(outcome, %{
             status: "cancelled",
             exit_code: nil,
-            error: "SUPERSEDED_BY_NEWER_RUN"
+            error: "SUPERSEDED_BY_NEWER_RUN",
+            outputs: %{}
           })
 
         %{status: "cancelled"} ->
-          Map.merge(outcome, %{status: "cancelled", exit_code: nil, error: nil})
+          Map.merge(outcome, %{status: "cancelled", exit_code: nil, error: nil, outputs: %{}})
 
         _ ->
-          outcome
+          Map.put_new(outcome, :outputs, %{})
       end
     end
   end
@@ -165,7 +169,7 @@ defmodule WallyWest.Job do
     outcome = maybe_ingest_dynamic_children(job, outcome)
 
     if Process.whereis(WallyWest.Queue) do
-      WallyWest.Queue.finish(job.id, outcome)
+      WallyWest.Queue.finish_job(job.id, outcome)
     end
 
     if outcome.status == "cancelled" do

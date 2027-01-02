@@ -238,7 +238,7 @@ defmodule WallyWest.ParametersG10Test do
 
     index = File.read!("frontend/index.html")
     app = File.read!("frontend/app.js")
-    assert index =~ "app.js?v=craft54"
+    assert index =~ "app.js?v=craft55"
     assert app =~ "function triggerParametersHtml"
     assert app =~ "id=\"trigger-modal\""
     assert app =~ "data-trigger-param"

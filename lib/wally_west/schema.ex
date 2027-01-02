@@ -121,7 +121,11 @@ defmodule WallyWest.Schema do
         },
         "PipelineBody" => %{
           "type" => "object",
-          "required" => ["name", "steps"],
+          "required" => ["name"],
+          "oneOf" => [
+            %{"required" => ["steps"]},
+            %{"required" => ["jobs"]}
+          ],
           "additionalProperties" => false,
           "patternProperties" => %{"^x_" => %{}},
           "properties" => %{
@@ -198,6 +202,17 @@ defmodule WallyWest.Schema do
                 }
               }
             },
+            "inputs" => %{
+              "type" => ["object", "null"],
+              "maxProperties" => 32,
+              "description" =>
+                "Mapa ergonômico de inputs tipados (açúcar sintático mutuamente exclusivo com parameters[]). Chaves lowercase/kebab são exportadas em UPPER_SNAKE_CASE no env da run.",
+              "propertyNames" => %{
+                "type" => "string",
+                "pattern" => "^[A-Za-z][A-Za-z0-9_-]{0,63}$"
+              },
+              "additionalProperties" => %{"$ref" => "#/$defs/InputSpec"}
+            },
             "parameters" => %{
               "type" => "array",
               "maxItems" => 32,
@@ -230,6 +245,26 @@ defmodule WallyWest.Schema do
               }
             },
             "runs_on" => %{"$ref" => "#/$defs/RunsOnTags"},
+            "priority" => %{
+              "type" => ["string", "null"],
+              "enum" => ["critical-hotfix", "normal", "batch-nightly", nil]
+            },
+            "workspace_id" => %{
+              "type" => ["string", "null"],
+              "maxLength" => 64
+            },
+            "jobs" => %{
+              "type" => "object",
+              "minProperties" => 1,
+              "maxProperties" => 64,
+              "description" =>
+                "Mapa ergonômico de jobs indexado por key (mutuamente exclusivo com steps[]).",
+              "propertyNames" => %{
+                "type" => "string",
+                "pattern" => "^[a-z0-9][a-z0-9_-]{0,63}$"
+              },
+              "additionalProperties" => %{"$ref" => "#/$defs/Job"}
+            },
             "steps" => %{
               "type" => "array",
               "minItems" => 1,
@@ -237,6 +272,39 @@ defmodule WallyWest.Schema do
               "items" => %{"$ref" => "#/$defs/Step"}
             }
           }
+        },
+        "InputSpec" => %{
+          "oneOf" => [
+            %{"type" => ["string", "boolean"]},
+            %{
+              "type" => "object",
+              "additionalProperties" => false,
+              "patternProperties" => %{"^x_" => %{}},
+              "properties" => %{
+                "type" => %{
+                  "type" => "string",
+                  "enum" => ["string", "choice", "boolean"]
+                },
+                "options" => %{
+                  "type" => "array",
+                  "minItems" => 1,
+                  "maxItems" => 32,
+                  "items" => %{"type" => "string"}
+                },
+                "choices" => %{
+                  "type" => "array",
+                  "minItems" => 1,
+                  "maxItems" => 32,
+                  "items" => %{"type" => "string"}
+                },
+                "default" => %{
+                  "type" => ["string", "boolean"]
+                },
+                "required" => %{"type" => "boolean"},
+                "description" => %{"type" => "string", "maxLength" => 256}
+              }
+            }
+          ]
         },
         "Parameter" => %{
           "type" => "object",
@@ -257,6 +325,12 @@ defmodule WallyWest.Schema do
               "maxItems" => 32,
               "items" => %{"type" => "string"}
             },
+            "options" => %{
+              "type" => "array",
+              "minItems" => 1,
+              "maxItems" => 32,
+              "items" => %{"type" => "string"}
+            },
             "default" => %{
               "type" => ["string", "boolean"]
             },
@@ -264,9 +338,140 @@ defmodule WallyWest.Schema do
             "description" => %{"type" => "string", "maxLength" => 256}
           }
         },
+        "RunItem" => %{
+          "oneOf" => [
+            %{"type" => "string", "minLength" => 1},
+            %{
+              "type" => "array",
+              "minItems" => 1,
+              "description" =>
+                "Vetor argv zero-escape: compilado sem word-splitting nem globbing, expandindo apenas ${VAR}, ${outputs.self.<key>} e ${outputs.<job>.<key>}.",
+              "items" => %{"type" => "string"}
+            },
+            %{
+              "type" => "object",
+              "required" => ["script"],
+              "additionalProperties" => false,
+              "properties" => %{
+                "script" => %{"type" => "string", "minLength" => 1, "maxLength" => 255},
+                "args" => %{"type" => "array", "items" => %{"type" => "string"}}
+              }
+            },
+            %{
+              "type" => "object",
+              "required" => ["cmd"],
+              "additionalProperties" => false,
+              "properties" => %{
+                "cmd" => %{"type" => "string", "minLength" => 1},
+                "args" => %{"type" => "array", "items" => %{"type" => "string"}}
+              }
+            }
+          ]
+        },
+        "RunSpec" => %{
+          "oneOf" => [
+            %{"type" => "string", "minLength" => 1},
+            %{
+              "type" => "array",
+              "minItems" => 1,
+              "items" => %{"$ref" => "#/$defs/RunItem"}
+            },
+            %{
+              "type" => "object",
+              "required" => ["script"],
+              "additionalProperties" => false,
+              "properties" => %{
+                "script" => %{"type" => "string", "minLength" => 1, "maxLength" => 255},
+                "args" => %{"type" => "array", "items" => %{"type" => "string"}}
+              }
+            },
+            %{
+              "type" => "object",
+              "required" => ["cmd"],
+              "additionalProperties" => false,
+              "properties" => %{
+                "cmd" => %{"type" => "string", "minLength" => 1},
+                "args" => %{"type" => "array", "items" => %{"type" => "string"}}
+              }
+            }
+          ]
+        },
+        "StringOrStringList" => %{
+          "oneOf" => [
+            %{"type" => "string", "minLength" => 1},
+            %{
+              "type" => "array",
+              "minItems" => 1,
+              "maxItems" => 32,
+              "items" => %{"type" => "string", "minLength" => 1}
+            }
+          ]
+        },
+        "StepWhen" => %{
+          "type" => ["object", "null"],
+          "additionalProperties" => false,
+          "description" =>
+            "Condição declarativa JSON avaliada no DAG sem expressões imperativas. Quando falsa, marca o step como skipped.",
+          "properties" => %{
+            "status" => %{
+              "type" => "string",
+              "enum" => ["success", "failure", "always"],
+              "default" => "success"
+            },
+            "event" => %{"$ref" => "#/$defs/StringOrStringList"},
+            "branch" => %{"$ref" => "#/$defs/StringOrStringList"},
+            "tag" => %{"$ref" => "#/$defs/StringOrStringList"},
+            "env" => %{
+              "type" => "object",
+              "maxProperties" => 32,
+              "propertyNames" => %{
+                "type" => "string",
+                "pattern" => "^[A-Za-z_][A-Za-z0-9_]{0,63}$"
+              },
+              "additionalProperties" => %{
+                "oneOf" => [
+                  %{"type" => ["string", "boolean"]},
+                  %{
+                    "type" => "array",
+                    "minItems" => 1,
+                    "maxItems" => 32,
+                    "items" => %{"type" => "string"}
+                  }
+                ]
+              }
+            },
+            "outputs" => %{
+              "type" => "object",
+              "maxProperties" => 32,
+              "propertyNames" => %{
+                "type" => "string",
+                "pattern" => "^[a-z0-9][a-z0-9_-]{0,63}\\.[A-Za-z_][A-Za-z0-9_-]{0,63}$"
+              },
+              "additionalProperties" => %{
+                "oneOf" => [
+                  %{"type" => ["string", "boolean"]},
+                  %{
+                    "type" => "array",
+                    "minItems" => 1,
+                    "maxItems" => 32,
+                    "items" => %{"type" => "string"}
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "Job" => %{
+          "allOf" => [%{"$ref" => "#/$defs/StepBase"}]
+        },
         "Step" => %{
+          "allOf" => [
+            %{"$ref" => "#/$defs/StepBase"},
+            %{"required" => ["key"]}
+          ]
+        },
+        "StepBase" => %{
           "type" => "object",
-          "required" => ["key", "name"],
           "additionalProperties" => false,
           "patternProperties" => %{"^x_" => %{}},
           "properties" => %{
@@ -279,12 +484,29 @@ defmodule WallyWest.Schema do
               "minLength" => 1,
               "maxLength" => 80
             },
+            "run" => %{"$ref" => "#/$defs/RunSpec"},
             "commands" => %{
               "type" => "array",
               "description" =>
                 "Comandos executados em uma única sessão POSIX /bin/sh com set -e (variáveis, export e cd persistem entre itens).",
-              "items" => %{"type" => "string", "minLength" => 1}
+              "items" => %{"$ref" => "#/$defs/RunItem"}
             },
+            "script" => %{
+              "type" => ["string", "null"],
+              "maxLength" => 255,
+              "description" => "Atalho para executar um arquivo de script relativo ao workspace."
+            },
+            "args" => %{
+              "type" => ["array", "null"],
+              "items" => %{"type" => "string"}
+            },
+            "workdir" => %{
+              "type" => ["string", "null"],
+              "maxLength" => 255,
+              "description" =>
+                "Subdiretório relativo ao workspace onde os comandos deste step serão executados (ex.: frontend, apps/api)."
+            },
+            "when" => %{"$ref" => "#/$defs/StepWhen"},
             "needs" => %{
               "type" => "array",
               "items" => %{"type" => "string"}

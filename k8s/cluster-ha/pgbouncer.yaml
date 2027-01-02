@@ -17,7 +17,7 @@ metadata:
   labels:
     app.kubernetes.io/name: wally-west
     app.kubernetes.io/component: pgbouncer
-    app.kubernetes.io/version: "1.2.1"
+    app.kubernetes.io/version: "1.2.2"
 automountServiceAccountToken: false
 ---
 apiVersion: v1
@@ -28,7 +28,7 @@ metadata:
   labels:
     app.kubernetes.io/name: wally-west
     app.kubernetes.io/component: pgbouncer
-    app.kubernetes.io/version: "1.2.1"
+    app.kubernetes.io/version: "1.2.2"
 data:
   pgbouncer.ini: |
     [databases]
@@ -81,7 +81,7 @@ metadata:
   labels:
     app.kubernetes.io/name: wally-west
     app.kubernetes.io/component: pgbouncer
-    app.kubernetes.io/version: "1.2.1"
+    app.kubernetes.io/version: "1.2.2"
 spec:
   replicas: 2
   revisionHistoryLimit: 5
@@ -99,7 +99,7 @@ spec:
       labels:
         app.kubernetes.io/name: wally-west
         app.kubernetes.io/component: pgbouncer
-        app.kubernetes.io/version: "1.2.1"
+        app.kubernetes.io/version: "1.2.2"
     spec:
       serviceAccountName: wally-pgbouncer-sa
       automountServiceAccountToken: false
@@ -209,7 +209,7 @@ metadata:
   labels:
     app.kubernetes.io/name: wally-west
     app.kubernetes.io/component: pgbouncer
-    app.kubernetes.io/version: "1.2.1"
+    app.kubernetes.io/version: "1.2.2"
 spec:
   minAvailable: 1
   selector:
@@ -225,7 +225,7 @@ metadata:
   labels:
     app.kubernetes.io/name: wally-west
     app.kubernetes.io/component: pgbouncer
-    app.kubernetes.io/version: "1.2.1"
+    app.kubernetes.io/version: "1.2.2"
 spec:
   type: ClusterIP
   selector:

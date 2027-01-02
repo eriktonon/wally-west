@@ -1,12 +1,12 @@
 {
-  "version": "1.2.1",
+  "version": "1.2.2",
   "default_slug": "introducao-e-arquitetura",
   "categories": [
     {
       "id": "visao-geral",
       "title": "Overview & Architecture",
       "order": 1,
-      "description": "How the Elixir/OTP DAG engine works, what v1.2.1 covers, the optional web console and BEAM supervision."
+      "description": "How the Elixir/OTP DAG engine works, what v1.2.2 covers, the optional web console and BEAM supervision."
     },
     {
       "id": "operacao-e-deploy",
@@ -121,7 +121,7 @@
     {
       "slug": "roadmap-limites-e-features",
       "title": "Roadmap, limits and features that are not supported yet",
-      "summary": "Synchronized matrix of shipped waves (v0.9.0 multi-arch, v1.0.0 Cluster HA PostgreSQL 16 + Pre-Signed S3 + KEDA, v1.1.0 WebSocket /runners/stream, OIDC Workload Identity + Cosign/SLSA L3 and strategy.matrix, and v1.2.0 Multi-Tenant Workspaces + Fair-Share WFQ + Protected Environments, Plugin SDK OCI/Ed25519 + plugin:storage, and MCP SSE + wally_simulate_dag).",
+      "summary": "Synchronized matrix of shipped waves (v0.9.0 multi-arch, v1.0.0 Cluster HA PostgreSQL 16 + Pre-Signed S3 + KEDA, v1.1.0 WebSocket /runners/stream, OIDC Workload Identity + Cosign/SLSA L3 and strategy.matrix, v1.2.0 Multi-Tenant Workspaces + Plugin SDK OCI/Ed25519 + MCP dry-run, v1.2.1 1-command runner installer, and v1.2.2 ergonomic .wally.json standard + wally fmt).",
       "category": "operacao-e-deploy",
       "order": 7,
       "file": "02-operacao-e-deploy/roadmap-limites-e-features.md",

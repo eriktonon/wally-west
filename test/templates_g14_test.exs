@@ -240,7 +240,7 @@ defmodule WallyWest.TemplatesG14Test do
 
     index = File.read!("frontend/index.html")
     app = File.read!("frontend/app.js")
-    assert index =~ "app.js?v=craft54"
+    assert index =~ "app.js?v=craft55"
     assert app =~ "uses: ${esc(step.uses)}"
   end
 
