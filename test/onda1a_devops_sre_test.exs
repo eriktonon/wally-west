@@ -487,7 +487,7 @@ defmodule WallyWest.Onda1aDevopsSreTest do
       Path.join(extract_dir, "manifest.json") |> File.read!() |> Jason.decode!()
 
     assert manifest["service"] == "wally-west"
-    assert manifest["version"] == "1.2.0"
+    assert manifest["version"] == "1.2.1"
     assert File.regular?(Path.join(extract_dir, "wally-west.dets"))
     assert File.regular?(Path.join(extract_dir, "wally-integrations.dets"))
     assert File.regular?(Path.join(extract_dir, "wally-runners.dets"))

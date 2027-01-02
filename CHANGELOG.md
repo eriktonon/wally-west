@@ -4,6 +4,24 @@
 ## English
 All notable changes to Wally West are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+### [1.2.1] - 2027-01-01
+
+Adds a one-command remote runner auto-installer (`GET /install-runner.sh`), controller-hosted multi-arch bundle distribution (`/runners/dist/*`), and multi-tab installation commands in the `#/queue` registration modal (`Issue #14`). Operators can now connect bare-metal Linux servers, VMs, Proxmox VE hypervisors, or Docker/Podman workers with a single copy-paste command without manual tarball extraction.
+
+#### Added
+
+- Stateless Bash runner auto-installer at `GET /install-runner.sh` (`GET /api/v1/runners/install.sh`) with zero credentials in URLs, direct `root` execution on minimal hosts without `sudo`, automatic `sudo env` privilege escalation for non-root users (`Defaults env_reset` safe), `systemd` unit activation (`wally-runner.service`), `setsid`/`setpriv` daemon fallback, `runner.ready` handshake verification, and `/opt/wally-runner/uninstall.sh` (`Issue #14`).
+- Local multi-arch runner bundle endpoints (`GET /runners/dist/manifest.json`, `GET /runners/dist/manifest.txt`, and `64 KiB` chunked `GET /runners/dist/:filename` with `x-wally-sha256`), lazily materializing a clean `wally-west-<ver>-linux-<arch>-<libc>.tar.gz` bundle from the controller's own OTP release once into `WALLY_RUNNER_DIST_DIR` (stripping `COOKIE`, `var/`, `tmp/`, `*.dets`, and `.env`) (`Issue #14`).
+- Multi-mode `install_commands` (`linux`, `docker`, `podman`, `binary`) on `POST /api/v1/runners` and `POST /api/v1/runners/enroll`, paired with 1-click copy tabs in the `#/queue` `Runner Registered` modal (`Issue #14`).
+
+#### Fixed
+
+- Fixed remote runner onboarding commands in `#/queue` that previously pointed to `/app/bin/wally_west start` (unavailable outside the container image) and removed the duplicate `+ + Connect runner` prefix on the `#/queue` header button (`Issue #14`).
+
+#### Security
+
+- Provisioned two-tier non-root host isolation on native Linux runners (`User=wally` for the BEAM runner engine with `RELEASE_DISTRIBUTION=none` and `0` listening TCP ports, `/etc/wally-west/runner.env` locked to `0600 root:root`, fresh `0400` local `COOKIE`, and `04750 root:wally` `/usr/local/bin/wally-step-helper` dropping step execution irreversibly to `wally-step`) (`Issue #14`).
+
 ### [1.2.0] - 2026-12-31
 
 Delivers Multi-Tenant Governance, Plugin SDK v1.0 OCI Supply Chain, and MCP Pre-Flight Simulation (`Issues #10, #11`). Multi-team clusters gain isolated Workspaces with Weighted Fair-Queueing (`WFQ`), Protected Deployment Environments with branch allowlists, freeze windows, and a 50-entry deployment ledger, `@sha256:`-pinned OCI Artifact plugin pulls with pre-extraction Ed25519 signature verification, quota-bounded `plugin:storage` CAS KV, proactive MCP SSE notifications, and the `wally_simulate_dag` dry-run analyzer (`34/34` bilingual `#/docs` guides).
@@ -123,6 +141,24 @@ Workload OIDC tokens and dynamic DAG mutations enforce strict least-privilege de
 ## Português (PT-BR)
 
 Todas as alterações relevantes do Wally West são documentadas neste arquivo. O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o projeto adota [Versionamento Semântico](https://semver.org/lang/pt-BR/).
+
+### [1.2.1] - 2027-01-01
+
+Adiciona o auto-instalador de runners remotos em 1 comando (`GET /install-runner.sh`), distribuição local de pacotes multi-arch pelo controlador (`/runners/dist/*`) e abas multi-modo no modal de registro em `#/queue` (`Issue #14`). Operadores passam a conectar servidores Linux físicos, VMs, nós Proxmox VE ou containers Docker/Podman copiando e colando um único comando, sem extração manual prévia.
+
+#### Adicionado
+
+- Auto-instalador stateless em Bash em `GET /install-runner.sh` (`GET /api/v1/runners/install.sh`) com zero credenciais na URL, execução direta como `root` em hosts sem `sudo`, auto-elevação via `sudo env` para usuários comuns (compatível com `Defaults env_reset`), ativação da unit `wally-runner.service` no `systemd`, fallback `setsid`/`setpriv`, verificação do handshake `runner.ready` e script `/opt/wally-runner/uninstall.sh` (`Issue #14`).
+- Rotas locais de distribuição multi-arch (`GET /runners/dist/manifest.json`, `GET /runners/dist/manifest.txt` e `GET /runners/dist/:filename` em chunks de `64 KiB` com `x-wally-sha256`), materializando sob demanda um pacote limpo `wally-west-<ver>-linux-<arch>-<libc>.tar.gz` a partir do próprio release OTP do controlador em `WALLY_RUNNER_DIST_DIR` (sem `COOKIE`, `var/`, `tmp/`, `*.dets` ou `.env`) (`Issue #14`).
+- Objeto `install_commands` (`linux`, `docker`, `podman`, `binary`) em `POST /api/v1/runners` e `POST /api/v1/runners/enroll`, integrado às abas de cópia em 1 clique do modal `Runner Registrado` em `#/queue` (`Issue #14`).
+
+#### Corrigido
+
+- Corrigido o comando de conexão de runners remotos em `#/queue`, que antes apontava para `/app/bin/wally_west start` (inexistente fora da imagem OCI), e removido o prefixo `+` duplicado no botão `+ Conectar Runner` (`Issue #14`).
+
+#### Segurança
+
+- Isolamento não-root em duas camadas nos runners Linux nativos (`User=wally` para o daemon BEAM com `RELEASE_DISTRIBUTION=none` e `0` portas TCP abertas, `/etc/wally-west/runner.env` em `0600 root:root`, `COOKIE` local `0400` inédito e `/usr/local/bin/wally-step-helper` em `04750 root:wally` isolando os steps em `wally-step`) (`Issue #14`).
 
 ### [1.2.0] - 2026-12-31
 

@@ -1,12 +1,12 @@
 {
-  "version": "1.2.0",
+  "version": "1.2.1",
   "default_slug": "introducao-e-arquitetura",
   "categories": [
     {
       "id": "visao-geral",
       "title": "Visão Geral & Arquitetura",
       "order": 1,
-      "description": "Fundamentos do motor DAG em Elixir/OTP, escopo da v1.2.0, console web ativável e supervisão BEAM."
+      "description": "Fundamentos do motor DAG em Elixir/OTP, escopo da v1.2.1, console web ativável e supervisão BEAM."
     },
     {
       "id": "operacao-e-deploy",
@@ -91,7 +91,7 @@
     {
       "slug": "frota-runners-remotos-e-runs-on",
       "title": "Frota de Runners Remotos, WALLY_ROLE e Roteamento runs_on",
-      "summary": "Topologia WALLY_ROLE=all|controller|runner, registro wally_rnr_* em /api/v1/runners, HTTP Pull Lease com fencing lease_epoch, tags runs_on e transporte SHA-256 de $WALLY_ARTIFACTS.",
+      "summary": "Topologia WALLY_ROLE=all|controller|runner, auto-instalador em 1 comando GET /install-runner.sh e /runners/dist/*, HTTP Pull Lease ou WebSocket com fencing lease_epoch, tags runs_on e transporte SHA-256 de $WALLY_ARTIFACTS.",
       "category": "operacao-e-deploy",
       "order": 3,
       "file": "04-operacao-e-producao/frota-runners-remotos-e-runs-on.md",
